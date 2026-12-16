@@ -1,0 +1,47 @@
+[package]
+name = "rsmail"
+version = "0.1.0"
+edition = "2024"
+description = "Self-hosted webmail with background sync"
+
+[dependencies]
+# Application-level error handling in main and worker threads.
+anyhow = "1.0"
+# Decodes RSMAIL_SECRET_KEY.
+base64 = "0.22"
+# Encrypts stored mail passwords (XChaCha20-Poly1305).
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+# Loads .env at startup.
+dotenvy = "0.15"
+# Blocking IMAP client. Prerelease, so it must be pinned exactly. TLS features are off:
+# rsmail hands it a rustls 0.23 stream so there is a single TLS stack, shared with lettre.
+imap = { version = "=3.0.0-alpha.15", default-features = false }
+# CIDR matching for RSMAIL_TRUSTED_PROXIES.
+ipnet = "2.12"
+# Blocking SMTP client with rustls (aws-lc-rs) and bundled root certificates.
+lettre = { version = "0.11", default-features = false, features = [
+    "smtp-transport",
+    "rustls",
+    "aws-lc-rs",
+    "webpki-roots",
+] }
+# Connection pool for request threads.
+r2d2 = "0.8"
+# Must match the rusqlite version below.
+r2d2_sqlite = "0.38"
+# Synchronous HTTP server, one thread per request.
+rouille = { version = "3.6", default-features = false }
+# SQLite with the library compiled in (includes FTS5).
+rusqlite = { version = "0.43", features = ["bundled"] }
+# TLS for IMAP, same version and crypto provider (aws-lc-rs, with post-quantum key
+# exchange) as lettre.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+# Keeps passwords and keys out of Debug output and zeroes them on drop.
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Mozilla root certificates, so the runtime image needs no CA bundle.
+webpki-roots = "1.0"

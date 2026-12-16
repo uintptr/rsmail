@@ -1,0 +1,309 @@
+/* rsmail theme on top of Pico CSS: warm paper with a postal vermilion accent. */
+
+:root {
+  --rs-font-display: "Bricolage Grotesque", system-ui, sans-serif;
+  --pico-font-family-sans-serif: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --pico-font-family: var(--pico-font-family-sans-serif);
+  --pico-border-radius: 0.6rem;
+}
+
+/* app.js always sets data-theme (saved choice, else the OS setting), so each theme is
+   defined once. `:root[...]` outranks Pico's own `:root:not(...)` selectors. */
+:root[data-theme="light"] {
+  --pico-background-color: #f7f5f0;
+  --pico-color: #23252b;
+  --pico-muted-color: #686c75;
+  --pico-muted-border-color: #e4e0d8;
+  --pico-card-background-color: #ffffff;
+  --pico-card-sectioning-background-color: #fbfaf7;
+  --pico-dropdown-background-color: #ffffff;
+  --pico-dropdown-hover-background-color: #f3efe7;
+  --pico-primary: #c2410c;
+  --pico-primary-background: #c2410c;
+  --pico-primary-border: #c2410c;
+  --pico-primary-underline: rgba(194, 65, 12, 0.5);
+  --pico-primary-hover: #9a3412;
+  --pico-primary-hover-background: #9a3412;
+  --pico-primary-hover-border: #9a3412;
+  --pico-primary-hover-underline: #9a3412;
+  --pico-primary-focus: rgba(194, 65, 12, 0.3);
+  --pico-primary-inverse: #ffffff;
+  --rs-topbar: rgba(247, 245, 240, 0.86);
+  --rs-accent-soft: #fbe6da;
+  --rs-ok: #2b8a3e;
+  --rs-bad: #c92a2a;
+}
+
+:root[data-theme="dark"] {
+  --pico-background-color: #121317;
+  --pico-color: #e8e6e1;
+  --pico-muted-color: #9a9ca3;
+  --pico-muted-border-color: #2a2d34;
+  --pico-card-background-color: #1a1c21;
+  --pico-card-sectioning-background-color: #1f2128;
+  --pico-dropdown-background-color: #1f2128;
+  --pico-dropdown-hover-background-color: #2a2d34;
+  --pico-primary: #fb8a3c;
+  --pico-primary-background: #f97316;
+  --pico-primary-border: #f97316;
+  --pico-primary-underline: rgba(251, 138, 60, 0.5);
+  --pico-primary-hover: #fdba74;
+  --pico-primary-hover-background: #fb923c;
+  --pico-primary-hover-border: #fb923c;
+  --pico-primary-hover-underline: #fdba74;
+  --pico-primary-focus: rgba(249, 115, 22, 0.35);
+  --pico-primary-inverse: #1b1006;
+  --rs-topbar: rgba(18, 19, 23, 0.86);
+  --rs-accent-soft: #3a2416;
+  --rs-ok: #51cf66;
+  --rs-bad: #ff8787;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--rs-font-display);
+  letter-spacing: -0.02em;
+}
+
+.sprite {
+  display: none;
+}
+
+.icon {
+  width: 1.1em;
+  height: 1.1em;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vertical-align: -0.15em;
+}
+
+/* Top bar */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--rs-topbar);
+  border-bottom: 1px solid var(--pico-muted-border-color);
+  backdrop-filter: blur(10px);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--rs-font-display);
+  font-size: 1.35rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--pico-color);
+  text-decoration: none;
+}
+
+.brand .icon {
+  color: var(--pico-primary);
+}
+
+.icon-button {
+  display: inline-flex;
+  padding: 0.45rem;
+  border: none;
+  background: transparent;
+  color: var(--pico-muted-color);
+  box-shadow: none;
+}
+
+.icon-button:hover,
+.icon-button:focus-visible {
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--pico-color);
+}
+
+:root[data-theme="dark"] .icon-moon,
+:root[data-theme="light"] .icon-sun {
+  display: none;
+}
+
+/* Account switcher */
+
+.account-switcher > summary {
+  max-width: 18rem;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* An id selector, to outrank Pico's `details.dropdown > summary + ul { left: 0 }`. */
+#account-menu {
+  right: 0;
+  left: auto;
+  min-width: 16rem;
+}
+
+/* Id selector again: Pico's `... summary + ul li a { display: block }` is very specific. */
+#account-menu a {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  white-space: nowrap;
+}
+
+#account-menu .account-item a > span:first-of-type {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-item.active .icon {
+  color: var(--pico-primary);
+}
+
+.account-switcher .menu-separator {
+  margin: 0.3rem 0;
+  padding: 0;
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+/* Pico gives every nav item a zero-width-space ::before to hold a line's height; a
+   separator should be just its border. */
+.account-switcher .menu-separator::before {
+  content: none;
+}
+
+/* Connection status */
+
+.status-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  flex: none;
+  border-radius: 50%;
+  background: var(--pico-muted-color);
+}
+
+.status-dot[data-state="connected"] {
+  background: var(--rs-ok);
+}
+
+.status-dot[data-state="failed"] {
+  background: var(--rs-bad);
+}
+
+.status-dot[data-state="checking"] {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot[data-state="checking"] {
+    animation: none;
+  }
+}
+
+.status-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  margin-bottom: 0.5rem;
+}
+
+.status-line[data-state="failed"] {
+  color: var(--rs-bad);
+}
+
+/* Page content */
+
+.account-card {
+  max-width: 40rem;
+  margin: 3rem auto;
+}
+
+.account-card h1 {
+  margin-bottom: 0.25rem;
+}
+
+.muted {
+  color: var(--pico-muted-color);
+}
+
+.empty-state {
+  max-width: 30rem;
+  margin: 5rem auto;
+  text-align: center;
+}
+
+.empty-state .badge {
+  display: inline-flex;
+  margin-bottom: 1.25rem;
+  padding: 1.1rem;
+  border-radius: 50%;
+  background: var(--rs-accent-soft);
+  color: var(--pico-primary);
+  font-size: 2rem;
+}
+
+/* Account dialog */
+
+#account-dialog {
+  --pico-form-element-spacing-vertical: 0.6rem;
+}
+
+#account-dialog article {
+  width: min(38rem, 100%);
+}
+
+.field-pair,
+.server-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.server-row {
+  grid-template-columns: minmax(0, 1fr) 6.5rem;
+}
+
+#password-hint:empty {
+  display: none;
+}
+
+@media (max-width: 576px) {
+  .field-pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
+.form-error {
+  color: var(--rs-bad);
+}
+
+#account-dialog footer {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: flex-end;
+}
+
+#account-dialog footer button {
+  margin: 0;
+}
+
+/* Two ids outrank both the footer rule above and Pico's outline-button colours. */
+#account-dialog #account-delete {
+  margin-right: auto;
+  --pico-color: var(--rs-bad);
+  --pico-border-color: var(--rs-bad);
+}
