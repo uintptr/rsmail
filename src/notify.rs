@@ -14,7 +14,7 @@ use crate::db::UserId;
 use crate::events::Event;
 use crate::mailbox::Arrival;
 use crate::services::Services;
-use crate::settings::{self, Detail, NtfyTarget, SettingsError};
+use crate::settings::{self, Detail, NtfyTarget, SettingsError, TapOpens};
 
 /// Longest time one push may take, connection included.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +35,10 @@ const MAX_WAITING: usize = 100;
 const LISTED: usize = 5;
 /// Longest sender or subject in a push, in characters. ntfy caps a message at 4 KiB.
 const MAX_FIELD: usize = 120;
+/// Opens Apple Mail (iPhone, iPad, Mac); `message://%3C<Message-ID>%3E` opens a message.
+const APPLE_MAIL: &str = "message://";
+/// Opens the Gmail app.
+const GMAIL_APP: &str = "googlegmail://";
 
 /// Something to push to a user's phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +134,42 @@ struct Push<'a> {
     title: String,
     message: String,
     /// Opened when the notification is tapped.
-    #[serde(skip_serializing_if = "str::is_empty")]
-    click: &'a str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    click: String,
+}
+
+/// The link a push opens when tapped. Apple Mail gets the message itself when the push is
+/// about one message whose Message-ID is known; it finds it if the account is set up there
+/// too, and otherwise just opens.
+fn click_link(notice: &Notice, open: TapOpens, public_origin: &str) -> String {
+    match (open, notice) {
+        (TapOpens::Rsmail, _) => public_origin.to_owned(),
+        (TapOpens::Gmail, _) => GMAIL_APP.to_owned(),
+        (TapOpens::Mail, Notice::NewMail { arrivals, .. }) => match arrivals.as_slice() {
+            [only] => only
+                .message_id
+                .as_deref()
+                .map_or_else(|| APPLE_MAIL.to_owned(), message_link),
+            _ => APPLE_MAIL.to_owned(),
+        },
+        (TapOpens::Mail, Notice::Test { .. }) => APPLE_MAIL.to_owned(),
+    }
+}
+
+/// Apple Mail's link to a message: its Message-ID in angle brackets, percent-encoded. Only
+/// letters, digits and `-._~@` are left as they are; `+`, `/`, `=` and the rest are encoded,
+/// so no reader of the link can take them for something else.
+fn message_link(message_id: &str) -> String {
+    let mut link = String::from("message://%3C");
+    for byte in message_id.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~@".contains(&byte) {
+            link.push(char::from(byte));
+        } else {
+            link.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    link.push_str("%3E");
+    link
 }
 
 /// Shortens text to `MAX_FIELD` characters, marking the cut.
@@ -240,7 +278,7 @@ fn deliver(
         topic: &target.topic,
         title,
         message,
-        click: public_origin,
+        click: click_link(notice, target.open, public_origin),
     };
     post(agent, &target, &push)?;
     Ok(Delivered::Sent { server: target.url })
@@ -421,6 +459,7 @@ mod tests {
             id: MessageId::from(id),
             from: from.to_owned(),
             subject: subject.to_owned(),
+            message_id: Some(format!("m{id}+x/y=@example.com")),
         }
     }
 
@@ -459,6 +498,32 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert!(lines[0].starts_with("Sender 1: xxx") && lines[0].ends_with("..."));
         assert_eq!(lines[5], "and 2 more");
+    }
+
+    #[test]
+    fn tapping_opens_rsmail_or_a_mail_app_at_the_message() {
+        let origin = "https://mail.example.com";
+        let one = new_mail(vec![arrival(1, "Ann", "Lunch?")]);
+        let two = new_mail(vec![arrival(1, "Ann", ""), arrival(2, "Bob", "")]);
+        let mut unknown = arrival(3, "Cy", "");
+        unknown.message_id = None;
+        let without_id = new_mail(vec![unknown]);
+
+        assert_eq!(click_link(&one, TapOpens::Rsmail, origin), origin);
+        assert_eq!(click_link(&one, TapOpens::Gmail, origin), "googlegmail://");
+        assert_eq!(
+            click_link(&one, TapOpens::Mail, origin),
+            "message://%3Cm1%2Bx%2Fy%3D@example.com%3E"
+        );
+        assert_eq!(click_link(&two, TapOpens::Mail, origin), "message://");
+        assert_eq!(
+            click_link(&without_id, TapOpens::Mail, origin),
+            "message://"
+        );
+        assert_eq!(
+            click_link(&test_push(), TapOpens::Mail, origin),
+            "message://"
+        );
     }
 
     #[test]
@@ -696,12 +761,13 @@ mod tests {
             topic: "mail".to_owned(),
             token: Some(SecretString::from("tk_abc")),
             detail: Detail::Full,
+            open: TapOpens::Rsmail,
         };
         let push = Push {
             topic: &target.topic,
             title: "Ann".to_owned(),
             message: "Lunch?".to_owned(),
-            click: "https://mail.example.com",
+            click: "https://mail.example.com".to_owned(),
         };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(PUSH_TIMEOUT))

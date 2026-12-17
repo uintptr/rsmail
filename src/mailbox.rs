@@ -70,6 +70,10 @@ pub struct Arrival {
     pub from: String,
     /// The subject.
     pub subject: String,
+    /// The Message-ID header, without angle brackets: a push can open the message in a
+    /// mail app with it. Not sent to the browser, which has no use for it.
+    #[serde(skip)]
+    pub message_id: Option<String>,
 }
 
 /// An attachment's description, stored with its message.
@@ -388,8 +392,8 @@ pub fn save_folder_state(
 /// Returns the database error.
 pub fn arrivals(conn: &Connection, ids: &[MessageId]) -> rusqlite::Result<Vec<Arrival>> {
     let mut select = conn.prepare_cached(
-        "SELECT id, CASE WHEN from_name <> '' THEN from_name ELSE from_addr END, subject, date \
-         FROM messages WHERE id = ?1",
+        "SELECT id, CASE WHEN from_name <> '' THEN from_name ELSE from_addr END, subject, date, \
+         message_id FROM messages WHERE id = ?1",
     )?;
     let mut found = Vec::with_capacity(ids.len());
     for id in ids {
@@ -401,6 +405,7 @@ pub fn arrivals(conn: &Connection, ids: &[MessageId]) -> rusqlite::Result<Vec<Ar
                         id: row.get(0)?,
                         from: row.get(1)?,
                         subject: row.get(2)?,
+                        message_id: row.get(4)?,
                     },
                 ))
             })

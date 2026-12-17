@@ -263,6 +263,14 @@
           <input type="checkbox" name="forget_token">
           Forget the saved token
         </label>
+        <label>Tapping a push opens
+          <select name="ntfy_open">
+            <option value="rsmail">rsmail</option>
+            <option value="mail">Apple Mail, at the message</option>
+            <option value="gmail">The Gmail app</option>
+          </select>
+          <small>The mail apps open where they are installed. Apple Mail finds the message when its account is set up there too, and a push about several messages opens the app.</small>
+        </label>
         <p class="form-error" id="settings-error" role="alert" hidden></p>
         <p class="muted" id="settings-status" role="status"></p>
       </form>

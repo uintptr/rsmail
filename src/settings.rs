@@ -93,6 +93,20 @@ choice! {
 }
 
 choice! {
+    /// What tapping a push opens. The mail apps open through their link schemes, so they
+    /// work where they are installed: Apple Mail on iPhone, iPad and Mac, Gmail on phones.
+    TapOpens {
+        /// rsmail, at its public URL.
+        Rsmail = "rsmail",
+        /// Apple Mail: at the message when the push is about one (if its account is set up
+        /// there too), else the app.
+        Mail = "mail",
+        /// The Gmail app.
+        Gmail = "gmail",
+    }
+}
+
+choice! {
     /// How times are written.
     TimeFormat {
         /// As the browser's locale writes them.
@@ -147,6 +161,8 @@ pub struct SettingsView {
     pub ntfy_has_token: bool,
     /// What a push shows.
     pub ntfy_detail: Detail,
+    /// What tapping a push opens.
+    pub ntfy_open: TapOpens,
     /// How times are written.
     pub time_format: TimeFormat,
     /// Where the reader sits.
@@ -172,6 +188,7 @@ impl Default for SettingsView {
             ntfy_topic: String::new(),
             ntfy_has_token: false,
             ntfy_detail: Detail::default(),
+            ntfy_open: TapOpens::default(),
             time_format: TimeFormat::default(),
             layout: Layout::default(),
             min_font_px: None,
@@ -202,6 +219,8 @@ pub struct SettingsInput {
     ntfy_token: Option<SecretString>,
     #[serde(default)]
     ntfy_detail: Detail,
+    #[serde(default)]
+    ntfy_open: TapOpens,
     #[serde(default)]
     time_format: TimeFormat,
     #[serde(default)]
@@ -243,6 +262,8 @@ pub struct NtfyTarget {
     pub token: Option<SecretString>,
     /// What a push shows.
     pub detail: Detail,
+    /// What tapping a push opens.
+    pub open: TapOpens,
 }
 
 fn token_context(user: UserId) -> [u8; 18] {
@@ -339,7 +360,7 @@ pub fn get(conn: &Connection, user: UserId) -> rusqlite::Result<SettingsView> {
         .prepare_cached(
             "SELECT ntfy_url, ntfy_topic, ntfy_token_enc IS NOT NULL, ntfy_detail, \
              time_format, layout, min_font_px, mark_read_delay, body_format, remote_images, \
-             quote_levels FROM user_settings WHERE user_id = ?1",
+             quote_levels, ntfy_open FROM user_settings WHERE user_id = ?1",
         )?
         .query_row([user], |row| {
             Ok(SettingsView {
@@ -347,6 +368,7 @@ pub fn get(conn: &Connection, user: UserId) -> rusqlite::Result<SettingsView> {
                 ntfy_topic: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 ntfy_has_token: row.get(2)?,
                 ntfy_detail: Detail::parse(&row.get::<_, String>(3)?),
+                ntfy_open: TapOpens::parse(&row.get::<_, String>(11)?),
                 time_format: TimeFormat::parse(&row.get::<_, String>(4)?),
                 layout: Layout::parse(&row.get::<_, String>(5)?),
                 min_font_px: row.get(6)?,
@@ -486,10 +508,13 @@ pub fn save(
     let tx = conn.unchecked_transaction()?;
     tx.prepare_cached(
         "INSERT INTO user_settings (user_id, ntfy_url, ntfy_topic, ntfy_detail, time_format, \
-         layout, min_font_px, mark_read_delay, body_format, remote_images, quote_levels) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT (user_id) DO UPDATE SET \
+         layout, min_font_px, mark_read_delay, body_format, remote_images, quote_levels, \
+         ntfy_open) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT (user_id) DO UPDATE SET \
          ntfy_url = excluded.ntfy_url, ntfy_topic = excluded.ntfy_topic, \
-         ntfy_detail = excluded.ntfy_detail, time_format = excluded.time_format, \
+         ntfy_detail = excluded.ntfy_detail, ntfy_open = excluded.ntfy_open, \
+         time_format = excluded.time_format, \
          layout = excluded.layout, min_font_px = excluded.min_font_px, \
          mark_read_delay = excluded.mark_read_delay, body_format = excluded.body_format, \
          remote_images = excluded.remote_images, quote_levels = excluded.quote_levels",
@@ -506,6 +531,7 @@ pub fn save(
         input.body_format.as_str(),
         input.remote_images.as_str(),
         input.quote_levels,
+        input.ntfy_open.as_str(),
     ])?;
     tx.prepare_cached("DELETE FROM trusted_senders WHERE user_id = ?1")?
         .execute([user])?;
@@ -543,7 +569,8 @@ pub fn ntfy_target(
 ) -> Result<Option<NtfyTarget>, SettingsError> {
     let stored = conn
         .prepare_cached(
-            "SELECT ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail FROM user_settings \
+            "SELECT ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail, ntfy_open \
+             FROM user_settings \
              WHERE user_id = ?1 AND ntfy_url IS NOT NULL AND ntfy_topic IS NOT NULL",
         )?
         .query_row([user], |row| {
@@ -552,10 +579,11 @@ pub fn ntfy_target(
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<Vec<u8>>>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .optional()?;
-    let Some((url, topic, sealed, detail)) = stored else {
+    let Some((url, topic, sealed, detail, open)) = stored else {
         return Ok(None);
     };
     let token = sealed
@@ -568,6 +596,7 @@ pub fn ntfy_target(
         topic,
         token,
         detail: Detail::parse(&detail),
+        open: TapOpens::parse(&open),
     }))
 }
 
@@ -616,7 +645,7 @@ mod tests {
             joe,
             &input(json!({
                 "ntfy_url": "https://ntfy.example.com", "ntfy_topic": "mail_joe",
-                "ntfy_detail": "count"
+                "ntfy_detail": "count", "ntfy_open": "mail"
             })),
         )
         .expect("saved again");
@@ -628,6 +657,11 @@ mod tests {
         assert!(saved.ntfy_has_token && kept.ntfy_has_token);
         assert!(!serde_json::to_string(&kept).expect("json").contains("tk_"));
         assert_eq!(target.detail, Detail::Count);
+        assert_eq!(saved.ntfy_open, TapOpens::Rsmail);
+        assert_eq!(
+            (kept.ntfy_open, target.open),
+            (TapOpens::Mail, TapOpens::Mail)
+        );
         assert_eq!(
             target.token.as_ref().map(|token| token.expose_secret()),
             Some("tk_secret")

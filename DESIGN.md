@@ -174,8 +174,8 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
 ```
 users           (id, username UNIQUE)                         -- from Remote-User
 user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
-                 time_format, layout, min_font_px, mark_read_delay, body_format,
-                 remote_images, quote_levels)          -- one row, for all accounts
+                 ntfy_open, time_format, layout, min_font_px, mark_read_delay,
+                 body_format, remote_images, quote_levels) -- one row, for all accounts
 trusted_senders (user_id, pattern)                     -- address or domain, lowercase
 accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
@@ -383,7 +383,13 @@ Fonts and are chosen in the UI milestone.
   - ntfy (`GET`/`PUT /api/settings`, `POST /api/settings/ntfy-test`): server URL, topic,
     optional access token (encrypted, never sent back) and the detail level. A push
     names the sender and subject of one message, lists up to five of several, or with
-    "count" says only how many arrived. Tapping it opens `RSMAIL_PUBLIC_URL`.
+    "count" says only how many arrived. What tapping it opens is a setting
+    (`ntfy_open`, ntfy's `click`): rsmail (`RSMAIL_PUBLIC_URL`, the default), Apple Mail
+    (`message://`), or the Gmail app (`googlegmail://`). A push about one message whose
+    Message-ID is known opens it in Apple Mail (`message://%3C<Message-ID>%3E`,
+    percent-encoded but for letters, digits and `-._~@`), which finds it when the account
+    is set up there too; a push about several opens the app. The mail apps open only
+    where installed (Apple Mail on iPhone, iPad and Mac); both were checked on an iPhone.
 - **Attachments.** Clicking one (`POST /api/messages/{id}/attachments/{section}`) answers
   `{"ready": true}` when it is in the cache; otherwise it queues a `FetchParts` job
   (`202 Accepted`) and its paperclip turns into a spinner until `parts_ready` arrives.
