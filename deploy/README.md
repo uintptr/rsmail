@@ -56,8 +56,7 @@ the container when it starts.
 5. Open the public URL, sign in through Authelia, and add your mail accounts.
 
 Port 8080 on the host is taken? Set `RSMAIL_HOST_PORT` in `.env` and change nginx's
-`proxy_pass` to match. Is `172.29.53.0/24` used on the host already? Change the subnet
-and gateway in `compose.yaml`, and `RSMAIL_TRUSTED_PROXIES` to the new gateway.
+`proxy_pass` to match.
 
 ## Settings
 
@@ -95,10 +94,12 @@ Back up `secret_key` as well. The database is of no use without it.
 ## Security
 
 - Only nginx reaches rsmail: the port is published on the loopback address, and rsmail
-  accepts connections only from this network's gateway, which is where nginx's
-  connections come from. Anything else is refused and logged ("the peer is not in
-  RSMAIL_TRUSTED_PROXIES"). Programs running on the host itself can also reach the port,
-  so the host has to be trusted.
+  accepts connections only from its network's gateway (the host), which is where nginx's
+  connections come from. Docker picks the network's addresses; rsmail looks the gateway
+  up when it starts (`RSMAIL_TRUSTED_PROXIES=gateway`, the startup log shows it).
+  Anything else is refused and logged ("the peer is not in RSMAIL_TRUSTED_PROXIES").
+  Programs running on the host itself can also reach the port, so the host has to be
+  trusted.
 - nginx must always set `Remote-User` itself (`proxy_set_header`), so a browser can never
   supply it.
 - rsmail runs as the unprivileged user in `RSMAIL_USER`. For troubleshooting, the image

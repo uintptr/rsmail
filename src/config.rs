@@ -8,7 +8,8 @@
 
 use std::env;
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -21,6 +22,9 @@ use thiserror::Error;
 use crate::crypto::KEY_LEN;
 
 const SECRET_KEY: &str = "RSMAIL_SECRET_KEY";
+
+/// The kernel's IPv4 routing table, where `gateway` in the trusted proxies is looked up.
+const ROUTE_TABLE: &str = "/proc/net/route";
 
 /// Printed after the options by `--help`.
 const KEY_HELP: &str = "\
@@ -38,13 +42,64 @@ fn parse_address(value: &str) -> Result<IpAddr, String> {
         .map_err(|_| format!("{value:?} is not an IP address (for example 0.0.0.0)"))
 }
 
-/// Reads one trusted proxy: a CIDR, or a bare address meaning a /32 or /128 network.
-fn parse_proxy(value: &str) -> Result<IpNet, String> {
+/// One entry of the trusted proxies, as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proxy {
+    /// An address or network.
+    Net(IpNet),
+    /// `gateway`: the default gateway, looked up at startup. In a container on a Docker
+    /// network that is the host, where connections to a published port come from.
+    Gateway,
+}
+
+/// Reads one trusted proxy: `gateway`, a CIDR, or a bare address meaning a /32 or /128
+/// network.
+fn parse_proxy(value: &str) -> Result<Proxy, String> {
     let entry = value.trim();
+    if entry.eq_ignore_ascii_case("gateway") {
+        return Ok(Proxy::Gateway);
+    }
     entry
         .parse::<IpNet>()
         .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
-        .map_err(|_| format!("{entry:?} is not an IP address or CIDR"))
+        .map(Proxy::Net)
+        .map_err(|_| format!("{entry:?} is not an IP address, a CIDR or `gateway`"))
+}
+
+/// Reads an IPv4 address as `/proc/net/route` prints it: hex digits of the address's four
+/// bytes taken as one native-endian integer, so `to_ne_bytes` gives them back in order.
+fn route_address(hex: &str) -> Option<Ipv4Addr> {
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(Ipv4Addr::from(value.to_ne_bytes()))
+}
+
+/// The gateways of the default routes in a `/proc/net/route` table.
+///
+/// Each line after the header is `Iface Destination Gateway Flags RefCnt Use Metric Mask
+/// ...`. A default route has destination and mask 0 and the gateway flag.
+fn default_gateways(table: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    /// `RTF_GATEWAY` from the kernel: the route goes through the router in `Gateway`.
+    const GATEWAY_FLAG: u16 = 0x2;
+    table.lines().skip(1).filter_map(|line| {
+        // `?` inside this closure returns `None` for the line, which `filter_map` skips.
+        let mut fields = line.split_whitespace();
+        let (_iface, destination, gateway, flags) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        let mask = fields.nth(3)?;
+        let flags = u16::from_str_radix(flags, 16).ok()?;
+        let default = route_address(destination)?.is_unspecified()
+            && route_address(mask)?.is_unspecified()
+            && flags & GATEWAY_FLAG != 0;
+        if default {
+            route_address(gateway)
+        } else {
+            None
+        }
+    })
 }
 
 /// Reduces a URL to the origin a browser sends: lowercase `scheme://host[:port]`.
@@ -121,7 +176,8 @@ pub struct Args {
     port: u16,
 
     /// Addresses or networks (comma-separated) allowed to connect and to name the user in
-    /// Remote-User: the reverse proxy.
+    /// Remote-User: the reverse proxy. `gateway` stands for the default gateway, looked up
+    /// at startup: in a container on a Docker network, the host.
     #[arg(
         long,
         env = "RSMAIL_TRUSTED_PROXIES",
@@ -130,7 +186,7 @@ pub struct Args {
         required = true,
         value_parser = parse_proxy
     )]
-    trusted_proxies: Vec<IpNet>,
+    trusted_proxies: Vec<Proxy>,
 
     /// The URL the browser uses, e.g. https://mail.example.com. Requests that change
     /// something must come from it.
@@ -184,6 +240,9 @@ pub enum ConfigError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The trusted proxies name `gateway`, but no default gateway can be found.
+    #[error("RSMAIL_TRUSTED_PROXIES has `gateway`, but {0}")]
+    Gateway(String),
 }
 
 /// Server settings.
@@ -233,10 +292,47 @@ fn read_key_file(path: &Path) -> Result<SecretBox<[u8; KEY_LEN]>, ConfigError> {
     decode_key(raw.expose_secret()).map_err(failed)
 }
 
+/// Turns the trusted proxies as written into networks, replacing `gateway` with the
+/// default gateways of the routing table `read_routes` returns. The table is read only when
+/// `gateway` is there.
+fn resolve_proxies<F>(proxies: &[Proxy], read_routes: F) -> Result<Vec<IpNet>, ConfigError>
+where
+    F: FnOnce() -> io::Result<String>,
+{
+    let mut nets: Vec<IpNet> = proxies
+        .iter()
+        .filter_map(|proxy| match proxy {
+            Proxy::Net(net) => Some(*net),
+            Proxy::Gateway => None,
+        })
+        .collect();
+    if !proxies.contains(&Proxy::Gateway) {
+        return Ok(nets);
+    }
+    let table = read_routes()
+        .map_err(|error| ConfigError::Gateway(format!("reading {ROUTE_TABLE}: {error}")))?;
+    let written = nets.len();
+    nets.extend(default_gateways(&table).map(|gateway| IpNet::from(IpAddr::V4(gateway))));
+    if nets.len() == written {
+        return Err(ConfigError::Gateway(format!(
+            "{ROUTE_TABLE} has no default route"
+        )));
+    }
+    Ok(nets)
+}
+
 impl Config {
-    /// Builds the configuration from parsed flags and the key variable's value. Tests use
-    /// this to supply the key without touching the process environment.
-    fn build(args: Args, key_variable: Option<SecretString>) -> Result<Self, ConfigError> {
+    /// Builds the configuration from parsed flags, the key variable's value and a reader of
+    /// the routing table. Tests use this to supply both without touching the process's
+    /// environment or the machine's routes.
+    fn build<F>(
+        args: Args,
+        key_variable: Option<SecretString>,
+        read_routes: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: FnOnce() -> io::Result<String>,
+    {
         // A key file wins over the variable, like flags win over variables.
         let secret_key = match &args.key_file {
             Some(path) => read_key_file(path)?,
@@ -253,7 +349,7 @@ impl Config {
             cache_limit: args.cache_mb.saturating_mul(1024 * 1024),
             db_path: args.db_path,
             bind: SocketAddr::new(args.address, args.port),
-            trusted_proxies: args.trusted_proxies,
+            trusted_proxies: resolve_proxies(&args.trusted_proxies, read_routes)?,
             public_origin: args.public_origin,
             // `cfg!` is a compile-time constant: release builds never use this setting.
             dev_user: if cfg!(debug_assertions) {
@@ -266,7 +362,8 @@ impl Config {
         })
     }
 
-    /// Completes the parsed flags with the secret key.
+    /// Completes the parsed flags with the secret key, and looks up `gateway` in the
+    /// trusted proxies.
     ///
     /// # Arguments
     ///
@@ -274,10 +371,11 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns `ConfigError` if the key is missing, unreadable or not 32 bytes of base64.
+    /// Returns `ConfigError` if the key is missing, unreadable or not 32 bytes of base64,
+    /// or if the trusted proxies name `gateway` and there is no default route.
     pub fn from_args(args: Args) -> Result<Self, ConfigError> {
         let key_variable = env::var(SECRET_KEY).ok().map(SecretString::from);
-        Self::build(args, key_variable)
+        Self::build(args, key_variable, || fs::read_to_string(ROUTE_TABLE))
     }
 }
 
@@ -317,9 +415,28 @@ mod tests {
         Args::try_parse_from(line)
     }
 
+    /// A container's routing table: the default route through 172.18.0.1, and the local
+    /// network.
+    const ROUTES: &str = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+";
+
     fn config(extra: &[&str], key: Option<&str>) -> Result<Config, ConfigError> {
         let args = parse(extra).expect("valid command line");
-        Config::build(args, key.map(|key| SecretString::from(key.to_owned())))
+        let key = key.map(|key| SecretString::from(key.to_owned()));
+        Config::build(args, key, || Ok(ROUTES.to_owned()))
+    }
+
+    /// Resolves the trusted proxies in `list` against the routing table `routes`.
+    fn proxies(list: &str, routes: io::Result<&str>) -> Result<Vec<String>, ConfigError> {
+        let written: Vec<Proxy> = list
+            .split(',')
+            .map(|entry| parse_proxy(entry).expect("valid entry"))
+            .collect();
+        let nets = resolve_proxies(&written, || routes.map(str::to_owned))?;
+        Ok(nets.iter().map(IpNet::to_string).collect())
     }
 
     /// Writes `content` to a file of its own in the temporary directory.
@@ -385,8 +502,64 @@ mod tests {
         ])
         .expect("valid command line");
 
-        let proxies: Vec<String> = args.trusted_proxies.iter().map(IpNet::to_string).collect();
+        let config = Config::build(args, Some(SecretString::from(KEY_B64)), || {
+            Ok(ROUTES.to_owned())
+        })
+        .expect("valid");
+
+        let proxies: Vec<String> = config
+            .trusted_proxies
+            .iter()
+            .map(IpNet::to_string)
+            .collect();
         assert_eq!(proxies, ["10.0.0.0/8", "127.0.0.1/32", "::1/128"]);
+    }
+
+    #[test]
+    fn gateway_is_the_default_route() {
+        let resolved = proxies("10.0.0.0/8, Gateway", Ok(ROUTES));
+        let unread = proxies(
+            "127.0.0.1",
+            Err(io::Error::other("the table is read only for `gateway`")),
+        );
+
+        assert_eq!(
+            resolved.expect("has a default route"),
+            ["10.0.0.0/8", "172.18.0.1/32"]
+        );
+        assert_eq!(unread.expect("no gateway wanted"), ["127.0.0.1/32"]);
+    }
+
+    #[test]
+    fn gateway_without_a_default_route_is_an_error() {
+        let header_and_local_network: String = ROUTES
+            .lines()
+            .enumerate()
+            .filter(|(number, _)| *number != 1)
+            .map(|(_, line)| format!("{line}\n"))
+            .collect();
+
+        let no_route = proxies("gateway", Ok(&header_and_local_network));
+        let no_table = proxies("gateway", Err(io::Error::from(io::ErrorKind::NotFound)));
+
+        assert!(
+            matches!(no_route, Err(ConfigError::Gateway(ref reason)) if reason.contains("no default route")),
+            "{no_route:?}"
+        );
+        assert!(
+            matches!(no_table, Err(ConfigError::Gateway(ref reason)) if reason.contains(ROUTE_TABLE)),
+            "{no_table:?}"
+        );
+    }
+
+    #[test]
+    fn route_addresses_read_as_the_kernel_prints_them() {
+        // The kernel prints the bytes 172.18.0.1 as one native integer: little-endian
+        // machines (x86, arm64) show them reversed.
+        let printed = format!("{:08X}", u32::from_ne_bytes([172, 18, 0, 1]));
+
+        assert_eq!(route_address(&printed), Some(Ipv4Addr::new(172, 18, 0, 1)));
+        assert_eq!(route_address("nothex"), None);
     }
 
     #[test]

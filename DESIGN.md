@@ -198,9 +198,9 @@ draft_files     (id, draft_id, filename, mime_type, size, cache_key,
 ## Security
 
 - **Forward auth.** Every request must carry `Remote-User`. Requests from outside
-  `RSMAIL_TRUSTED_PROXIES` (CIDR list) get 403, because anyone who can reach the port
-  directly could forge the header. The container publishes no ports; it only joins the
-  proxy's Docker network.
+  `RSMAIL_TRUSTED_PROXIES` (addresses, CIDRs or `gateway`) get 403, because anyone who
+  can reach the port directly could forge the header. The container publishes its port on
+  the host's loopback only, for nginx on the host.
 - **CSRF.** Any request other than GET must have an `Origin` header equal to
   `RSMAIL_PUBLIC_URL`.
 - **Secrets.** Mail passwords and ntfy tokens are encrypted with XChaCha20-Poly1305 using
@@ -378,7 +378,7 @@ everything, with the values the variables currently give.
 | `--cache-mb` | `RSMAIL_CACHE_MB` | Most disk space for downloaded attachments, in MiB, default `1024`. The least recently used go first. |
 | `-a, --address` | `RSMAIL_ADDRESS` | Listen address, default `0.0.0.0`. |
 | `-p, --port` | `RSMAIL_PORT` | Listen port, default `8080`. |
-| `--trusted-proxies` | `RSMAIL_TRUSTED_PROXIES` | Required. Comma-separated addresses or CIDRs allowed to connect and send `Remote-User`, such as the proxy network. |
+| `--trusted-proxies` | `RSMAIL_TRUSTED_PROXIES` | Required. Comma-separated addresses or CIDRs allowed to connect and send `Remote-User`, such as the proxy network. `gateway` stands for the default gateway from `/proc/net/route`, read at startup: in a container on a Docker network, the host. |
 | `--public-url` | `RSMAIL_PUBLIC_URL` | Required. External URL. Used for the Origin check and in ntfy click links. |
 | `--dev-user` | `RSMAIL_DEV_USER` | Debug builds only (hidden and ignored in release builds): user assumed when `Remote-User` is absent, for local trials. |
 
@@ -433,8 +433,10 @@ starts.
   `secret_key` (mounted as a Docker secret, read through `RSMAIL_SECRET_KEY_FILE`), and
   `.env`. rsmail runs as the folder's owner (`RSMAIL_USER`, uid:gid), so its files can be
   read and copied without sudo. `init: true` makes `docker stop` immediate. The container is on the same host as nginx and Authelia. Its port is
-  published on `127.0.0.1` only, on a network with a fixed subnet: nginx's connections
-  arrive from that network's gateway, the only address in `RSMAIL_TRUSTED_PROXIES`.
+  published on `127.0.0.1` only. nginx's connections arrive from the gateway of the
+  network Docker gives rsmail, the only address trusted: `RSMAIL_TRUSTED_PROXIES=gateway`
+  has rsmail look it up at startup, so the compose file fixes no subnet that could collide
+  with another network's.
   Other containers are refused, even on rsmail's own network. With nginx in a container,
   rsmail joins its network instead, and trusts nginx's fixed address there.
 - **nginx** (`deploy/nginx.conf`). Authelia's `auth_request` on every route, with

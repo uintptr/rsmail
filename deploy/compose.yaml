@@ -19,9 +19,10 @@ services:
     user: ${RSMAIL_USER:?put RSMAIL_USER=<uid>:<gid> in .env}
     environment:
       RSMAIL_PUBLIC_URL: ${RSMAIL_PUBLIC_URL:?put RSMAIL_PUBLIC_URL in .env}
-      # nginx on the host reaches the published port below through this network's
-      # gateway, so the gateway is the only address that may connect and name the user.
-      RSMAIL_TRUSTED_PROXIES: ${RSMAIL_TRUSTED_PROXIES:-172.29.53.1}
+      # nginx on the host reaches the published port below through the gateway of the
+      # network Docker gives rsmail, so the gateway is the only address that may connect
+      # and name the user. rsmail looks it up at startup.
+      RSMAIL_TRUSTED_PROXIES: ${RSMAIL_TRUSTED_PROXIES:-gateway}
       RSMAIL_SECRET_KEY_FILE: /run/secrets/rsmail_key
       # Empty means the default (1024 MiB of downloaded attachments).
       RSMAIL_CACHE_MB: ${RSMAIL_CACHE_MB:-}
@@ -44,17 +45,10 @@ services:
     # environment:
     #   RSMAIL_TRUSTED_PROXIES: 172.20.0.10
 
-networks:
-  default:
-    # A fixed subnet, so the gateway trusted above is known in advance. Change both if
-    # 172.29.53.0/24 is already in use on this host.
-    ipam:
-      config:
-        - subnet: 172.29.53.0/24
-          gateway: 172.29.53.1
-  # proxy:
-  #   external: true
-  #   name: <nginx's network>
+# networks:
+#   proxy:
+#     external: true
+#     name: <nginx's network>
 
 secrets:
   rsmail_key:
