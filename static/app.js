@@ -2827,29 +2827,35 @@ function handleClick(event) {
   else runAction(action);
 }
 
-// Hovering the name types it out, r(eal)s(nappy)mail, a letter at a time with a typist's
-// uneven rhythm, and backspaces it when the pointer leaves. Mouse, pen or keyboard focus
-// only: a tap on a phone would leave it typed out.
+// Hovering the name types it out, r(eal)s(nappy)mail(!), with a typist's uneven rhythm:
+// the hidden letters are typed, and the caret steps over the "s" and "mail" as if with the
+// right arrow key. Leaving takes it all back the same way, with backspace and the left
+// arrow. Mouse, pen or keyboard focus only: a tap on a phone would leave it typed out.
 function setUpBrandTyping() {
   const brand = document.querySelector('.brand');
   if (!brand) return;
-  const letters = [...brand.querySelectorAll('.brand-fill > span')];
-  // The first letter of each hidden part after the first: a pause there, as the typist
-  // moves past the "s".
-  const jumps = new Set([...brand.querySelectorAll('.brand-fill')].slice(1)
-    .map((fill) => letters.indexOf(fill.firstElementChild)));
+  // Every letter after the "r", in order. The ones always shown are stepped over, not typed.
+  const keys = [...brand.querySelectorAll('.brand-fill > span, .brand-fixed')];
+  const fixed = new Set(brand.querySelectorAll('.brand-fixed'));
   const caret = element('span', { class: 'brand-caret', 'aria-hidden': 'true' });
   const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // How many letters the caret is past.
   let shown = 0;
   let target = 0;
   let timer = null;
 
-  // The caret sits after the last letter typed, or after the "r" when none are.
+  // The caret sits after the last letter it passed, or after the "r" when none.
   const placeCaret = () => {
-    if (shown > 0) letters[shown - 1].after(caret);
-    else letters[0].before(caret);
+    if (shown > 0) keys[shown - 1].after(caret);
+    else keys[0].before(caret);
   };
-  const typingDelay = () => 47 + Math.random() * 60 + (jumps.has(shown) ? 107 : 0);
+  // Typing is quick and uneven, the arrow key a little slower and steadier, and the hand
+  // pauses when it moves between the letters and the arrow key.
+  const forwardDelay = () => {
+    const arrow = fixed.has(keys[shown]);
+    const switching = shown > 0 && arrow !== fixed.has(keys[shown - 1]);
+    return (arrow ? 70 + Math.random() * 30 : 47 + Math.random() * 60) + (switching ? 100 : 0);
+  };
   const step = () => {
     if (shown === target) {
       // Done: blink a moment after typing, vanish after erasing.
@@ -2857,16 +2863,17 @@ function setUpBrandTyping() {
       timer = setTimeout(() => caret.remove(), target === 0 ? 0 : 600);
       return;
     }
-    const typing = shown < target;
-    if (typing) {
-      letters[shown].classList.add('typed');
+    const forward = shown < target;
+    if (forward) {
+      if (!fixed.has(keys[shown])) keys[shown].classList.add('typed');
       shown += 1;
     } else {
+      // Backspace, or the left arrow over a letter that stays (removing nothing).
       shown -= 1;
-      letters[shown].classList.remove('typed');
+      keys[shown].classList.remove('typed');
     }
     placeCaret();
-    timer = setTimeout(step, typing ? typingDelay() : 30);
+    timer = setTimeout(step, forward ? forwardDelay() : 30);
   };
   const typeTo = (count) => {
     clearTimeout(timer);
@@ -2876,24 +2883,24 @@ function setUpBrandTyping() {
       return;
     }
     if (still.matches) {
-      letters.forEach((letter, index) => letter.classList.toggle('typed', index < count));
+      keys.forEach((key, index) => key.classList.toggle('typed', index < count && !fixed.has(key)));
       shown = count;
       caret.remove();
       return;
     }
     caret.classList.remove('idle');
     placeCaret();
-    timer = setTimeout(step, target > shown ? typingDelay() : 80);
+    timer = setTimeout(step, target > shown ? forwardDelay() : 80);
   };
   const byPointer = (event) => event.pointerType === 'mouse' || event.pointerType === 'pen';
   brand.addEventListener('pointerenter', (event) => {
-    if (byPointer(event)) typeTo(letters.length);
+    if (byPointer(event)) typeTo(keys.length);
   });
   brand.addEventListener('pointerleave', (event) => {
     if (byPointer(event) && !brand.matches(':focus-visible')) typeTo(0);
   });
   brand.addEventListener('focus', () => {
-    if (brand.matches(':focus-visible')) typeTo(letters.length);
+    if (brand.matches(':focus-visible')) typeTo(keys.length);
   });
   brand.addEventListener('blur', () => {
     if (!brand.matches(':hover')) typeTo(0);

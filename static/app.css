@@ -121,7 +121,7 @@ h3 {
   color: var(--pico-primary);
 }
 
-/* Hovering the name types it out, r(eal)s(nappy)mail, a letter at a time (app.js). */
+/* Hovering the name types it out, r(eal)s(nappy)mail(!), a letter at a time (app.js). */
 .brand-name {
   white-space: nowrap;
 }
