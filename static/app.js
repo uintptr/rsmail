@@ -364,6 +364,7 @@ function closeMailView() {
   view?.observer.disconnect();
   view = null;
   document.title = 'rsmail';
+  renderStatusBar();
 }
 
 function openMailView(account) {
@@ -407,6 +408,50 @@ function renderStatus() {
   view.refresh.dataset.state = problem ? 'failed' : '';
   view.refresh.classList.toggle('spinning', syncing);
   view.status.textContent = problem;
+  renderStatusBar();
+}
+
+// The status bar: the active account's mail checks, as they start and end, whether the
+// refresh button asked for them or they came on their own. A check that ends at once
+// still shows "Checking" for a moment, so a click on refresh is seen to do something.
+const CHECKING_SHOWN_MS = 800;
+let checkingSince = 0;
+let statusBarTimer = null;
+
+function statusBarState() {
+  const account = view ? activeAccount() : null;
+  if (!account) return { text: '', state: '' };
+  const sync = state.sync.get(account.id);
+  if (account.status.state === 'failed') {
+    return { text: `Cannot connect to ${account.label}: ${account.status.message}`, state: 'failed' };
+  }
+  if (sync?.state === 'syncing') return { text: `Checking ${account.label} for new mail...`, state: 'busy' };
+  if (sync?.state === 'failed') return { text: `Checking ${account.label} failed: ${sync.error}`, state: 'failed' };
+  if (sync?.state === 'done') return { text: `${account.label} checked at ${formatTime(sync.at)}`, state: '' };
+  if (account.status.state === 'checking') return { text: `Connecting to ${account.label}...`, state: 'busy' };
+  if (account.status.state === 'connected') return { text: `Connected to ${account.label}`, state: '' };
+  return { text: '', state: '' };
+}
+
+function renderStatusBar() {
+  clearTimeout(statusBarTimer);
+  const next = statusBarState();
+  if (next.state === 'busy') {
+    if (!checkingSince) checkingSince = Date.now();
+  } else if (checkingSince) {
+    const left = CHECKING_SHOWN_MS - (Date.now() - checkingSince);
+    if (left > 0) {
+      statusBarTimer = setTimeout(renderStatusBar, left);
+      return;
+    }
+    checkingSince = 0;
+  }
+  dom.statusBar.dataset.state = next.state;
+  dom.statusBarText.title = next.text;
+  dom.statusBarText.replaceChildren(
+    next.state === 'busy' ? icon('refresh') : '',
+    element('span', {}, next.text),
+  );
 }
 
 function renderFolders() {
@@ -2624,6 +2669,8 @@ document.addEventListener('DOMContentLoaded', () => {
     desktopAllow: document.getElementById('desktop-allow'),
     desktopToggle: document.getElementById('desktop-toggle'),
     desktopToggleLabel: document.getElementById('desktop-toggle-label'),
+    statusBar: document.getElementById('statusbar'),
+    statusBarText: document.getElementById('statusbar-text'),
   };
   document.addEventListener('click', handleClick);
   document.addEventListener('dragstart', handleDragStart);

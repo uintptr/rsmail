@@ -286,9 +286,14 @@ Fonts and are chosen in the UI milestone.
   - Writing: a button that makes the browser open `mailto:` links in rsmail
     (`navigator.registerProtocolHandler`, `/?mailto=%s`; the page starts a new message
     from the link and takes it off the address bar).
-- **Sync state.** Shown on the folder pane's refresh button, never as a line of text: it
-  spins while checking, turns red with a dot after a failure, and its tooltip gives the last
-  check time or the error. Status changes never move the page's content.
+- **Sync state.** Shown on the folder pane's refresh button: it spins while checking,
+  turns red with a dot after a failure, and its tooltip gives the last check time or the
+  error. The status bar along the bottom says it in words: "Checking Personal for new
+  mail...", "Personal checked at 6:14 PM", or the failure in red. That covers checks from
+  the refresh button and those that come on their own. A check that ends at once still
+  shows "Checking" for 0.8 s. The bar is always there, one line high, with rsmail's
+  version (Cargo.toml's, put in the page by the server) on the right. Its text changes,
+  nothing moves. Status changes never move the page's content.
 - **Compose.** The composer takes the reader's place (the pencil in the list's header, or
   a reply or forward). Its toolbar: *Send* (also Ctrl+Enter), *Attach*, *Discard*, a
   saved-state icon (a check; a spinner while saving; red, with the reason in its tooltip,

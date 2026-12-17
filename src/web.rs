@@ -40,6 +40,10 @@ const MAX_FILENAME_CHARS: usize = 200;
 /// Name of an uploaded file the browser sent without one.
 const UNNAMED_UPLOAD: &str = "attachment";
 const ORIGIN_PLACEHOLDER: &str = "{{PUBLIC_ORIGIN}}";
+/// Where the page shows rsmail's version, in its status bar.
+const VERSION_PLACEHOLDER: &str = "{{VERSION}}";
+/// rsmail's version: Cargo.toml's, which also names the release and its image.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wraps a message's cleaned HTML for the reader's iframe. Mail is designed for a white
 /// page, so it gets one in both themes. The reader's own style rules follow this, then
@@ -113,8 +117,9 @@ fn escape_attribute(value: &str) -> String {
 }
 
 fn assets(config: &Config) -> Vec<Asset> {
-    let index =
-        INDEX_TEMPLATE.replace(ORIGIN_PLACEHOLDER, &escape_attribute(&config.public_origin));
+    let index = INDEX_TEMPLATE
+        .replace(ORIGIN_PLACEHOLDER, &escape_attribute(&config.public_origin))
+        .replace(VERSION_PLACEHOLDER, VERSION);
     vec![
         Asset::new("/", "text/html; charset=utf-8", index.into_bytes().into()),
         Asset::new(
@@ -1076,6 +1081,8 @@ mod tests {
 
         assert!(!html.contains(ORIGIN_PLACEHOLDER));
         assert!(html.contains(r#"<meta name="rsmail-origin" content="https://mail.example.com">"#));
+        assert!(!html.contains(VERSION_PLACEHOLDER));
+        assert!(html.contains(&format!(">rsmail {VERSION}<")));
         assert_eq!(revalidated.status_code, 304);
     }
 
