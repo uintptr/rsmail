@@ -10,6 +10,9 @@ name: rsmail
 services:
   rsmail:
     image: ghcr.io/uintptr/rsmail:latest
+    # "rsmail" in `docker ps` and Dozzle, rather than compose's rsmail-rsmail-1. Only
+    # one container on the host can have it.
+    container_name: rsmail
     restart: unless-stopped
     # A small init runs as PID 1 and passes `docker stop` on to rsmail, which then stops
     # at once instead of after the 10 s timeout.
