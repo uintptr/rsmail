@@ -56,7 +56,8 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
 - **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
   a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
   MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, downloads of
-  attachments and inline images (`FetchParts`), re-reading old messages (`Refresh`),
+  attachments and inline images (`FetchParts`), a message's whole header block
+  (`FetchHeaders`), re-reading old messages (`Refresh`),
   sending (`Send`), and copying drafts to the Drafts folder (`SaveDraft`,
   `DeleteDraftCopy`). A job can wait for a time (`jobs.run_at`): the worker sleeps until
   the first one is due. Its IMAP session is kept between jobs and closed after 5 minutes
@@ -186,7 +187,8 @@ folders         (id, account_id, name, display_name, depth, position, role,
                  server_status, flags_checked_at)
 messages        (id, account_id, message_id, date, subject, from_name, from_addr,
                  to_addrs, cc_addrs, reply_to, refs, snippet, text_body,
-                 html_body (cleaned), has_attachments, size)
+                 html_body (cleaned), has_attachments, size,
+                 headers)        -- the whole header block, once the user asked for it
 folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
 attachments     (message_id, section, filename, mime_type, size, content_id, inline,
                  cache_key, cache_size, used_at)     -- cache_*: the downloaded copy
@@ -306,6 +308,15 @@ Fonts and are chosen in the UI milestone.
   blocked images: *Show images* and *Always from this sender*
   (`POST /api/settings/trusted-senders`). A plain-text body collapses quoted lines (`>`)
   deeper than the setting, like HTML quotes.
+- **All headers.** A `<>` button under the date in the reader's header (not in the
+  toolbar, which runs out of room on a phone) opens a dialog with the message's whole
+  header block as the server sent it, with *Copy*. Sync reads the header block but keeps
+  only what the list and reader need, so `POST /api/messages/{id}/headers` answers
+  `{"headers": "..."}` when it was downloaded before, and otherwise queues
+  `FetchHeaders` (`202 Accepted`): the worker fetches `BODY.PEEK[HEADER]`, keeps it in
+  `messages.headers`, and `headers_ready` tells the dialog to ask again (or why it
+  could not be had). Kept only for messages someone looked at, since header blocks
+  are often several KB each.
 - **Settings** (account menu; `GET`/`PUT /api/settings`). One page for all accounts, saved
   on the server so it follows the user to every browser:
   - General: time format (browser, 12-hour, 24-hour), reading pane (right, below, off),
@@ -383,6 +394,7 @@ Fonts and are chosen in the UI milestone.
   counts, after a short pause), `new_mail` (account, inbox, and each new message's id,
   sender and subject) and `ntfy_result` (the outcome of a test push). Later:
   `parts_ready` (parts of a message were downloaded, or the reason they could not be),
+  `headers_ready` (a message's whole header block was downloaded, or why not),
   `message_changed` (a message was read again; the reader reloads it) and `send_result`
   (a draft was sent, or the reason it was not). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
 - **Notifications.** The Settings page's Notifications section holds both kinds:

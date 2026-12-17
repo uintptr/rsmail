@@ -104,6 +104,12 @@ pub enum Job {
         /// The parts' IMAP sections, sorted, so the same request queues once.
         sections: Vec<String>,
     },
+    /// Download a message's whole header block, which the user asked to see. A
+    /// `headers_ready` event reports the outcome.
+    FetchHeaders {
+        /// The message.
+        message: MessageId,
+    },
     /// Read a message again from the server: one stored before Content-IDs were kept,
     /// whose images could not be shown. A `message_changed` event follows.
     Refresh {
@@ -739,6 +745,41 @@ impl<'a> Worker<'a> {
         outcome
     }
 
+    /// Downloads a message's whole header block, keeps it with the message, and tells the
+    /// user's tabs how it went.
+    fn fetch_headers(&mut self, message: MessageId) -> anyhow::Result<()> {
+        let outcome = self.download_headers(message);
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some(owner) = accounts::owner(&*self.services.pool.get()?, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::HeadersReady {
+                    account_id: self.account,
+                    message_id: message,
+                    error: error.as_deref(),
+                },
+            );
+        }
+        outcome
+    }
+
+    fn download_headers(&mut self, message: MessageId) -> anyhow::Result<()> {
+        let place = mailbox::places(&*self.services.pool.get()?, message)?
+            .into_iter()
+            .next()
+            .context("the message is no longer on the server")?;
+        // A summary carries the whole header block (`BODY.PEEK[HEADER]`), as at sync.
+        let summary = self.on_server(|store| {
+            store.examine(&place.name)?;
+            Ok(store.summaries(&[place.uid])?.pop())
+        })?;
+        let summary = summary
+            .flatten()
+            .context("the message is no longer on the server")?;
+        mailbox::store_headers(&*self.services.pool.get()?, message, &summary.header)?;
+        Ok(())
+    }
+
     /// Reads a message again from the server and stores what it gives, then tells the
     /// user's tabs to show the new version.
     fn refresh(&mut self, message: MessageId) -> anyhow::Result<()> {
@@ -1017,6 +1058,7 @@ impl<'a> Worker<'a> {
                 &[message],
             )?),
             Job::FetchParts { message, sections } => self.fetch_parts(message, &sections),
+            Job::FetchHeaders { message } => self.fetch_headers(message),
             Job::Refresh { message } => self.refresh(message),
             Job::Send { draft } => self.send(draft),
             Job::SaveDraft { draft } => self.save_draft(draft),
@@ -2238,6 +2280,63 @@ pub(crate) mod tests {
             test.server.lock().expect("server lock").section_fetches,
             fetches
         );
+    }
+
+    /// The whole header block kept for `message`, if any.
+    fn kept_headers(services: &Services, user: UserId, message: MessageId) -> Option<Vec<u8>> {
+        mailbox::headers(&services.pool.get().expect("connection"), user, message)
+            .expect("read")
+            .expect("the user's message")
+            .raw
+    }
+
+    #[test]
+    fn a_message_s_whole_header_is_downloaded_when_asked_for() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_with_attachments(&test);
+        let tab = services.events.subscribe(user);
+        let before = kept_headers(services, user, message);
+
+        queue(services, account, &[Job::FetchHeaders { message }]);
+        drain(services, account).expect("downloaded");
+
+        let raw =
+            String::from_utf8(kept_headers(services, user, message).expect("kept")).expect("text");
+        assert_eq!(before, None);
+        assert!(raw.contains("Subject: Logo and report"), "{raw}");
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"headers_ready""#)
+                    && event.contains(r#""error":null"#)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_header_download_that_fails_says_why() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_with_attachments(&test);
+        test.server.lock().expect("server lock").folders[0]
+            .messages
+            .clear();
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::FetchHeaders { message }]);
+        drain(services, account).expect("the queue goes on");
+
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"headers_ready""#)
+                    && event.contains("no longer on the server")),
+            "{events:?}"
+        );
+        assert_eq!(kept_headers(services, user, message), None);
     }
 
     #[test]

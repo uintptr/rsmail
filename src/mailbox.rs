@@ -1221,6 +1221,53 @@ pub struct Place {
     pub uid: u32,
 }
 
+/// One of a user's messages, and its whole header block if it was downloaded.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Headers {
+    /// The message's account.
+    pub account: AccountId,
+    /// The header block as the server sent it; `None` until downloaded.
+    pub raw: Option<Vec<u8>>,
+}
+
+/// Reads the whole header block kept for one of `user`'s messages.
+///
+/// # Returns
+///
+/// `None` if `user` has no such message.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn headers(
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+) -> rusqlite::Result<Option<Headers>> {
+    conn.prepare_cached(
+        "SELECT m.account_id, m.headers FROM messages m JOIN accounts a ON a.id = m.account_id \
+         WHERE m.id = ?1 AND a.user_id = ?2",
+    )?
+    .query_row(params![id, user], |row| {
+        Ok(Headers {
+            account: row.get(0)?,
+            raw: row.get(1)?,
+        })
+    })
+    .optional()
+}
+
+/// Keeps a message's whole header block, downloaded when the user asked to see it.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn store_headers(conn: &Connection, id: MessageId, raw: &[u8]) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE messages SET headers = ?2 WHERE id = ?1")?
+        .execute(params![id, raw])?;
+    Ok(())
+}
+
 /// Where a message is stored on the server.
 ///
 /// # Errors

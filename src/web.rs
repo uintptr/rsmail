@@ -595,6 +595,33 @@ fn prepare_attachment(
     Ok(Response::empty_204().with_status_code(202))
 }
 
+/// A message's whole header block, as text.
+#[derive(Serialize)]
+struct HeadersView {
+    headers: String,
+}
+
+/// Answers with a message's whole header block if it was downloaded before. Otherwise its
+/// account's worker downloads it (`202 Accepted`) and a `headers_ready` event follows. A
+/// `POST`, like readying an attachment, since it may queue that download.
+fn message_headers(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+) -> Result<Response, AppError> {
+    let found = mailbox::headers(conn, user, id)?.ok_or(AppError::NotFound)?;
+    if let Some(raw) = found.raw {
+        // Headers are ASCII by the standard; anything else shows as a replacement mark
+        // rather than failing.
+        let headers = String::from_utf8_lossy(&raw).into_owned();
+        return Ok(Response::json(&HeadersView { headers }));
+    }
+    jobs::enqueue(conn, found.account, Job::FetchHeaders { message: id })?;
+    state.workers.wake(found.account);
+    Ok(Response::empty_204().with_status_code(202))
+}
+
 /// The type a download is sent as: the part's own, when it is a well-formed MIME type.
 fn download_type(mime_type: &str) -> String {
     let token = |text: &str| {
@@ -919,6 +946,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         },
         (GET) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
             download_attachment(state, &conn, user, id, &section)
+        },
+        (POST) (/api/messages/{id: MessageId}/headers) => {
+            message_headers(state, &conn, user, id)
         },
         (POST) (/api/messages/{id: MessageId}/edit) => {
             let draft = drafts::for_message(&conn, user, id, sync::unix_now())?;
@@ -1627,6 +1657,33 @@ mod tests {
                 return event.to_string();
             }
         }
+    }
+
+    #[test]
+    fn whole_headers_are_downloaded_on_request_then_kept() {
+        let state = state();
+        synced_account(&state);
+        let id = only_message(&state);
+        let url = format!("/api/messages/{id}/headers");
+        let tab = state.services.events.subscribe(UserId::from(1));
+        let raw = "Subject: Hi\r\nX-Spam-Status: No\r\n\r\n";
+
+        let queued = send(&state, "POST", &url, None);
+        // The worker takes the job; it cannot log in here, so the download fails.
+        let failed = wait_for_event(&tab, &[r#""headers_ready""#]);
+        mailbox::store_headers(
+            &state.services.pool.get().expect("connection"),
+            MessageId::from(id),
+            raw.as_bytes(),
+        )
+        .expect("stored");
+        let kept = send(&state, "POST", &url, None);
+        let unknown = send(&state, "POST", "/api/messages/999999/headers", None);
+
+        assert_eq!(queued.status_code, 202);
+        assert!(failed.contains("cannot be decrypted"), "{failed}");
+        assert_eq!(json_body(kept), json!({ "headers": raw }));
+        assert_eq!(unknown.status_code, 404);
     }
 
     #[test]

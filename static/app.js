@@ -823,8 +823,13 @@ function renderReader() {
     element('div', { class: 'reader-meta' },
       avatar(message.from_name, message.from_addr),
       sender,
-      element('time', { class: 'muted', datetime: new Date(message.date * 1000).toISOString() },
-        formatFullDate(message.date))),
+      element('div', { class: 'reader-when' },
+        element('time', { class: 'muted', datetime: new Date(message.date * 1000).toISOString() },
+          formatFullDate(message.date)),
+        element('button', {
+          type: 'button', class: 'icon-button', 'data-action': 'show-headers',
+          title: 'Show all headers', 'aria-label': 'Show all headers',
+        }, icon('code')))),
     images,
     attachments);
   let body;
@@ -842,6 +847,59 @@ function renderReader() {
     body = textBody(message.text_body ?? '');
   }
   view.reader.replaceChildren(toolbar, head, body);
+}
+
+// All of the open message's headers, in a dialog, as the server sent them. The server
+// downloads them the first time (a `headers_ready` event says when), then keeps them.
+
+// The message the dialog shows, while it is open.
+let headersFor = null;
+const COPIED_MS = 1500;
+
+function showHeaders() {
+  const message = state.message;
+  if (!message) return;
+  headersFor = message.id;
+  dom.headersSubject.textContent = message.subject || '(no subject)';
+  setHeadersText('Loading...', false);
+  dom.headersDialog.showModal();
+  loadHeaders(message.id);
+}
+
+// The dialog's text: the headers (which can be copied), or a note about them.
+function setHeadersText(text, isHeaders) {
+  dom.headersText.textContent = text;
+  dom.headersText.classList.toggle('muted', !isHeaders);
+  dom.headersCopy.disabled = !isHeaders;
+}
+
+async function loadHeaders(id) {
+  try {
+    const found = await api('POST', `/api/messages/${id}/headers`);
+    if (headersFor !== id) return;
+    // Nothing yet (202): the server is asking the mail server for them.
+    if (found) setHeadersText(found.headers.trimEnd(), true);
+    else setHeadersText('Getting the headers from the mail server...', false);
+  } catch (error) {
+    if (headersFor === id) setHeadersText(`Could not get the headers: ${error.message}`, false);
+  }
+}
+
+function applyHeadersReady(event) {
+  if (event.message_id !== headersFor) return;
+  if (event.error) setHeadersText(`Could not get the headers: ${event.error}`, false);
+  else loadHeaders(event.message_id);
+}
+
+async function copyHeaders() {
+  try {
+    await navigator.clipboard.writeText(dom.headersText.textContent);
+    dom.headersCopy.textContent = 'Copied';
+    setTimeout(() => { dom.headersCopy.textContent = 'Copy'; }, COPIED_MS);
+  } catch {
+    // Not allowed here (an insecure address, say): selecting the text still works.
+    dom.headersCopy.textContent = 'Select and copy';
+  }
 }
 
 // An attachment of the open message: a click downloads it. While the server sends it, the
@@ -1788,6 +1846,9 @@ function handleLiveMessage(message) {
     case 'parts_ready':
       applyPartsReady(event);
       break;
+    case 'headers_ready':
+      applyHeadersReady(event);
+      break;
     case 'message_changed':
       // Read again from the server (an older copy): show the new one.
       if (event.message_id === state.messageId) reloadMessage();
@@ -2667,6 +2728,7 @@ function runAction(name) {
       renderReader();
       break;
     case 'mark-folder-read': markFolderRead(); break;
+    case 'show-headers': showHeaders(); break;
     case 'toggle-previews': togglePreviews(); break;
     case 'show-new':
       view.listPane.scrollTop = 0;
@@ -2957,6 +3019,10 @@ document.addEventListener('DOMContentLoaded', () => {
     desktopToggleLabel: document.getElementById('desktop-toggle-label'),
     statusBar: document.getElementById('statusbar'),
     statusBarText: document.getElementById('statusbar-text'),
+    headersDialog: document.getElementById('headers-dialog'),
+    headersSubject: document.getElementById('headers-subject'),
+    headersText: document.getElementById('headers-text'),
+    headersCopy: document.getElementById('headers-copy'),
   };
   document.addEventListener('click', handleClick);
   document.addEventListener('dragstart', handleDragStart);
@@ -2980,6 +3046,12 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.desktopAllow.addEventListener('click', allowDesktop);
   dom.desktopToggle.addEventListener('change', toggleDesktop);
   document.getElementById('settings-cancel').addEventListener('click', () => dom.settingsDialog.close());
+  document.getElementById('headers-close').addEventListener('click', () => dom.headersDialog.close());
+  dom.headersCopy.addEventListener('click', copyHeaders);
+  dom.headersDialog.addEventListener('close', () => {
+    headersFor = null;
+    dom.headersCopy.textContent = 'Copy';
+  });
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', warnBeforeUnload);
   checkOrigin();

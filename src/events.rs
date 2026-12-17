@@ -69,6 +69,15 @@ pub enum Event<'a> {
         /// Why the download failed, if it did.
         error: Option<&'a str>,
     },
+    /// A message's whole header block was downloaded, or could not be.
+    HeadersReady {
+        /// The message's account.
+        account_id: AccountId,
+        /// The message.
+        message_id: MessageId,
+        /// Why the download failed, if it did.
+        error: Option<&'a str>,
+    },
     /// A message was read again from the server; the reader shows the new version.
     MessageChanged {
         /// The message's account.

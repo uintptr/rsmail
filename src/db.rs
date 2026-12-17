@@ -275,6 +275,11 @@ ALTER TABLE user_settings ADD COLUMN ntfy_open TEXT NOT NULL DEFAULT 'rsmail'
 ALTER TABLE user_settings ADD COLUMN list_density TEXT NOT NULL DEFAULT 'compact'
     CHECK (list_density IN ('compact', 'comfortable'));
 "#,
+    r#"
+-- A message's whole header block, as the server sent it. Downloaded when the user asks to
+-- see it, so NULL until then.
+ALTER TABLE messages ADD COLUMN headers BLOB;
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
