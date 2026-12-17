@@ -1200,19 +1200,23 @@ pub struct Workers {
     this: Weak<Workers>,
     /// Whether accounts get a watcher; off in tests that only exercise the queue.
     watching: bool,
+    /// Whether waking starts workers; off in tests that check what a request queued (and
+    /// its effect on the local copy) without a worker undoing it.
+    working: bool,
     // A Mutex rather than an RwLock: waking may insert a new worker, so most accesses write.
     wakers: Mutex<HashMap<AccountId, Sender<()>>>,
     watchers: Mutex<HashMap<AccountId, Watcher>>,
 }
 
 impl Workers {
-    fn build(services: Arc<Services>, watching: bool) -> Arc<Self> {
+    fn build(services: Arc<Services>, watching: bool, working: bool) -> Arc<Self> {
         // `new_cyclic` hands the closure a weak reference to the `Arc` being built, so the
         // registry can refer to itself.
         Arc::new_cyclic(|this| Self {
             services,
             this: Weak::clone(this),
             watching,
+            working,
             wakers: Mutex::default(),
             watchers: Mutex::default(),
         })
@@ -1221,18 +1225,28 @@ impl Workers {
     /// Creates an empty registry. Workers start on demand; watchers start with
     /// [`Workers::resume`] and [`Workers::account_saved`].
     pub fn new(services: Arc<Services>) -> Arc<Self> {
-        Self::build(services, true)
+        Self::build(services, true, true)
     }
 
     /// A registry that never starts watchers, for tests of the job queue.
     #[cfg(test)]
     pub fn without_watchers(services: Arc<Services>) -> Arc<Self> {
-        Self::build(services, false)
+        Self::build(services, false, true)
+    }
+
+    /// A registry that starts nothing: jobs stay queued. For tests of what requests do
+    /// locally, which a worker failing to log in would otherwise undo at any moment.
+    #[cfg(test)]
+    pub fn idle(services: Arc<Services>) -> Arc<Self> {
+        Self::build(services, false, false)
     }
 
     /// Makes `account`'s worker look at its queue, starting the worker if needed (also if
     /// a previous worker thread died).
     pub fn wake(&self, account: AccountId) {
+        if !self.working {
+            return;
+        }
         let mut wakers = self.wakers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(sender) = wakers.get(&account)
             && sender.send(()).is_ok()

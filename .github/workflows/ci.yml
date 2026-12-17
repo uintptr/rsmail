@@ -8,11 +8,6 @@ on:
     tags: ["v*"]
   pull_request:
 
-# A newer push to the same branch replaces a run still in progress.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 

@@ -992,6 +992,14 @@ mod tests {
         AppState::new(test_config(), services, workers)
     }
 
+    /// Like [`state`], but jobs stay queued: no worker fails to log in and puts back what
+    /// a request changed locally while the test looks at it.
+    fn idle_state() -> AppState {
+        let services = services();
+        let workers = Workers::idle(Arc::clone(&services));
+        AppState::new(test_config(), services, workers)
+    }
+
     fn send(state: &AppState, method: &str, url: &str, body: Option<Value>) -> Response {
         send_as(state, "joe", method, url, body)
     }
@@ -1355,7 +1363,7 @@ mod tests {
 
     #[test]
     fn messages_can_be_starred_moved_and_deleted_over_the_api() {
-        let state = state();
+        let state = idle_state();
         let account = synced_account(&state);
         let id = only_message(&state);
         let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
