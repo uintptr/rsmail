@@ -343,8 +343,12 @@ function buildMailView(account) {
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
+  const splitters = {
+    folders: buildSplitter('folders', 'Resize the folder list'),
+    list: buildSplitter('list', 'Resize the message list'),
+  };
   const root = element('div', { class: 'mail', 'data-view': 'list', 'data-layout': state.settings.layout },
-    foldersPane, listPane, reader);
+    foldersPane, listPane, reader, splitters.folders, splitters.list);
 
   // Loads the next page when the end of the list scrolls into view (or nearly).
   const observer = new IntersectionObserver((entries) => {
@@ -352,9 +356,16 @@ function buildMailView(account) {
   }, { root: listPane, rootMargin: '600px' });
   observer.observe(sentinel);
 
+  // Keeps the splitters on the pane borders, and the saved sizes within the window.
+  const resizeObserver = new ResizeObserver((entries) => {
+    if (entries.some((entry) => entry.target === root)) applyPaneSizes();
+    else placeSplitters();
+  });
+  for (const pane of [root, foldersPane, listPane]) resizeObserver.observe(pane);
+
   return {
-    accountId: account.id, root, title, refresh, status, folderList,
-    listPane, listTitle, newMail, list, sentinel, reader, observer,
+    accountId: account.id, root, title, refresh, status, folderList, foldersPane,
+    listPane, listTitle, newMail, list, sentinel, reader, observer, splitters, resizeObserver,
   };
 }
 
@@ -362,6 +373,7 @@ function closeMailView() {
   const current = leaveComposer();
   if (current) finishDraft(current);
   view?.observer.disconnect();
+  view?.resizeObserver.disconnect();
   view = null;
   document.title = 'rsmail';
   renderStatusBar();
@@ -375,6 +387,7 @@ function openMailView(account) {
   listGeneration += 1;
   view = buildMailView(account);
   dom.content.replaceChildren(view.root);
+  applyPaneSizes();
   renderStatus();
   renderFolders();
   renderMessages();
@@ -384,6 +397,184 @@ function openMailView(account) {
 
 function setPane(name) {
   if (view) view.root.dataset.view = name;
+}
+
+// Resizable panes. A splitter sits on each pane border; dragging it sets a CSS variable on the
+// mail view, which the grid in app.css reads. With the reader below the list, the list's
+// splitter sets its height instead of its width. Sizes are saved per browser (a phone and a
+// desktop want different ones), and a pane with no saved size keeps the stylesheet's default.
+
+const PANE_SIZES_KEY = 'rsmail-pane-sizes';
+// Each pane's CSS variable, and the room kept for it and for the panes after it.
+const PANE_SIZES = {
+  folders: { variable: '--folders-width', min: 160, max: 480 },
+  list: { variable: '--list-width', min: 260, rest: 320 },
+  listHeight: { variable: '--list-height', min: 120, rest: 160 },
+};
+const PANE_STEP_PX = 16;
+const PANE_BIG_STEP_PX = 64;
+
+// The saved sizes in pixels, by pane name. Anything unexpected in storage is dropped.
+const paneSizes = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PANE_SIZES_KEY) ?? '{}');
+    return Object.fromEntries(Object.entries(saved)
+      .filter(([name, size]) => name in PANE_SIZES && Number.isFinite(size)));
+  } catch {
+    return {};
+  }
+})();
+
+function savePaneSizes() {
+  try {
+    localStorage.setItem(PANE_SIZES_KEY, JSON.stringify(paneSizes));
+  } catch {
+    // Storage can be full or disabled: the size still applies until the page reloads.
+  }
+}
+
+function buildSplitter(pane, label) {
+  const splitter = element('div', {
+    class: 'splitter', role: 'separator', tabindex: '0', 'aria-label': label,
+    title: 'Drag to resize, double-click to reset',
+  });
+  splitter.addEventListener('pointerdown', startPaneResize);
+  splitter.addEventListener('keydown', handleSplitterKey);
+  splitter.addEventListener('dblclick', () => resetPaneSize(splitter));
+  splitter.dataset.pane = pane;
+  return splitter;
+}
+
+// The pane a splitter resizes: the list's splitter sets its height when the reader is below.
+function splitterPane(splitter) {
+  if (splitter.dataset.pane === 'folders') return 'folders';
+  return view.root.dataset.layout === 'below' ? 'listHeight' : 'list';
+}
+
+// The smallest and largest size a pane can have in the window as it is now. The largest
+// leaves room for the panes to its right (or below), and never drops under the smallest.
+function paneLimits(name) {
+  const { root, foldersPane } = view;
+  const { min, max, rest } = PANE_SIZES[name];
+  let room;
+  if (name === 'folders') {
+    // Beside the reader there is also the message list to leave room for.
+    const after = PANE_SIZES.list.rest + (root.dataset.layout === 'right' ? PANE_SIZES.list.min : 0);
+    room = Math.min(max, root.clientWidth - after);
+  } else if (name === 'list') {
+    room = root.clientWidth - foldersPane.offsetWidth - rest;
+  } else {
+    room = root.clientHeight - rest;
+  }
+  return { min, max: Math.max(min, room) };
+}
+
+function clampPaneSize(name, size) {
+  const { min, max } = paneLimits(name);
+  return Math.round(Math.min(max, Math.max(min, size)));
+}
+
+// Sets the saved sizes on the mail view, shrunk to fit the window. Folders go first: the
+// list's room depends on their width.
+function applyPaneSizes() {
+  if (!view) return;
+  for (const name of Object.keys(PANE_SIZES)) {
+    const { variable } = PANE_SIZES[name];
+    if (paneSizes[name] === undefined) view.root.style.removeProperty(variable);
+    else view.root.style.setProperty(variable, `${clampPaneSize(name, paneSizes[name])}px`);
+  }
+  placeSplitters();
+}
+
+// Moves the splitters onto the borders they resize. They are laid over the grid rather than
+// in it, so the panes keep their grid places in every layout.
+function placeSplitters() {
+  if (!view) return;
+  const { root, foldersPane, listPane, splitters } = view;
+  const layout = root.dataset.layout;
+  splitters.folders.style.left = `${foldersPane.offsetLeft + foldersPane.offsetWidth}px`;
+  const list = splitters.list;
+  list.hidden = layout === 'off';
+  list.classList.toggle('splitter-row', layout === 'below');
+  if (layout === 'below') {
+    list.style.left = `${listPane.offsetLeft}px`;
+    list.style.top = `${listPane.offsetTop + listPane.offsetHeight}px`;
+  } else {
+    list.style.left = `${listPane.offsetLeft + listPane.offsetWidth}px`;
+    list.style.top = '';
+  }
+  for (const splitter of Object.values(splitters)) {
+    const name = splitterPane(splitter);
+    const { min, max } = paneLimits(name);
+    const pane = name === 'folders' ? foldersPane : listPane;
+    splitter.setAttribute('aria-orientation', name === 'listHeight' ? 'horizontal' : 'vertical');
+    splitter.setAttribute('aria-valuemin', String(min));
+    splitter.setAttribute('aria-valuemax', String(max));
+    splitter.setAttribute('aria-valuenow',
+      String(name === 'listHeight' ? pane.offsetHeight : pane.offsetWidth));
+  }
+}
+
+function setPaneSize(name, size) {
+  paneSizes[name] = clampPaneSize(name, size);
+  applyPaneSizes();
+}
+
+// Dragging a splitter. Pointer capture keeps the events coming while the pointer is over
+// the message frame or outside the window.
+function startPaneResize(event) {
+  if (event.button !== 0 || !view) return;
+  event.preventDefault();
+  const splitter = event.currentTarget;
+  const name = splitterPane(splitter);
+  const rows = name === 'listHeight';
+  const pane = name === 'folders' ? view.foldersPane : view.listPane;
+  const box = pane.getBoundingClientRect();
+  // Where on the splitter the pointer took hold, so the border does not jump under it.
+  const grab = rows ? event.clientY - box.bottom : event.clientX - box.right;
+  splitter.setPointerCapture(event.pointerId);
+  splitter.classList.add('dragging');
+  document.body.dataset.resizing = rows ? 'rows' : 'columns';
+
+  const move = (moveEvent) => {
+    const start = pane.getBoundingClientRect();
+    setPaneSize(name, rows
+      ? moveEvent.clientY - grab - start.top
+      : moveEvent.clientX - grab - start.left);
+  };
+  const stop = () => {
+    splitter.removeEventListener('pointermove', move);
+    splitter.removeEventListener('lostpointercapture', stop);
+    splitter.classList.remove('dragging');
+    delete document.body.dataset.resizing;
+    savePaneSizes();
+  };
+  splitter.addEventListener('pointermove', move);
+  // Fires on release and on cancel, once the capture ends.
+  splitter.addEventListener('lostpointercapture', stop);
+}
+
+// Arrow keys move a focused splitter; Shift moves it further.
+function handleSplitterKey(event) {
+  if (!view) return;
+  const splitter = event.currentTarget;
+  const name = splitterPane(splitter);
+  const keys = name === 'listHeight'
+    ? { ArrowUp: -1, ArrowDown: 1 }
+    : { ArrowLeft: -1, ArrowRight: 1 };
+  const direction = keys[event.key];
+  if (!direction) return;
+  event.preventDefault();
+  const pane = name === 'folders' ? view.foldersPane : view.listPane;
+  const current = name === 'listHeight' ? pane.offsetHeight : pane.offsetWidth;
+  setPaneSize(name, current + direction * (event.shiftKey ? PANE_BIG_STEP_PX : PANE_STEP_PX));
+  savePaneSizes();
+}
+
+function resetPaneSize(splitter) {
+  delete paneSizes[splitterPane(splitter)];
+  savePaneSizes();
+  applyPaneSizes();
 }
 
 // Shows the sync state on the refresh button: it spins while checking, turns red after a
@@ -1402,6 +1593,7 @@ function applySettings(settings) {
   state.settings = { ...DEFAULT_SETTINGS, ...settings };
   if (!view) return;
   view.root.dataset.layout = state.settings.layout;
+  applyPaneSizes();
   renderStatus();
   renderMessages();
   reloadMessage();

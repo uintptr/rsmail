@@ -294,6 +294,15 @@ Fonts and are chosen in the UI milestone.
   shows "Checking" for 0.8 s. The bar is always there, one line high, with rsmail's
   version (Cargo.toml's, put in the page by the server) on the right. Its text changes,
   nothing moves. Status changes never move the page's content.
+- **Resizable panes.** On wide screens a splitter sits on each pane border: folders |
+  list, and list | reader (which also holds the composer). With the reader below the list,
+  the second one sets the list's height. Drag it, or focus it with Tab and use the arrow
+  keys (16 px, 64 px with Shift); double-click resets the pane to its default. Sizes are
+  kept per browser in localStorage (`rsmail-pane-sizes`), not in the server's settings,
+  since a laptop and a large monitor want different ones. They are kept within limits
+  (folders 160-480 px, list at least 260 px wide or 120 px high, reader at least 320 px
+  wide or 160 px high), and shrink when the window does without losing the saved size.
+  Narrow screens show one pane at a time and have no splitters.
 - **Compose.** The composer takes the reader's place (the pencil in the list's header, or
   a reply or forward). Its toolbar: *Send* (also Ctrl+Enter), *Attach*, *Discard*, a
   saved-state icon (a check; a spinner while saving; red, with the reason in its tooltip,

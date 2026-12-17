@@ -527,14 +527,85 @@ body {
 
 /* Mail view: folders, message list, reader */
 
+/* The pane sizes come from the splitters (app.js sets the variables); without them each pane
+   has the default size given as the fallback. */
 .mail {
+  position: relative;
   display: grid;
-  grid-template-columns: 15rem minmax(20rem, 27rem) minmax(0, 1fr);
+  grid-template-columns:
+    var(--folders-width, 15rem) var(--list-width, minmax(20rem, 27rem)) minmax(0, 1fr);
   height: 100%;
+}
+
+/* A splitter is a strip laid over a pane border, wider than the line it shows so it is
+   easy to grab. app.js places it; the line lights up on hover, focus and while dragging. */
+.splitter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 3;
+  width: 9px;
+  margin-left: -5px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.splitter.splitter-row {
+  right: 0;
+  bottom: auto;
+  width: auto;
+  height: 9px;
+  margin: -5px 0 0;
+  cursor: row-resize;
+}
+
+.splitter[hidden] {
+  display: none;
+}
+
+.splitter::after {
+  position: absolute;
+  inset: 0 3px;
+  content: "";
+  transition: background-color 0.15s ease 0.1s;
+}
+
+.splitter.splitter-row::after {
+  inset: 3px 0;
+}
+
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  background: var(--pico-primary);
+}
+
+.splitter:focus-visible {
+  outline: none;
+}
+
+/* While a splitter is dragged: no text selection, the resize cursor everywhere, and the
+   message frame cannot take the pointer events. */
+body[data-resizing] {
+  user-select: none;
+}
+
+body[data-resizing="columns"] {
+  cursor: col-resize;
+}
+
+body[data-resizing="rows"] {
+  cursor: row-resize;
+}
+
+body[data-resizing] iframe {
+  pointer-events: none;
 }
 
 .pane {
   min-height: 0;
+  /* Pico gives <section> a bottom margin, which would leave a gap under the list and reader. */
+  margin: 0;
   overflow-y: auto;
   border-right: 1px solid var(--pico-muted-border-color);
 }
@@ -708,6 +779,9 @@ body {
 .message-row {
   position: relative;
   display: grid;
+  /* One column that may shrink below the sender's full name, so a narrow list cuts names
+     and subjects off with an ellipsis instead of scrolling sideways. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.1rem;
   padding: 0.7rem 1rem 0.7rem 1.4rem;
   border-bottom: 1px solid var(--pico-muted-border-color);
@@ -1552,7 +1626,8 @@ body {
 
 @media (max-width: 1200px) {
   .mail {
-    grid-template-columns: 13rem minmax(18rem, 22rem) minmax(0, 1fr);
+    grid-template-columns:
+      var(--folders-width, 13rem) var(--list-width, minmax(18rem, 22rem)) minmax(0, 1fr);
   }
 }
 
@@ -1561,11 +1636,11 @@ body {
 @media (min-width: 901px) {
   .mail[data-layout="below"],
   .mail[data-layout="off"] {
-    grid-template-columns: 15rem minmax(0, 1fr);
+    grid-template-columns: var(--folders-width, 15rem) minmax(0, 1fr);
   }
 
   .mail[data-layout="below"] {
-    grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-rows: var(--list-height, minmax(0, 1fr)) minmax(0, 2fr);
   }
 
   .mail[data-layout="below"] > .folders-pane {
@@ -1604,7 +1679,8 @@ body {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .mail > .pane {
+  .mail > .pane,
+  .mail > .splitter {
     display: none;
     border-right: 0;
   }
