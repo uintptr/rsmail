@@ -6,9 +6,11 @@ rsmail accepts connections only from nginx, so that header cannot be forged.
 
 ## The image
 
-`ghcr.io/uintptr/rsmail:latest` follows `main`, and `ghcr.io/uintptr/rsmail:sha-<commit>`
-pins one build. GitHub Actions (`.github/workflows/ci.yml`) builds and publishes it after
-formatting, clippy and the tests pass. It is built for linux/amd64 and linux/arm64,
+`ghcr.io/uintptr/rsmail:latest` is the latest release; `:0.1.0` pins one, and `:0.1`
+follows its patch releases. A release is a push to `main` that changes the `version` in
+`Cargo.toml`: GitHub Actions (`.github/workflows/ci.yml`) then checks formatting, clippy
+and the tests, publishes the image and tags the commit `v0.1.0`. Pushes that leave the
+version alone are only checked. It is built for linux/amd64 and linux/arm64,
 each on a runner of that kind, under one tag: Docker pulls the one that matches the
 server.
 

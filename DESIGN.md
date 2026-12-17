@@ -422,9 +422,10 @@ starts.
   dependencies in their own cached layer) into `debian:trixie-slim`: the same Debian
   release, so the same glibc, with a shell for troubleshooting (`docker compose exec
   rsmail bash`). An unprivileged user (65532) unless compose says otherwise. GitHub Actions checks every push
-  and pull request (fmt, clippy, tests) and publishes pushes to `main` as
-  `ghcr.io/uintptr/rsmail:latest` and `:sha-<commit>` (version tags as `1.2.3`), for
-  linux/amd64 and linux/arm64. Each architecture builds natively on its own runner
+  and pull request (fmt, clippy, tests). The version in `Cargo.toml` decides releases:
+  a push to `main` whose version has no `v<version>` tag yet publishes
+  `ghcr.io/uintptr/rsmail:<version>`, `:<major>.<minor>` and `:latest`, then creates the
+  tag. Other pushes publish nothing. Images are for linux/amd64 and linux/arm64. Each architecture builds natively on its own runner
   (GitHub's arm64 runners are free for public repositories; Rust under emulation would
   take many times longer), pushed by digest, and a last job puts both under the tags.
 - **Compose** (`deploy/compose.yaml`). Everything lives in the compose file's folder:

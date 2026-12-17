@@ -1,11 +1,11 @@
-# Checks every push and pull request; pushes to main and version tags (v1.2.3) also
-# publish the image to ghcr.io/<owner>/rsmail, for linux/amd64 and linux/arm64.
+# Checks every push and pull request. A push to main whose Cargo.toml version has no
+# v<version> tag yet is a release: the image is published to ghcr.io/<owner>/rsmail for
+# linux/amd64 and linux/arm64, and the tag is created.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -27,13 +27,40 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  # Is Cargo.toml's version new? It is when no v<version> tag exists yet.
+  version:
+    needs: check
+    # Pull requests are checked, never released.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      release: ${{ steps.read.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: read
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml's version ($version) is not of the form 1.2.3"
+            exit 1
+          fi
+          if [[ -n $(git ls-remote --tags origin "refs/tags/v$version") ]]; then
+            echo "v$version is already released: nothing to build."
+            release=false
+          else
+            echo "v$version is new: building and publishing it."
+            release=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
   # Each architecture is built on a runner of its own kind: compiling Rust under
   # emulation would take many times longer. Each build is pushed without a tag, by its
   # digest; `publish` then puts both under the tags.
   image:
-    needs: check
-    # Pull requests are checked, never published.
-    if: github.event_name == 'push'
+    needs: version
+    if: needs.version.outputs.release == 'true'
     strategy:
       matrix:
         include:
@@ -59,6 +86,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
       - id: build
         uses: docker/build-push-action@v6
         with:
@@ -84,12 +113,16 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: image
+    needs: [version, image]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # To create the v<version> tag.
+      contents: write
       packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
@@ -101,26 +134,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          # latest follows main; each commit also gets sha-<short>, and a v1.2.3 tag gets
-          # 1.2.3 and 1.2.
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
       # One tag, both architectures: Docker pulls the one that matches the machine.
+      # 1.2.3 pins this release, 1.2 follows its patches, latest follows releases.
       - name: Tag both builds
         working-directory: ${{ runner.temp }}/digests
         run: |
-          mapfile -t tags < <(jq -r '.tags[] | "--tag=" + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           sources=()
           for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
-      - name: Show what was published
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:${VERSION%.*}" --tag "$IMAGE:latest" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+      # Marks the version as released, so later pushes with the same version build
+      # nothing. A tag pushed with this workflow's token starts no new run.
+      - name: Tag the release
+        run: |
+          git tag "v$VERSION" "$GITHUB_SHA"
+          git push origin "v$VERSION"
