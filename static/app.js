@@ -2858,9 +2858,10 @@ function setUpBrandTyping() {
   };
   const step = () => {
     if (shown === target) {
-      // Done: blink a moment after typing, vanish after erasing.
-      caret.classList.add('idle');
-      timer = setTimeout(() => caret.remove(), target === 0 ? 0 : 600);
+      // Done: after typing, the caret blinks for as long as the name is hovered (or
+      // focused); after erasing, it goes.
+      if (target === 0) caret.remove();
+      else caret.classList.add('idle');
       return;
     }
     const forward = shown < target;
