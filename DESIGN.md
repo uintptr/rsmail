@@ -414,8 +414,9 @@ so neither holds configuration or secrets: those come from the server when the c
 starts.
 
 - **Image.** A multi-stage Dockerfile builds the release binary (`rust:1-slim-trixie`,
-  dependencies in their own cached layer) into `gcr.io/distroless/cc-debian13:nonroot`:
-  glibc and libgcc, no shell, user 65532, about 45 MB. GitHub Actions checks every push
+  dependencies in their own cached layer) into `debian:trixie-slim`: the same Debian
+  release, so the same glibc, with a shell for troubleshooting (`docker compose exec
+  rsmail bash`). An unprivileged user (65532) unless compose says otherwise. GitHub Actions checks every push
   and pull request (fmt, clippy, tests) and publishes pushes to `main` as
   `ghcr.io/uintptr/rsmail:latest` and `:sha-<commit>` (version tags as `1.2.3`), for
   linux/amd64 and linux/arm64. Each architecture builds natively on its own runner
@@ -425,8 +426,7 @@ starts.
   `data/` mounted at `/data` (the database plus the attachment cache), the key in
   `secret_key` (mounted as a Docker secret, read through `RSMAIL_SECRET_KEY_FILE`), and
   `.env`. rsmail runs as the folder's owner (`RSMAIL_USER`, uid:gid), so its files can be
-  read and copied without sudo. The image starts in `/`, which any user may open, and
-  `init: true` makes `docker stop` immediate. The container is on the same host as nginx and Authelia. Its port is
+  read and copied without sudo. `init: true` makes `docker stop` immediate. The container is on the same host as nginx and Authelia. Its port is
   published on `127.0.0.1` only, on a network with a fixed subnet: nginx's connections
   arrive from that network's gateway, the only address in `RSMAIL_TRUSTED_PROXIES`.
   Other containers are refused, even on rsmail's own network. With nginx in a container,

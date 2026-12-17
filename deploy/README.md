@@ -99,4 +99,5 @@ Back up `secret_key` as well. The database is of no use without it.
   so the host has to be trusted.
 - nginx must always set `Remote-User` itself (`proxy_set_header`), so a browser can never
   supply it.
-- rsmail runs as the unprivileged user in `RSMAIL_USER`, in an image without a shell.
+- rsmail runs as the unprivileged user in `RSMAIL_USER`. For troubleshooting, the image
+  has a shell: `docker compose exec rsmail bash`.

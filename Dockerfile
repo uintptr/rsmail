@@ -19,16 +19,18 @@ RUN touch src/main.rs \
     && cargo build --release --locked \
     && mkdir /data
 
-# Run: glibc and libgcc only, no shell, as an unprivileged user (65532). TLS uses bundled
-# root certificates, so the image needs no CA bundle.
-FROM gcr.io/distroless/cc-debian13:nonroot
+# Run: Debian 13 slim, the same release as the build stage (so the same glibc), with a
+# shell for troubleshooting (`docker compose exec rsmail bash`). TLS uses bundled root
+# certificates, so the image needs no CA bundle.
+FROM debian:trixie-slim
 COPY --from=build /src/target/release/rsmail /usr/local/bin/rsmail
-# The volume's mount point, owned by the user rsmail runs as: a new named volume takes
-# this owner, so rsmail can create its database there.
+# The data folder's mount point, owned by the default user below. deploy/compose.yaml
+# mounts a folder of the host here and runs rsmail as that folder's owner.
 COPY --from=build --chown=65532:65532 /data /data
-# The base image starts in /home/nonroot, which only user 65532 may open. rsmail looks for
-# a .env where it starts, and compose may run it as another user: / is open to all.
+# rsmail looks for a .env where it starts; / holds none and any user may open it.
 WORKDIR /
+# Unprivileged by default; compose's `user:` replaces it.
+USER 65532:65532
 # Every setting is a variable: see `rsmail --help` or DESIGN.md. Required:
 # RSMAIL_PUBLIC_URL, RSMAIL_TRUSTED_PROXIES, and RSMAIL_SECRET_KEY_FILE (or
 # RSMAIL_SECRET_KEY).
