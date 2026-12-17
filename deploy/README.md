@@ -10,9 +10,8 @@ rsmail accepts connections only from nginx, so that header cannot be forged.
 follows its patch releases. A release is a push to `main` that changes the `version` in
 `Cargo.toml`: GitHub Actions (`.github/workflows/ci.yml`) then checks formatting, clippy
 and the tests, publishes the image and tags the commit `v0.1.0`. Pushes that leave the
-version alone are only checked. It is built for linux/amd64 and linux/arm64,
-each on a runner of that kind, under one tag: Docker pulls the one that matches the
-server.
+version alone are only checked. It is built for linux/arm64 only for now (linux/amd64
+is commented out in the workflow and can come back), on a runner of that kind.
 
 The image holds the binary and nothing else: no configuration, no secrets. They reach
 the container when it starts.

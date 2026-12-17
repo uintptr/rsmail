@@ -1,6 +1,6 @@
 # Checks every push and pull request. A push to main whose Cargo.toml version has no
 # v<version> tag yet is a release: the image is published to ghcr.io/<owner>/rsmail for
-# linux/amd64 and linux/arm64, and the tag is created.
+# linux/arm64 (linux/amd64 is off for now: see the image job), and the tag is created.
 name: CI
 
 on:
@@ -57,16 +57,17 @@ jobs:
 
   # Each architecture is built on a runner of its own kind: compiling Rust under
   # emulation would take many times longer. Each build is pushed without a tag, by its
-  # digest; `publish` then puts both under the tags.
+  # digest; `publish` then puts them all under the tags.
   image:
     needs: version
     if: needs.version.outputs.release == 'true'
     strategy:
       matrix:
         include:
-          - platform: linux/amd64
-            runner: ubuntu-24.04
-            arch: amd64
+          # Off for now: the only server is arm64. Uncomment to build amd64 again.
+          # - platform: linux/amd64
+          #   runner: ubuntu-24.04
+          #   arch: amd64
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
             arch: arm64
@@ -134,9 +135,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # One tag, both architectures: Docker pulls the one that matches the machine.
+      # One tag for every architecture built: Docker pulls the one that matches the
+      # machine.
       # 1.2.3 pins this release, 1.2 follows its patches, latest follows releases.
-      - name: Tag both builds
+      - name: Tag the builds
         working-directory: ${{ runner.temp }}/digests
         run: |
           sources=()

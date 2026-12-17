@@ -434,9 +434,11 @@ starts.
   and pull request (fmt, clippy, tests). The version in `Cargo.toml` decides releases:
   a push to `main` whose version has no `v<version>` tag yet publishes
   `ghcr.io/uintptr/rsmail:<version>`, `:<major>.<minor>` and `:latest`, then creates the
-  tag. Other pushes publish nothing. Images are for linux/amd64 and linux/arm64. Each architecture builds natively on its own runner
-  (GitHub's arm64 runners are free for public repositories; Rust under emulation would
-  take many times longer), pushed by digest, and a last job puts both under the tags.
+  tag. Other pushes publish nothing. Images are for linux/arm64 only for now, the
+  server's architecture; linux/amd64 is commented out of the workflow's matrix, ready to
+  come back. Each architecture builds natively on its own runner (GitHub's arm64 runners
+  are free for public repositories; Rust under emulation would take many times longer),
+  pushed by digest, and a last job puts them all under the tags.
 - **Compose** (`deploy/compose.yaml`). Everything lives in the compose file's folder:
   `data/` mounted at `/data` (the database plus the attachment cache), the key in
   `secret_key` (mounted as a Docker secret, read through `RSMAIL_SECRET_KEY_FILE`), and
