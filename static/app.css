@@ -204,6 +204,15 @@ h3 {
   white-space: nowrap;
 }
 
+/* Pico shows a dropdown in a nav inline. The menu is placed against that inline box, and
+   the summary (a block) splits it into empty pieces at the summary's left edge: Firefox
+   then ends the menu there, beside the button instead of under it. As a block, the box
+   is the button's own. An id selector, to outrank Pico's `nav details.dropdown`. */
+#account-switcher {
+  display: block;
+  margin: 0;
+}
+
 /* An id selector, to outrank Pico's `details.dropdown > summary + ul { left: 0 }`. */
 #account-menu {
   right: 0;
