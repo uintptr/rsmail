@@ -409,10 +409,29 @@ scripted session.
 
 ## Deployment
 
-A multi-stage Dockerfile builds one binary into a slim runtime image. Data lives on one
-volume (`/data`: the database plus the attachment cache). There are no published ports;
-the container joins the reverse proxy's network, and the proxy applies Authelia forward
-auth to every route.
+Step by step in [deploy/README.md](deploy/README.md). The code and the images are public,
+so neither holds configuration or secrets: those come from the server when the container
+starts.
+
+- **Image.** A multi-stage Dockerfile builds the release binary (`rust:1-slim-trixie`,
+  dependencies in their own cached layer) into `gcr.io/distroless/cc-debian13:nonroot`:
+  glibc and libgcc, no shell, user 65532, about 45 MB. GitHub Actions checks every push
+  and pull request (fmt, clippy, tests) and publishes pushes to `main` as
+  `ghcr.io/uintptr/rsmail:latest` and `:sha-<commit>` (version tags as `1.2.3`).
+  linux/amd64 only.
+- **Compose** (`deploy/compose.yaml`). Everything lives in the compose file's folder:
+  `data/` mounted at `/data` (the database plus the attachment cache), the key in
+  `secret_key` (mounted as a Docker secret, read through `RSMAIL_SECRET_KEY_FILE`), and
+  `.env`. rsmail runs as the folder's owner (`RSMAIL_USER`, uid:gid), so its files can be
+  read and copied without sudo. The image starts in `/`, which any user may open, and
+  `init: true` makes `docker stop` immediate. The container is on the same host as nginx and Authelia. Its port is
+  published on `127.0.0.1` only, on a network with a fixed subnet: nginx's connections
+  arrive from that network's gateway, the only address in `RSMAIL_TRUSTED_PROXIES`.
+  Other containers are refused, even on rsmail's own network. With nginx in a container,
+  rsmail joins its network instead, and trusts nginx's fixed address there.
+- **nginx** (`deploy/nginx.conf`). Authelia's `auth_request` on every route, with
+  `Remote-User` always set by nginx, the WebSocket upgrade headers, and
+  `client_max_body_size 26m` for 25 MB attachments.
 
 ## Milestones
 
@@ -431,8 +450,9 @@ auth to every route.
    upload, SMTP send with undo, Sent handling, drafts, address suggestions, a signature
    per account. Registering rsmail as the browser's `mailto:` handler
    (`navigator.registerProtocolHandler`), a button on the Settings page.
-6. **Ship.** Search UI, the Dockerfile and a sample compose file with Authelia labels. Possibly a
-   *Log out* menu item that links to Authelia's logout page (an optional `--logout-url`).
+6. **Ship.** The image, its CI and the compose file with nginx notes (built, in testing).
+   Then the search UI. Possibly a *Log out* menu item that links to Authelia's logout
+   page (an optional `--logout-url`).
 
 ## Risks
 

@@ -1,0 +1,61 @@
+# rsmail on the Docker host that runs nginx and Authelia. See deploy/README.md.
+#
+# Next to this file:
+#   .env        RSMAIL_PUBLIC_URL=https://mail.example.com
+#               RSMAIL_USER=<uid>:<gid> (yours: `id -u` and `id -g`), and any other setting
+#   secret_key  the key that encrypts stored mail passwords
+#   data/       the database and the attachment cache
+name: rsmail
+
+services:
+  rsmail:
+    image: ghcr.io/uintptr/rsmail:latest
+    restart: unless-stopped
+    # A small init runs as PID 1 and passes `docker stop` on to rsmail, which then stops
+    # at once instead of after the 10 s timeout.
+    init: true
+    # rsmail runs as this user, so data/ and secret_key are that user's files: readable
+    # and copyable without sudo.
+    user: ${RSMAIL_USER:?put RSMAIL_USER=<uid>:<gid> in .env}
+    environment:
+      RSMAIL_PUBLIC_URL: ${RSMAIL_PUBLIC_URL:?put RSMAIL_PUBLIC_URL in .env}
+      # nginx on the host reaches the published port below through this network's
+      # gateway, so the gateway is the only address that may connect and name the user.
+      RSMAIL_TRUSTED_PROXIES: ${RSMAIL_TRUSTED_PROXIES:-172.29.53.1}
+      RSMAIL_SECRET_KEY_FILE: /run/secrets/rsmail_key
+      # Empty means the default (1024 MiB of downloaded attachments).
+      RSMAIL_CACHE_MB: ${RSMAIL_CACHE_MB:-}
+    secrets:
+      - rsmail_key
+    volumes:
+      # Make data/ before the first start: Docker would create a missing one owned by
+      # root, where rsmail cannot write.
+      - ./data:/data
+    ports:
+      # Loopback only: nginx on this host proxies to it, nothing else can reach it.
+      - "127.0.0.1:${RSMAIL_HOST_PORT:-8080}:8080"
+
+    # nginx in a container instead: remove `ports`, join nginx's network, and trust
+    # nginx's own address on it (give nginx a fixed address there). Trusting the whole
+    # network would let any container on it name a user.
+    # networks:
+    #   - default
+    #   - proxy
+    # environment:
+    #   RSMAIL_TRUSTED_PROXIES: 172.20.0.10
+
+networks:
+  default:
+    # A fixed subnet, so the gateway trusted above is known in advance. Change both if
+    # 172.29.53.0/24 is already in use on this host.
+    ipam:
+      config:
+        - subnet: 172.29.53.0/24
+          gateway: 172.29.53.1
+  # proxy:
+  #   external: true
+  #   name: <nginx's network>
+
+secrets:
+  rsmail_key:
+    file: ./secret_key

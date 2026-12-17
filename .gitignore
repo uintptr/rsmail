@@ -1,3 +1,5 @@
 /target
 .env
-/data
+data/
+# The deployment key, if compose is run from deploy/.
+secret_key

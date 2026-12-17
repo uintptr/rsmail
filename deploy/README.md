@@ -1,0 +1,100 @@
+# Deploying rsmail
+
+rsmail runs as one container on the Docker host that runs nginx and Authelia. nginx
+signs users in through Authelia and passes the user name in the `Remote-User` header;
+rsmail accepts connections only from nginx, so that header cannot be forged.
+
+## The image
+
+`ghcr.io/uintptr/rsmail:latest` follows `main`, and `ghcr.io/uintptr/rsmail:sha-<commit>`
+pins one build. GitHub Actions (`.github/workflows/ci.yml`) builds and publishes it after
+formatting, clippy and the tests pass. It is built for linux/amd64 only.
+
+The image holds the binary and nothing else: no configuration, no secrets. They reach
+the container when it starts.
+
+## First start
+
+1. On the server, make a folder (for example `/opt/rsmail`) owned by the user rsmail
+   should run as (yours, or a dedicated account), and copy
+   [`compose.yaml`](compose.yaml) into it. Everything rsmail keeps stays in this folder.
+2. In that folder, as that user:
+
+   ```
+   mkdir data
+   cat > .env <<EOF
+   RSMAIL_PUBLIC_URL=https://mail.example.com
+   RSMAIL_USER=$(id -u):$(id -g)
+   EOF
+   (umask 077; openssl rand -base64 32 > secret_key)
+   ```
+
+   - `data/` gets the database and the downloaded attachments. Make it before the first
+     start: Docker would create a missing one owned by root, and rsmail would stop with
+     "creating /data/attachments: Permission denied".
+   - `RSMAIL_USER` is who rsmail runs as, so its files are yours: no sudo, and they can
+     be copied as they are.
+   - `secret_key` encrypts the stored mail passwords. Keep a copy somewhere safe, such as
+     a password manager. Without it, the stored passwords cannot be decrypted and every
+     account has to be entered again.
+
+3. Start it:
+
+   ```
+   docker compose up -d
+   docker compose logs -f     # ends with "listening on 0.0.0.0:8080"
+   ```
+
+4. In nginx, point the site at `http://127.0.0.1:8080`, keeping your Authelia snippets.
+   [`nginx.conf`](nginx.conf) shows what rsmail needs: the `Remote-User` header, the
+   WebSocket headers for live updates, and `client_max_body_size` for attachments (nginx
+   refuses uploads over 1 MB by default). Then reload nginx.
+5. Open the public URL, sign in through Authelia, and add your mail accounts.
+
+Port 8080 on the host is taken? Set `RSMAIL_HOST_PORT` in `.env` and change nginx's
+`proxy_pass` to match. Is `172.29.53.0/24` used on the host already? Change the subnet
+and gateway in `compose.yaml`, and `RSMAIL_TRUSTED_PROXIES` to the new gateway.
+
+## Settings
+
+Every setting is a variable in `.env` (see the Configuration table in
+[DESIGN.md](../DESIGN.md)), passed on by `compose.yaml`: `RSMAIL_CACHE_MB` limits the
+attachment cache (default 1024 MiB). For debug logs, add
+`RUST_LOG: info,rsmail=debug,html5ever=error` under `environment`.
+
+## Updating
+
+```
+docker compose pull
+docker compose up -d
+```
+
+Database migrations run at startup. Take a backup before updating.
+
+## Backups
+
+Everything is in the folder: `data/` (the database, and downloaded attachments, which can
+always be downloaded again), `secret_key`, `.env` and `compose.yaml`. Copy `data/` while
+rsmail is stopped, so the database and its `-wal` file are copied as one:
+
+```
+docker compose stop
+cp -a data "backup-$(date +%F)"
+docker compose start
+```
+
+With `sqlite3` installed on the host, `sqlite3 data/rsmail.db ".backup rsmail.db.bak"`
+copies the database without stopping rsmail.
+
+Back up `secret_key` as well. The database is of no use without it.
+
+## Security
+
+- Only nginx reaches rsmail: the port is published on the loopback address, and rsmail
+  accepts connections only from this network's gateway, which is where nginx's
+  connections come from. Anything else is refused and logged ("the peer is not in
+  RSMAIL_TRUSTED_PROXIES"). Programs running on the host itself can also reach the port,
+  so the host has to be trusted.
+- nginx must always set `Remote-User` itself (`proxy_set_header`), so a browser can never
+  supply it.
+- rsmail runs as the unprivileged user in `RSMAIL_USER`, in an image without a shell.

@@ -1,0 +1,6 @@
+# Only Cargo.toml, Cargo.lock, src and static go into the build.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!static
