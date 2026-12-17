@@ -1,6 +1,6 @@
 [package]
 name = "rsmail"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "Self-hosted webmail with background sync"
 
