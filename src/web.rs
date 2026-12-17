@@ -29,7 +29,7 @@ use crate::jobs::{self, Job, Workers};
 use crate::mailbox::{self, MessageFlag, MessageView, PageCursor};
 use crate::notify::Notice;
 use crate::services::Services;
-use crate::settings::{self, Reading, RemoteImages, SettingsInput};
+use crate::settings::{self, Density, Reading, RemoteImages, SettingsInput};
 use crate::sync;
 
 const INDEX_TEMPLATE: &str = include_str!("../static/index.html");
@@ -555,6 +555,12 @@ struct TrustInput {
     sender: String,
 }
 
+/// Body of `PUT /api/settings/list-density`.
+#[derive(Deserialize)]
+struct DensityInput {
+    list_density: Density,
+}
+
 /// Answer to readying an attachment that is already downloaded.
 #[derive(Serialize)]
 struct Ready {
@@ -963,6 +969,11 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         (POST) (/api/settings/trusted-senders) => {
             let input: TrustInput = json_input(request)?;
             settings::trust_sender(&conn, user, &input.sender)?;
+            Ok(Response::empty_204())
+        },
+        (PUT) (/api/settings/list-density) => {
+            let input: DensityInput = json_input(request)?;
+            settings::set_density(&conn, user, input.list_density)?;
             Ok(Response::empty_204())
         },
         (POST) (/api/settings/ntfy-test) => {
@@ -1558,6 +1569,32 @@ mod tests {
         assert_eq!(read["ntfy_topic"], "joe-mail");
         assert_eq!(read["ntfy_has_token"], true);
         assert!(read.get("ntfy_token").is_none());
+    }
+
+    #[test]
+    fn the_list_density_has_its_own_call() {
+        let state = state();
+        let density_url = "/api/settings/list-density";
+
+        let before = json_body(send(&state, "GET", "/api/settings", None));
+        let roomy = send(
+            &state,
+            "PUT",
+            density_url,
+            Some(json!({"list_density": "comfortable"})),
+        );
+        let refused = send(
+            &state,
+            "PUT",
+            density_url,
+            Some(json!({"list_density": "tiny"})),
+        );
+        let after = json_body(send(&state, "GET", "/api/settings", None));
+
+        assert_eq!(before["list_density"], "compact");
+        assert_eq!(roomy.status_code, 204);
+        assert_eq!(refused.status_code, 400);
+        assert_eq!(after["list_density"], "comfortable");
     }
 
     /// Does a worker's part of a download by hand (the test account's password does not

@@ -269,6 +269,12 @@ CREATE INDEX draft_files_by_draft ON draft_files (draft_id);
 ALTER TABLE user_settings ADD COLUMN ntfy_open TEXT NOT NULL DEFAULT 'rsmail'
     CHECK (ntfy_open IN ('rsmail', 'mail', 'gmail'));
 "#,
+    r#"
+-- How tall the message list's rows are: 'compact' (sender, date and subject) or
+-- 'comfortable' (also a preview, the start of the message).
+ALTER TABLE user_settings ADD COLUMN list_density TEXT NOT NULL DEFAULT 'compact'
+    CHECK (list_density IN ('compact', 'comfortable'));
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

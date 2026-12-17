@@ -174,8 +174,9 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
 ```
 users           (id, username UNIQUE)                         -- from Remote-User
 user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
-                 ntfy_open, time_format, layout, min_font_px, mark_read_delay,
-                 body_format, remote_images, quote_levels) -- one row, for all accounts
+                 ntfy_open, time_format, layout, list_density, min_font_px,
+                 mark_read_delay, body_format, remote_images, quote_levels)
+                                                       -- one row, for all accounts
 trusted_senders (user_id, pattern)                     -- address or domain, lowercase
 accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
@@ -284,6 +285,15 @@ Fonts and are chosen in the UI milestone.
   unread mail. The loaded rows and the count change at once; a toast says how many were
   marked, and a refusal puts everything back with a red toast. The same messages in
   other folders (Gmail labels) are marked too.
+- **List density.** The list is compact by default: the sender and date on one line, the
+  subject and the row's icons on the next, with little padding, so nearly twice as many
+  rows fit as with previews. *Show previews*, a toggle in the list's header between the
+  double check and the pencil (`aria-pressed`, tinted only while on), adds a line with
+  the start of each message. It is a setting saved on the server, so it follows the user
+  to every browser, but it has its own call (`PUT /api/settings/list-density`) rather
+  than going through the settings form: a click in the header should not send back the
+  whole form as that browser last loaded it. Switching keeps the first row in sight
+  where it was.
 - **Reader.** A one-row toolbar above the message, its labels shown when the reader is
   wide enough: *Reply*, *Reply all*, *Forward*, *Archive* (to the Archive folder, or Gmail's All Mail), *Delete* (to
   Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*,

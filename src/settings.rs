@@ -131,6 +131,17 @@ choice! {
 }
 
 choice! {
+    /// How tall the message list's rows are.
+    Density {
+        /// Sender and date, then subject, with little padding: nearly twice as many rows
+        /// fit as with previews.
+        Compact = "compact",
+        /// Sender and date, subject, and a preview: the start of the message.
+        Comfortable = "comfortable",
+    }
+}
+
+choice! {
     /// Which part to show when a message has both.
     BodyFormat {
         /// The HTML part.
@@ -167,6 +178,8 @@ pub struct SettingsView {
     pub time_format: TimeFormat,
     /// Where the reader sits.
     pub layout: Layout,
+    /// How tall the message list's rows are.
+    pub list_density: Density,
     /// Smallest text size in message bodies, in pixels; `None` keeps the sender's sizes.
     pub min_font_px: Option<u32>,
     /// Seconds before an open message is marked read; `None` never marks it.
@@ -191,6 +204,7 @@ impl Default for SettingsView {
             ntfy_open: TapOpens::default(),
             time_format: TimeFormat::default(),
             layout: Layout::default(),
+            list_density: Density::default(),
             min_font_px: None,
             mark_read_delay: DEFAULT_MARK_READ_DELAY,
             body_format: BodyFormat::default(),
@@ -207,6 +221,8 @@ fn default_mark_read_delay() -> Option<u32> {
 }
 
 /// The settings form as submitted by the browser. A missing field takes its default.
+/// The list density is not part of it: it has its own call (`set_density`), and saving the
+/// form leaves it as it is.
 #[derive(Debug, Deserialize)]
 pub struct SettingsInput {
     /// Empty turns pushes off.
@@ -360,7 +376,7 @@ pub fn get(conn: &Connection, user: UserId) -> rusqlite::Result<SettingsView> {
         .prepare_cached(
             "SELECT ntfy_url, ntfy_topic, ntfy_token_enc IS NOT NULL, ntfy_detail, \
              time_format, layout, min_font_px, mark_read_delay, body_format, remote_images, \
-             quote_levels, ntfy_open FROM user_settings WHERE user_id = ?1",
+             quote_levels, ntfy_open, list_density FROM user_settings WHERE user_id = ?1",
         )?
         .query_row([user], |row| {
             Ok(SettingsView {
@@ -371,6 +387,7 @@ pub fn get(conn: &Connection, user: UserId) -> rusqlite::Result<SettingsView> {
                 ntfy_open: TapOpens::parse(&row.get::<_, String>(11)?),
                 time_format: TimeFormat::parse(&row.get::<_, String>(4)?),
                 layout: Layout::parse(&row.get::<_, String>(5)?),
+                list_density: Density::parse(&row.get::<_, String>(12)?),
                 min_font_px: row.get(6)?,
                 mark_read_delay: row.get(7)?,
                 body_format: BodyFormat::parse(&row.get::<_, String>(8)?),
@@ -448,6 +465,23 @@ pub fn trust_sender(conn: &Connection, user: UserId, raw: &str) -> Result<(), Se
         "INSERT OR IGNORE INTO trusted_senders (user_id, pattern) VALUES (?1, ?2)",
     )?
     .execute(params![user, pattern])?;
+    Ok(())
+}
+
+/// Stores how tall the message list's rows are. The list's header switches it with one
+/// click, so it is saved on its own: sending the whole settings form from there would also
+/// write back whatever that browser loaded earlier, undoing changes made elsewhere since.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn set_density(conn: &Connection, user: UserId, density: Density) -> rusqlite::Result<()> {
+    // A user who never saved settings has no row yet; the other columns take their defaults.
+    conn.prepare_cached(
+        "INSERT INTO user_settings (user_id, list_density) VALUES (?1, ?2) \
+         ON CONFLICT (user_id) DO UPDATE SET list_density = excluded.list_density",
+    )?
+    .execute(params![user, density.as_str()])?;
     Ok(())
 }
 
@@ -745,6 +779,43 @@ mod tests {
                 .all(|result| matches!(result, Err(SettingsError::Invalid(_))))
         );
         assert_eq!(get(&conn, joe).expect("read"), saved);
+    }
+
+    #[test]
+    fn the_list_density_is_saved_on_its_own_and_the_form_keeps_it() {
+        let pool = test_pool();
+        let conn = pool.get().expect("connection");
+        let cipher = SecretCipher::new(&SecretBox::new(Box::new([3; 32])));
+        let joe = user(&conn, "joe");
+        let ann = user(&conn, "ann");
+
+        let default = get(&conn, joe).expect("read").list_density;
+        // Joe has no settings row yet; Ann has one, made before she chose a density.
+        set_density(&conn, joe, Density::Comfortable).expect("saved");
+        save(&conn, &cipher, ann, &input(json!({"layout": "below"}))).expect("saved");
+        let stored_default = get(&conn, ann).expect("read").list_density;
+        set_density(&conn, ann, Density::Comfortable).expect("saved");
+        let form = save(
+            &conn,
+            &cipher,
+            ann,
+            &input(json!({"layout": "off", "list_density": "compact"})),
+        )
+        .expect("saved again");
+
+        assert_eq!(
+            (default, stored_default),
+            (Density::Compact, Density::Compact)
+        );
+        assert_eq!(
+            get(&conn, joe).expect("read").list_density,
+            Density::Comfortable
+        );
+        assert_eq!(get(&conn, joe).expect("read").layout, Layout::Right);
+        assert_eq!(
+            (form.layout, form.list_density),
+            (Layout::Off, Density::Comfortable)
+        );
     }
 
     #[test]

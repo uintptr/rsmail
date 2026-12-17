@@ -647,6 +647,12 @@ body[data-resizing] iframe {
   margin: 0;
 }
 
+/* A toggle that is on, such as the message list's previews. */
+.icon-button[aria-pressed="true"] {
+  background: var(--rs-accent-soft);
+  color: var(--pico-primary);
+}
+
 .narrow-only {
   display: none;
 }
@@ -924,6 +930,32 @@ body[data-resizing] iframe {
   .row-action.failed {
     opacity: 1;
   }
+}
+
+/* Compact list (the default): no preview line, and less padding. The subject shares its
+   line with the row's actions, which otherwise sit beside the preview. */
+.message-list.compact .message-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.5rem;
+  padding-block: 0.35rem;
+}
+
+.message-list.compact .row-top {
+  grid-column: 1 / -1;
+}
+
+/* Its children become items of the row's grid: the preview is hidden, and the actions go
+   in the second column, beside the subject. */
+.message-list.compact .row-bottom {
+  display: contents;
+}
+
+.message-list.compact .row-snippet {
+  display: none;
+}
+
+.message-list.compact .message-row.unread::before {
+  top: 0.75rem;
 }
 
 /* The row being dragged to a folder. */

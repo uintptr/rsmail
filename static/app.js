@@ -28,6 +28,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const DEFAULT_SETTINGS = {
   time_format: 'auto',
   layout: 'right',
+  list_density: 'compact',
   min_font_px: null,
   mark_read_delay: 1,
   body_format: 'html',
@@ -333,6 +334,12 @@ function buildMailView(account) {
     type: 'button', class: 'icon-button', 'data-action': 'mark-folder-read',
     title: 'Mark all as read', 'aria-label': 'Mark all as read', disabled: '',
   }, icon('check-check'));
+  // A toggle: aria-pressed says whether previews show, so its label stays the same. Off by
+  // default (the compact list), so it only lights up when previews are on.
+  const previews = element('button', {
+    type: 'button', class: 'icon-button', 'data-action': 'toggle-previews',
+    title: 'Show previews', 'aria-label': 'Show previews', 'aria-pressed': 'false',
+  }, icon('unfold'));
   const compose = element('button', {
     type: 'button', class: 'icon-button', 'data-action': 'compose',
     title: 'New message (c)', 'aria-label': 'New message',
@@ -345,7 +352,7 @@ function buildMailView(account) {
         type: 'button', class: 'icon-button narrow-only', 'data-action': 'show-folders',
         'aria-label': 'Folders',
       }, icon('menu')),
-      listTitle, newMail, markRead, compose),
+      listTitle, newMail, markRead, previews, compose),
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
@@ -371,7 +378,7 @@ function buildMailView(account) {
 
   return {
     accountId: account.id, root, title, refresh, status, folderList, foldersPane,
-    listPane, listTitle, newMail, markRead, list, sentinel, reader, observer, splitters,
+    listPane, listTitle, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
     resizeObserver,
   };
 }
@@ -393,6 +400,7 @@ function openMailView(account) {
   });
   listGeneration += 1;
   view = buildMailView(account);
+  applyDensity();
   dom.content.replaceChildren(view.root);
   applyPaneSizes();
   renderStatus();
@@ -404,6 +412,44 @@ function openMailView(account) {
 
 function setPane(name) {
   if (view) view.root.dataset.view = name;
+}
+
+// List density. Compact rows (the default) leave out the preview line and some padding, so
+// more of them fit; the header's toggle adds the previews. A setting saved on the server,
+// so it follows the user to every browser.
+
+function applyDensity() {
+  if (!view) return;
+  const compact = state.settings.list_density === 'compact';
+  view.list.classList.toggle('compact', compact);
+  view.previews.setAttribute('aria-pressed', String(!compact));
+}
+
+// Switches the list's density. Every row changes height, which would scroll the list away
+// from what was on screen, so the first row in sight is put back where it was.
+function setDensity(density) {
+  if (!view) return;
+  const pane = view.listPane;
+  const below = pane.getBoundingClientRect().top + pane.querySelector('.pane-head').offsetHeight;
+  const anchor = [...view.list.children].find((row) => row.getBoundingClientRect().bottom > below);
+  const before = anchor?.getBoundingClientRect().top;
+  state.settings.list_density = density;
+  applyDensity();
+  if (anchor && pane.scrollTop > 0) pane.scrollTop += anchor.getBoundingClientRect().top - before;
+}
+
+// The list header's toggle: switches at once, then saves. A refusal switches back.
+async function togglePreviews() {
+  const before = state.settings.list_density;
+  const wanted = before === 'compact' ? 'comfortable' : 'compact';
+  setDensity(wanted);
+  try {
+    await api('PUT', '/api/settings/list-density', { list_density: wanted });
+  } catch (error) {
+    // Unless a later click already changed it again.
+    if (state.settings.list_density === wanted) setDensity(before);
+    showToast(`Could not save the list's density: ${error.message}`, { failed: true });
+  }
 }
 
 // Resizable panes. A splitter sits on each pane border; dragging it sets a CSS variable on the
@@ -1629,6 +1675,7 @@ function applySettings(settings) {
   if (!view) return;
   view.root.dataset.layout = state.settings.layout;
   applyPaneSizes();
+  applyDensity();
   renderStatus();
   renderMessages();
   reloadMessage();
@@ -2620,6 +2667,7 @@ function runAction(name) {
       renderReader();
       break;
     case 'mark-folder-read': markFolderRead(); break;
+    case 'toggle-previews': togglePreviews(); break;
     case 'show-new':
       view.listPane.scrollTop = 0;
       loadFirstPage();
