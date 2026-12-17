@@ -39,6 +39,8 @@ const INBOX: &str = "INBOX";
 const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
 /// Gmail's IMAP server. Gmail files mail sent through its SMTP server in Sent by itself.
 const GMAIL_IMAP: &str = "imap.gmail.com";
+/// Most messages in one `SetFlags` job.
+const FLAG_BATCH: usize = 500;
 
 /// Work for an account's worker. Stored as JSON, tagged by `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +54,16 @@ pub enum Job {
     SetFlag {
         /// The message.
         message: MessageId,
+        /// The flag.
+        flag: MessageFlag,
+        /// Set (`true`) or cleared.
+        on: bool,
+    },
+    /// Copy a flag change on many messages, already made locally, to the server: one write
+    /// per folder that holds them, rather than one per message.
+    SetFlags {
+        /// The messages, at most `FLAG_BATCH` of them.
+        messages: Vec<MessageId>,
         /// The flag.
         flag: MessageFlag,
         /// Set (`true`) or cleared.
@@ -185,6 +197,33 @@ pub fn enqueue_flag(
     conn.prepare_cached("DELETE FROM jobs WHERE account_id = ?1 AND payload = ?2")?
         .execute(params![account, opposite])?;
     enqueue(conn, account, Job::SetFlag { message, flag, on })
+}
+
+/// Queues a flag change on many messages, already made locally, in jobs of at most
+/// `FLAG_BATCH` messages each, so one job's UID list stays a short IMAP command.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn enqueue_flags(
+    conn: &Connection,
+    account: AccountId,
+    messages: &[MessageId],
+    flag: MessageFlag,
+    on: bool,
+) -> anyhow::Result<()> {
+    for batch in messages.chunks(FLAG_BATCH) {
+        enqueue(
+            conn,
+            account,
+            Job::SetFlags {
+                messages: batch.to_vec(),
+                flag,
+                on,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Takes the account's oldest job that may run at `now` off the queue. The job is deleted
@@ -497,6 +536,49 @@ impl<'a> Worker<'a> {
             .map(|_| ());
         if written.is_err() {
             let folders: Vec<FolderId> = places.iter().map(|place| place.folder).collect();
+            self.resync(&folders)?;
+        }
+        written
+    }
+
+    /// Copies a flag change on many messages to the server: their UIDs are gathered by
+    /// folder, and each folder gets one write. A refused write is undone by a resync, as
+    /// for a single message.
+    fn set_flags(
+        &mut self,
+        messages: &[MessageId],
+        flag: MessageFlag,
+        on: bool,
+    ) -> anyhow::Result<()> {
+        // (folder, its name, the UIDs there), in the order the folders are first seen.
+        let mut by_folder: Vec<(FolderId, String, Vec<u32>)> = Vec::new();
+        {
+            let conn = self.services.pool.get()?;
+            for message in messages {
+                // Messages deleted meanwhile have no places left.
+                for place in mailbox::places(&conn, *message)? {
+                    match by_folder
+                        .iter_mut()
+                        .find(|(folder, ..)| *folder == place.folder)
+                    {
+                        Some((.., uids)) => uids.push(place.uid),
+                        None => by_folder.push((place.folder, place.name, vec![place.uid])),
+                    }
+                }
+            }
+        }
+        if by_folder.is_empty() {
+            return Ok(());
+        }
+        let written = self
+            .on_server(|store| {
+                by_folder
+                    .iter()
+                    .try_for_each(|(_, name, uids)| store.set_flags(name, uids, flag.flags(), on))
+            })
+            .map(|_| ());
+        if written.is_err() {
+            let folders: Vec<FolderId> = by_folder.iter().map(|(folder, ..)| *folder).collect();
             self.resync(&folders)?;
         }
         written
@@ -918,6 +1000,7 @@ impl<'a> Worker<'a> {
             }
             Job::Sync => self.sync(),
             Job::SetFlag { message, flag, on } => self.set_flag(message, flag, on),
+            Job::SetFlags { messages, flag, on } => self.set_flags(&messages, flag, on),
             Job::Move {
                 message,
                 folder,
@@ -1756,6 +1839,76 @@ pub(crate) mod tests {
         assert_eq!(waiting, 1);
         assert_eq!(server.writes, 1);
         assert!(server.folders[0].messages[0].flags.contains(Flags::SEEN));
+    }
+
+    #[test]
+    fn marking_a_folder_read_writes_once_per_folder() {
+        let test = test_services();
+        let services = &test.services;
+        {
+            let mut server = test.server.lock().expect("server lock");
+            for uid in 2..=3 {
+                let message_id = format!("m{uid}@x");
+                server.folders[0].deliver(FakeMessage::text(uid, &message_id, "More", "Text"));
+            }
+        }
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        {
+            let conn = services.pool.get().expect("connection");
+            let inbox: FolderId = conn
+                .query_row("SELECT id FROM folders WHERE role = 'inbox'", [], |row| {
+                    row.get(0)
+                })
+                .expect("inbox");
+            let marked = mailbox::mark_folder_read(&conn, user, inbox)
+                .expect("marked")
+                .expect("found");
+            enqueue_flags(&conn, account, &marked.messages, MessageFlag::Seen, true)
+                .expect("queued");
+        }
+        let waiting = pending(services).len();
+        drain(services, account).expect("written");
+
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(waiting, 1);
+        assert_eq!(server.writes, 1);
+        assert_eq!(server.folders[0].messages.len(), 3);
+        assert!(
+            server.folders[0]
+                .messages
+                .iter()
+                .all(|message| message.flags.contains(Flags::SEEN))
+        );
+    }
+
+    #[test]
+    fn flag_batches_hold_at_most_500_messages() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = account_with_password(services, "right");
+        let messages: Vec<MessageId> = (1..=1001).map(MessageId::from).collect();
+
+        enqueue_flags(
+            &services.pool.get().expect("connection"),
+            account,
+            &messages,
+            MessageFlag::Seen,
+            true,
+        )
+        .expect("queued");
+
+        let sizes: Vec<usize> = pending(services)
+            .iter()
+            .map(
+                |payload| match serde_json::from_str(payload).expect("a job") {
+                    Job::SetFlags { messages, .. } => messages.len(),
+                    other => panic!("a flag batch expected: {other:?}"),
+                },
+            )
+            .collect();
+        assert_eq!(sizes, [500, 500, 1]);
     }
 
     #[test]

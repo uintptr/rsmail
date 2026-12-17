@@ -43,7 +43,7 @@ const ORIGIN_PLACEHOLDER: &str = "{{PUBLIC_ORIGIN}}";
 /// Where the page shows rsmail's version, in its status bar.
 const VERSION_PLACEHOLDER: &str = "{{VERSION}}";
 /// rsmail's version: Cargo.toml's, which also names the release and its image.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wraps a message's cleaned HTML for the reader's iframe. Mail is designed for a white
 /// page, so it gets one in both themes. The reader's own style rules follow this, then
@@ -460,6 +460,41 @@ fn set_flags(
     Ok(Response::empty_204())
 }
 
+/// Marks every unread message of a folder read: at once in the local copy (and in the
+/// user's other tabs), then on the server through the account's worker, a batch of
+/// messages per IMAP command. Answers how many messages were marked.
+fn mark_folder_read(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    id: FolderId,
+) -> Result<Response, AppError> {
+    let tx = conn.transaction()?;
+    let marked = mailbox::mark_folder_read(&tx, user, id)?.ok_or(AppError::NotFound)?;
+    jobs::enqueue_flags(
+        &tx,
+        marked.account,
+        &marked.messages,
+        MessageFlag::Seen,
+        true,
+    )?;
+    tx.commit()?;
+    if !marked.messages.is_empty() {
+        state.workers.wake(marked.account);
+        announce_changes(state, user, marked.account, &marked.folders);
+    }
+    Ok(Response::json(&FolderMarkedView {
+        marked: marked.messages.len(),
+    }))
+}
+
+/// The answer to marking a folder read.
+#[derive(Serialize)]
+struct FolderMarkedView {
+    /// How many messages were unread and are now read.
+    marked: usize,
+}
+
 /// A move of a message out of `from` into `to`.
 #[derive(Deserialize)]
 struct MoveInput {
@@ -852,6 +887,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         },
         (GET) (/api/folders/{id: FolderId}/messages) => {
             list_messages(&conn, user, id, request)
+        },
+        (POST) (/api/folders/{id: FolderId}/read) => {
+            mark_folder_read(state, &mut conn, user, id)
         },
         (GET) (/api/messages/{id: MessageId}) => {
             get_message(state, &conn, user, id)
@@ -1366,6 +1404,27 @@ mod tests {
         assert_eq!(missing.status_code, 404);
         let event = tab.try_recv().expect("other tabs told");
         assert!(event.contains("mailbox_changed"), "{event}");
+    }
+
+    #[test]
+    fn a_folder_can_be_marked_read_over_the_api() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let inbox = json_body(send(&state, "GET", &folders_url, None))[0]["id"].clone();
+        let url = format!("/api/folders/{inbox}/read");
+
+        let marked = json_body(send(&state, "POST", &url, None));
+        let folders = json_body(send(&state, "GET", &folders_url, None));
+        let again = json_body(send(&state, "POST", &url, None));
+        let missing = send(&state, "POST", "/api/folders/999/read", None);
+        let stranger = send_as(&state, "eve", "POST", &url, None);
+
+        assert_eq!(marked, json!({"marked": 1}));
+        assert_eq!(folders[0]["unread"], 0);
+        assert_eq!(again, json!({"marked": 0}));
+        assert_eq!(missing.status_code, 404);
+        assert_eq!(stranger.status_code, 404);
     }
 
     #[test]

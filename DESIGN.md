@@ -135,6 +135,11 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
   - *Flags* (`SetFlag`: `\Seen` or `\Flagged`) send `UID STORE <uid> +FLAGS.SILENT (...)`
     (or `-FLAGS`) in every folder that holds the message. A waiting job for the opposite
     state is dropped when a new one is queued, so the latest click wins.
+  - *Mark all as read* (`SetFlags`) does the same for many messages: their UIDs are
+    gathered by folder, and each folder gets one `UID STORE <set>` (ranges, as `1:40,52`).
+    A job holds at most 500 messages, so a large folder becomes a few jobs rather than
+    one IMAP command per message. Only the messages unread locally are sent, never `1:*`,
+    so mail that arrives meanwhile stays unread.
   - *Move* (`Move`) uses `UID MOVE` when the server has MOVE. Otherwise it is `UID COPY`,
     then `\Deleted` on those UIDs, then `UID EXPUNGE` of those UIDs only, which needs
     UIDPLUS. Without UIDPLUS the moved originals stay flagged `\Deleted` rather than
@@ -259,6 +264,12 @@ Fonts and are chosen in the UI milestone.
   dragged onto a sidebar folder moves there, as *Move to...* does: the dragged row fades,
   a pill with the subject follows the pointer, and the folder under it gets a ring (not
   the folder the message is in). A refused move marks the row's trash icon.
+- **Mark all as read.** A double check in the list's header, next to the pencil, marks
+  every message of the open folder read, loaded or not (`POST /api/folders/{id}/read`,
+  which answers how many). It is always there, and disabled while the folder has no
+  unread mail. The loaded rows and the count change at once; a toast says how many were
+  marked, and a refusal puts everything back with a red toast. The same messages in
+  other folders (Gmail labels) are marked too.
 - **Reader.** A one-row toolbar above the message, its labels shown when the reader is
   wide enough: *Reply*, *Reply all*, *Forward*, *Archive* (to the Archive folder, or Gmail's All Mail), *Delete* (to
   Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*,

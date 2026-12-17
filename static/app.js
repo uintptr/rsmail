@@ -327,6 +327,12 @@ function buildMailView(account) {
   const listTitle = element('h2', {});
   const newMail = element('button', { type: 'button', class: 'new-mail', 'data-action': 'show-new', hidden: '' },
     'New mail');
+  // Always there, and disabled while the folder has no unread mail, so the header never
+  // shifts.
+  const markRead = element('button', {
+    type: 'button', class: 'icon-button', 'data-action': 'mark-folder-read',
+    title: 'Mark all as read', 'aria-label': 'Mark all as read', disabled: '',
+  }, icon('check-check'));
   const compose = element('button', {
     type: 'button', class: 'icon-button', 'data-action': 'compose',
     title: 'New message (c)', 'aria-label': 'New message',
@@ -339,7 +345,7 @@ function buildMailView(account) {
         type: 'button', class: 'icon-button narrow-only', 'data-action': 'show-folders',
         'aria-label': 'Folders',
       }, icon('menu')),
-      listTitle, newMail, compose),
+      listTitle, newMail, markRead, compose),
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
@@ -365,7 +371,8 @@ function buildMailView(account) {
 
   return {
     accountId: account.id, root, title, refresh, status, folderList, foldersPane,
-    listPane, listTitle, newMail, list, sentinel, reader, observer, splitters, resizeObserver,
+    listPane, listTitle, newMail, markRead, list, sentinel, reader, observer, splitters,
+    resizeObserver,
   };
 }
 
@@ -664,6 +671,7 @@ function renderFolders() {
   view.folderList.replaceChildren(...items);
   const current = state.folders.find((folder) => folder.id === state.folderId);
   view.listTitle.textContent = current?.name ?? '';
+  view.markRead.disabled = !(current?.unread > 0);
   const inbox = state.folders.find((folder) => folder.role === 'inbox');
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
 }
@@ -1057,6 +1065,31 @@ async function setFlag(id, flag, on) {
     applyFlagLocally(id, flag, !on);
     if (state.message?.id === id) showReaderError(error.message);
     else if (flag === 'seen') markRowFailed(id, 'seen', `Could not mark ${on ? 'read' : 'unread'}: ${error.message}`);
+  }
+}
+
+// Marks every message of the open folder read, loaded or not. The loaded rows and the
+// folder's count change at once; other folders holding the same messages (Gmail labels)
+// follow from the server's live event.
+async function markFolderRead() {
+  const folder = state.folders.find((candidate) => candidate.id === state.folderId);
+  if (!view || !folder || folder.unread === 0) return;
+  const unread = state.messages.filter((message) => !message.seen).map((message) => message.id);
+  const before = folder.unread;
+  for (const id of unread) applyFlagLocally(id, 'seen', true);
+  folder.unread = 0;
+  renderFolders();
+  try {
+    const { marked } = await api('POST', `/api/folders/${folder.id}/read`);
+    if (marked > 0) {
+      showToast(`Marked ${marked} ${marked === 1 ? 'message' : 'messages'} in ${folder.name} as read.`,
+        { timeout: MARKED_TOAST_MS });
+    }
+  } catch (error) {
+    for (const id of unread) applyFlagLocally(id, 'seen', false);
+    folder.unread = before;
+    renderFolders();
+    showToast(`Could not mark ${folder.name} as read: ${error.message}`, { failed: true });
   }
 }
 
@@ -1746,6 +1779,8 @@ const SAVE_DELAY_MS = 1500;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 // How long "Message sent" stays on screen.
 const SENT_TOAST_MS = 4000;
+// How long "Marked N messages as read" stays on screen.
+const MARKED_TOAST_MS = 4000;
 const MAX_SUGGESTIONS = 8;
 const MARKDOWN_HINT = 'Markdown: **bold**, *italic*, [link](https://...), - list, > quote. '
   + 'Line breaks are kept.';
@@ -2582,6 +2617,7 @@ function runAction(name) {
       state.showImages = true;
       renderReader();
       break;
+    case 'mark-folder-read': markFolderRead(); break;
     case 'show-new':
       view.listPane.scrollTop = 0;
       loadFirstPage();

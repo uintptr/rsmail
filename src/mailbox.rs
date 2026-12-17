@@ -1018,6 +1018,69 @@ pub fn set_flag(
     Ok(Some(Change { account, folders }))
 }
 
+/// What marking a whole folder read changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderMarked {
+    /// The folder's account, whose worker copies the change to the server.
+    pub account: AccountId,
+    /// The messages that were unread in the folder, in UID order.
+    pub messages: Vec<MessageId>,
+    /// Folders whose counts changed: the folder, and any other that holds the same
+    /// messages (a Gmail label).
+    pub folders: Vec<FolderId>,
+}
+
+/// Marks every unread message of `folder` read, in every folder that holds it, and
+/// recounts each of those folders once. The server is updated later by jobs.
+///
+/// # Returns
+///
+/// `None` if the user has no such folder.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn mark_folder_read(
+    conn: &Connection,
+    user: UserId,
+    folder: FolderId,
+) -> rusqlite::Result<Option<FolderMarked>> {
+    let Some(info) = folder_info(conn, user, folder)? else {
+        return Ok(None);
+    };
+    let seen = MessageFlag::Seen.flags();
+    let messages: Vec<MessageId> = conn
+        .prepare_cached(
+            "SELECT message_id FROM folder_messages WHERE folder_id = ?1 AND flags & ?2 = 0 \
+             ORDER BY uid",
+        )?
+        .query_map(params![folder, seen], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    // The same update as set_flag's, but the folders are recounted once at the end rather
+    // than once per message: a folder of thousands would otherwise be counted thousands
+    // of times.
+    let mut update = conn.prepare_cached(
+        "UPDATE folder_messages SET flags = flags | ?2 WHERE message_id = ?1 AND flags & ?2 = 0 \
+         RETURNING folder_id",
+    )?;
+    let mut folders: Vec<FolderId> = Vec::new();
+    for message in &messages {
+        for changed in update.query_map(params![message, seen], |row| row.get(0))? {
+            folders.push(changed?);
+        }
+    }
+    folders.sort_unstable_by_key(|folder| i64::from(*folder));
+    folders.dedup();
+    for changed in &folders {
+        recount(conn, *changed)?;
+    }
+    Ok(Some(FolderMarked {
+        account: info.account,
+        messages,
+        folders,
+    }))
+}
+
 /// Where a message was before it was taken out of a folder, for a job to act on the
 /// server or put it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1394,5 +1457,69 @@ mod tests {
             }]
         );
         assert_eq!((status, checked), (None, 0));
+    }
+
+    #[test]
+    fn marking_a_folder_read_reaches_every_copy_and_counts_once() {
+        let conn = test_connection();
+        let (user, inbox) = folder_with_messages(&conn, 3);
+        let account: AccountId = conn
+            .query_row(
+                "SELECT account_id FROM folders WHERE id = ?1",
+                [inbox],
+                |row| row.get(0),
+            )
+            .expect("account");
+        let plan = |name: &str, position, role| FolderPlan {
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            depth: 0,
+            position,
+            role,
+        };
+        let plans = [plan("INBOX", 0, Some(Role::Inbox)), plan("Work", 1, None)];
+        let label = reconcile_folders(&conn, account, &plans).expect("folders")[1].id;
+        let id_of = |uid: u32| -> MessageId {
+            conn.query_row(
+                "SELECT message_id FROM folder_messages WHERE folder_id = ?1 AND uid = ?2",
+                params![inbox, uid],
+                |row| row.get(0),
+            )
+            .expect("message")
+        };
+        let unread = |folder: FolderId| -> u32 {
+            conn.query_row(
+                "SELECT unread FROM folders WHERE id = ?1",
+                [folder],
+                |row| row.get(0),
+            )
+            .expect("count")
+        };
+        // The third message is also under a label (Gmail); the second was read already.
+        link(&conn, label, 7, id_of(3), 1_001, Flags::default()).expect("linked");
+        set_flag(&conn, user, id_of(2), MessageFlag::Seen, true).expect("marked");
+        recount(&conn, inbox).expect("counted");
+        recount(&conn, label).expect("counted");
+
+        let marked = mark_folder_read(&conn, user, inbox)
+            .expect("marked")
+            .expect("found");
+        let counts = (unread(inbox), unread(label));
+        let again = mark_folder_read(&conn, user, inbox)
+            .expect("ran")
+            .expect("found");
+        let stranger = mark_folder_read(&conn, UserId::from(999), inbox).expect("ran");
+
+        assert_eq!(
+            marked,
+            FolderMarked {
+                account,
+                messages: vec![id_of(1), id_of(3)],
+                folders: vec![inbox, label],
+            }
+        );
+        assert_eq!(counts, (0, 0));
+        assert!(again.messages.is_empty() && again.folders.is_empty());
+        assert_eq!(stranger, None);
     }
 }

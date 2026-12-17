@@ -88,6 +88,8 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // First, so the logs say which release ran even when the settings below are refused.
+    tracing::info!("starting rsmail {}", web::VERSION);
     let config = Config::from_args(args).context("invalid configuration")?;
     log_access(&config);
     if let Some(user) = &config.dev_user {
