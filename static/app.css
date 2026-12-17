@@ -173,10 +173,12 @@ h3 {
   box-shadow: none;
 }
 
+/* rsmail's own text color: inside a <button>, Pico's --pico-color is the white meant for
+   filled buttons, which left the icon nearly invisible on the light hover background. */
 .icon-button:hover,
 .icon-button:focus-visible {
   background: var(--pico-dropdown-hover-background-color);
-  color: var(--pico-color);
+  color: var(--rs-text);
 }
 
 :root[data-theme="dark"] .icon-moon,
