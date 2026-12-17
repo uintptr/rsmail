@@ -11,7 +11,7 @@ use rouille::websocket::Websocket;
 use serde::Serialize;
 
 use crate::accounts::AccountStatus;
-use crate::db::{AccountId, FolderId, UserId};
+use crate::db::{AccountId, DraftId, FolderId, MessageId, UserId};
 use crate::mailbox::Arrival;
 
 /// How often an idle WebSocket gets a ping, so proxies do not close it as idle.
@@ -56,6 +56,34 @@ pub enum Event<'a> {
         folder_id: FolderId,
         /// The new messages, newest first.
         messages: &'a [Arrival],
+    },
+    /// Parts of a message were downloaded (an attachment, the images its HTML shows), or
+    /// could not be.
+    PartsReady {
+        /// The message's account.
+        account_id: AccountId,
+        /// The message.
+        message_id: MessageId,
+        /// The parts' sections.
+        sections: &'a [String],
+        /// Why the download failed, if it did.
+        error: Option<&'a str>,
+    },
+    /// A message was read again from the server; the reader shows the new version.
+    MessageChanged {
+        /// The message's account.
+        account_id: AccountId,
+        /// The message.
+        message_id: MessageId,
+    },
+    /// A draft was sent, or could not be (it is a draft again, with the reason).
+    SendResult {
+        /// The draft's account.
+        account_id: AccountId,
+        /// The draft.
+        draft_id: DraftId,
+        /// Why it could not be sent, if it could not.
+        error: Option<&'a str>,
     },
     /// A test push requested from the settings dialog was sent, or failed.
     NtfyResult {

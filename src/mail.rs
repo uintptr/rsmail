@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use imap::extensions::idle::SetReadTimeout;
-use lettre::SmtpTransport;
+use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
+use lettre::{SmtpTransport, Transport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use secrecy::ExposeSecret;
@@ -113,6 +114,25 @@ pub trait MailConnector: Send + Sync {
     ///
     /// Returns the connection or login failure.
     fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError>;
+
+    /// Sends a message over SMTP.
+    ///
+    /// # Arguments
+    ///
+    /// * `credentials` - The account's login and SMTP server
+    /// * `envelope` - Sender and every recipient, Bcc included
+    /// * `message` - The message as it goes out (without a Bcc header)
+    ///
+    /// # Errors
+    ///
+    /// Returns the SMTP failure: the server could not be reached, refused the login, or
+    /// refused the message or a recipient.
+    fn send(
+        &self,
+        credentials: &Credentials,
+        envelope: &Envelope,
+        message: &[u8],
+    ) -> Result<(), MailError>;
 }
 
 /// How an SMTP connection is secured.
@@ -199,19 +219,23 @@ impl LiveConnector {
             })
     }
 
-    fn check_smtp(credentials: &Credentials) -> Result<(), MailError> {
+    fn smtp_transport(credentials: &Credentials) -> Result<SmtpTransport, MailError> {
         let builder = match smtp_security(credentials.smtp_port) {
             SmtpSecurity::ImplicitTls => SmtpTransport::relay(&credentials.smtp_host)?,
             SmtpSecurity::StartTls => SmtpTransport::starttls_relay(&credentials.smtp_host)?,
         };
-        let transport = builder
+        Ok(builder
             .port(credentials.smtp_port)
             .credentials(SmtpCredentials::new(
                 credentials.login.clone(),
                 credentials.password.expose_secret().to_owned(),
             ))
             .timeout(Some(IO_TIMEOUT))
-            .build();
+            .build())
+    }
+
+    fn check_smtp(credentials: &Credentials) -> Result<(), MailError> {
+        let transport = Self::smtp_transport(credentials)?;
         // Connects, logs in and sends NOOP.
         if transport.test_connection()? {
             Ok(())
@@ -229,6 +253,16 @@ impl MailConnector for LiveConnector {
 
     fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError> {
         Ok(Box::new(ImapStore::start(self.login(credentials)?)?))
+    }
+
+    fn send(
+        &self,
+        credentials: &Credentials,
+        envelope: &Envelope,
+        message: &[u8],
+    ) -> Result<(), MailError> {
+        Self::smtp_transport(credentials)?.send_raw(envelope, message)?;
+        Ok(())
     }
 }
 

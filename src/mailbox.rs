@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::db::{AccountId, FolderId, MessageId, UserId};
 use crate::remote::{Flags, Role};
@@ -83,6 +83,10 @@ pub struct NewAttachment {
     pub mime_type: String,
     /// Encoded size in bytes.
     pub size: u32,
+    /// The Content-ID, as [`crate::mime::content_id`] gives it.
+    pub content_id: Option<String>,
+    /// An image the HTML body shows: embedded there, not listed as a file.
+    pub inline: bool,
 }
 
 /// A downloaded message, ready to store.
@@ -102,6 +106,10 @@ pub struct NewMessage {
     pub to: String,
     /// Copy recipients.
     pub cc: String,
+    /// Where replies go (Reply-To), in the same form; empty when absent.
+    pub reply_to: String,
+    /// Earlier Message-IDs of the thread (References), as `<id> <id>`.
+    pub references: String,
     /// Start of the text, for the message list.
     pub snippet: String,
     /// Plain text body (derived from the HTML when the message has no text part).
@@ -114,8 +122,19 @@ pub struct NewMessage {
     pub attachments: Vec<NewAttachment>,
 }
 
+impl NewMessage {
+    /// Whether it has files to list (images shown in the body do not count).
+    fn has_files(&self) -> bool {
+        self.attachments.iter().any(|attachment| !attachment.inline)
+    }
+}
+
 /// Deletes the stored messages in `candidates` that no folder holds any more.
-fn delete_orphans(conn: &Connection, candidates: &[MessageId]) -> rusqlite::Result<()> {
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn delete_orphans(conn: &Connection, candidates: &[MessageId]) -> rusqlite::Result<()> {
     let mut delete = conn.prepare_cached(
         "DELETE FROM messages WHERE id = ?1 \
          AND NOT EXISTS (SELECT 1 FROM folder_messages WHERE message_id = ?1)",
@@ -430,8 +449,10 @@ pub fn insert_message(
     let id: MessageId = conn
         .prepare_cached(
             "INSERT INTO messages (account_id, message_id, date, subject, from_name, from_addr, \
-             to_addrs, cc_addrs, snippet, text_body, html_body, has_attachments, size) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING id",
+             to_addrs, cc_addrs, snippet, text_body, html_body, has_attachments, size, \
+             reply_to, refs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+             RETURNING id",
         )?
         .query_row(
             params![
@@ -446,25 +467,96 @@ pub fn insert_message(
                 message.snippet,
                 message.text_body,
                 message.html_body,
-                !message.attachments.is_empty(),
-                message.size
+                message.has_files(),
+                message.size,
+                message.reply_to,
+                message.references
             ],
             |row| row.get(0),
         )?;
-    let mut attach = conn.prepare_cached(
-        "INSERT INTO attachments (message_id, section, filename, mime_type, size) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+    store_attachments(conn, id, &message.attachments)?;
+    Ok(id)
+}
+
+/// Writes a message's attachment descriptions. A part already described is updated in
+/// place, so a downloaded copy stays known; parts not in `attachments` are dropped.
+fn store_attachments(
+    conn: &Connection,
+    id: MessageId,
+    attachments: &[NewAttachment],
+) -> rusqlite::Result<()> {
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO attachments (message_id, section, filename, mime_type, size, content_id, \
+         inline) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (message_id, section) DO UPDATE SET filename = excluded.filename, \
+         mime_type = excluded.mime_type, size = excluded.size, \
+         content_id = excluded.content_id, inline = excluded.inline",
     )?;
-    for attachment in &message.attachments {
-        attach.execute(params![
+    for attachment in attachments {
+        upsert.execute(params![
             id,
             attachment.section,
             attachment.filename,
             attachment.mime_type,
-            attachment.size
+            attachment.size,
+            attachment.content_id,
+            attachment.inline
         ])?;
     }
-    Ok(id)
+    let stored: Vec<String> = conn
+        .prepare_cached("SELECT section FROM attachments WHERE message_id = ?1")?
+        .query_map([id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut remove =
+        conn.prepare_cached("DELETE FROM attachments WHERE message_id = ?1 AND section = ?2")?;
+    for section in stored {
+        if !attachments
+            .iter()
+            .any(|attachment| attachment.section == section)
+        {
+            remove.execute(params![id, section])?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts what a message was read into again, from the server, in place of what was stored:
+/// its bodies, snippet and parts. Parts already downloaded stay downloaded.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn update_message(
+    conn: &Connection,
+    id: MessageId,
+    message: &NewMessage,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE messages SET snippet = ?2, text_body = ?3, html_body = ?4, \
+         has_attachments = ?5, reply_to = ?6, refs = ?7, refresh = 0 WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        message.snippet,
+        message.text_body,
+        message.html_body,
+        message.has_files(),
+        message.reply_to,
+        message.references
+    ])?;
+    store_attachments(conn, id, &message.attachments)
+}
+
+/// Stops asking for a message to be read again, when that cannot be done (it is no longer
+/// where the server kept it).
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn mark_refreshed(conn: &Connection, id: MessageId) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE messages SET refresh = 0 WHERE id = ?1")?
+        .execute([id])?;
+    Ok(())
 }
 
 /// Records that `folder` holds `message` under `uid`.
@@ -715,6 +807,11 @@ pub struct MessageView {
     has_html: bool,
     /// Read in every folder that holds it.
     seen: bool,
+    /// Flagged (starred) in some folder that holds it.
+    flagged: bool,
+    /// Stored before Content-IDs were kept: it is being read again from the server, and a
+    /// `message_changed` event follows.
+    refreshing: bool,
     attachments: Vec<AttachmentView>,
 }
 
@@ -722,6 +819,16 @@ impl MessageView {
     /// The sender's address.
     pub fn sender_address(&self) -> &str {
         &self.from_addr
+    }
+
+    /// The account the message belongs to.
+    pub fn account(&self) -> AccountId {
+        self.account_id
+    }
+
+    /// Whether the message should be read again from the server (see `refreshing`).
+    pub fn needs_refresh(&self) -> bool {
+        self.refreshing
     }
 }
 
@@ -744,7 +851,10 @@ pub fn get_message(
             "SELECT m.id, m.account_id, m.date, m.subject, m.from_name, m.from_addr, m.to_addrs, \
              m.cc_addrs, m.text_body, m.html_body IS NOT NULL, \
              NOT EXISTS (SELECT 1 FROM folder_messages fm WHERE fm.message_id = m.id \
-                         AND fm.flags & 1 = 0) \
+                         AND fm.flags & 1 = 0), \
+             EXISTS (SELECT 1 FROM folder_messages fm WHERE fm.message_id = m.id \
+                     AND fm.flags & 2 = 2), \
+             m.refresh \
              FROM messages m JOIN accounts a ON a.id = m.account_id \
              WHERE m.id = ?1 AND a.user_id = ?2",
         )?
@@ -761,6 +871,8 @@ pub fn get_message(
                 text_body: row.get(8)?,
                 has_html: row.get(9)?,
                 seen: row.get(10)?,
+                flagged: row.get(11)?,
+                refreshing: row.get(12)?,
                 attachments: Vec::new(),
             })
         })
@@ -771,7 +883,7 @@ pub fn get_message(
     message.attachments = conn
         .prepare_cached(
             "SELECT section, filename, mime_type, size FROM attachments \
-             WHERE message_id = ?1 ORDER BY section",
+             WHERE message_id = ?1 AND NOT inline ORDER BY section",
         )?
         .query_map([id], |row| {
             Ok(AttachmentView {
@@ -821,17 +933,54 @@ pub fn html_body(
     .optional()
 }
 
-/// What marking a message read or unread changed locally.
+/// A flag the user can change on a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageFlag {
+    /// Read.
+    Seen,
+    /// Flagged (starred).
+    Flagged,
+    /// Replied to (set once a reply is sent).
+    Answered,
+}
+
+impl MessageFlag {
+    /// The flag as stored and sent to the server.
+    pub fn flags(self) -> Flags {
+        match self {
+            Self::Seen => Flags::SEEN,
+            Self::Flagged => Flags::FLAGGED,
+            Self::Answered => Flags::ANSWERED,
+        }
+    }
+}
+
+/// What a local change to a message touched.
 #[derive(Debug, PartialEq, Eq)]
-pub struct SeenChange {
+pub struct Change {
     /// The message's account, whose worker copies the change to the server.
     pub account: AccountId,
-    /// Folders whose counts changed.
+    /// Folders whose messages or counts changed.
     pub folders: Vec<FolderId>,
 }
 
-/// Marks a message read or unread in every folder that holds it, and recounts those
-/// folders. The server is updated later by a job.
+/// The message's account, if it belongs to `user`.
+fn owned_message(
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+) -> rusqlite::Result<Option<AccountId>> {
+    conn.prepare_cached(
+        "SELECT m.account_id FROM messages m JOIN accounts a ON a.id = m.account_id \
+         WHERE m.id = ?1 AND a.user_id = ?2",
+    )?
+    .query_row(params![id, user], |row| row.get(0))
+    .optional()
+}
+
+/// Sets (`on`) or clears `flag` on a message in every folder that holds it, and recounts
+/// those folders. The server is updated later by a job.
 ///
 /// # Returns
 ///
@@ -840,37 +989,157 @@ pub struct SeenChange {
 /// # Errors
 ///
 /// Returns the database error.
-pub fn set_seen(
+pub fn set_flag(
     conn: &Connection,
     user: UserId,
     id: MessageId,
-    seen: bool,
-) -> rusqlite::Result<Option<SeenChange>> {
-    let account: Option<AccountId> = conn
-        .prepare_cached(
-            "SELECT m.account_id FROM messages m JOIN accounts a ON a.id = m.account_id \
-             WHERE m.id = ?1 AND a.user_id = ?2",
-        )?
-        .query_row(params![id, user], |row| row.get(0))
-        .optional()?;
-    let Some(account) = account else {
+    flag: MessageFlag,
+    on: bool,
+) -> rusqlite::Result<Option<Change>> {
+    let Some(account) = owned_message(conn, user, id)? else {
         return Ok(None);
     };
-    let sql = if seen {
-        "UPDATE folder_messages SET flags = flags | 1 WHERE message_id = ?1 AND flags & 1 = 0 \
+    let bit = flag.flags();
+    // Only rows whose flag actually changes, so their folders are the ones to recount.
+    let sql = if on {
+        "UPDATE folder_messages SET flags = flags | ?2 WHERE message_id = ?1 AND flags & ?2 = 0 \
          RETURNING folder_id"
     } else {
-        "UPDATE folder_messages SET flags = flags & ~1 WHERE message_id = ?1 AND flags & 1 = 1 \
+        "UPDATE folder_messages SET flags = flags & ~?2 WHERE message_id = ?1 AND flags & ?2 != 0 \
          RETURNING folder_id"
     };
     let folders: Vec<FolderId> = conn
         .prepare_cached(sql)?
-        .query_map([id], |row| row.get(0))?
+        .query_map(params![id, bit], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     for folder in &folders {
         recount(conn, *folder)?;
     }
-    Ok(Some(SeenChange { account, folders }))
+    Ok(Some(Change { account, folders }))
+}
+
+/// Where a message was before it was taken out of a folder, for a job to act on the
+/// server or put it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unlinked {
+    /// The message's account.
+    pub account: AccountId,
+    /// Its UID in the folder.
+    pub uid: u32,
+}
+
+/// Takes a message out of `folder` locally (a move or delete the server has not done yet).
+/// The message row stays, so the copy that a move puts in another folder is linked to it
+/// instead of being downloaded again.
+///
+/// # Returns
+///
+/// `None` if the user has no such message in that folder.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn unlink(
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+    folder: FolderId,
+) -> rusqlite::Result<Option<Unlinked>> {
+    let Some(account) = owned_message(conn, user, id)? else {
+        return Ok(None);
+    };
+    let uid: Option<u32> = conn
+        .prepare_cached(
+            "DELETE FROM folder_messages WHERE folder_id = ?1 AND message_id = ?2 RETURNING uid",
+        )?
+        .query_row(params![folder, id], |row| row.get(0))
+        .optional()?;
+    let Some(uid) = uid else {
+        return Ok(None);
+    };
+    recount(conn, folder)?;
+    Ok(Some(Unlinked { account, uid }))
+}
+
+/// Puts a message back in `folder` under `uid`, after the server refused to move or delete
+/// it. Its flags are unknown here, so the caller should have them checked again.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn relink(
+    conn: &Connection,
+    folder: FolderId,
+    uid: u32,
+    id: MessageId,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO folder_messages (folder_id, uid, message_id, date, flags) \
+         SELECT ?1, ?2, id, date, 0 FROM messages WHERE id = ?3",
+    )?
+    .execute(params![folder, uid, id])?;
+    recount(conn, folder)
+}
+
+/// A folder of the user's, with what moving mail into it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderInfo {
+    /// The folder's account.
+    pub account: AccountId,
+    /// Its name as the server spells it.
+    pub name: String,
+}
+
+/// Looks up one of the user's folders.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn folder_info(
+    conn: &Connection,
+    user: UserId,
+    folder: FolderId,
+) -> rusqlite::Result<Option<FolderInfo>> {
+    conn.prepare_cached(
+        "SELECT f.account_id, f.name FROM folders f JOIN accounts a ON a.id = f.account_id \
+         WHERE f.id = ?1 AND a.user_id = ?2",
+    )?
+    .query_row(params![folder, user], |row| {
+        Ok(FolderInfo {
+            account: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })
+    .optional()
+}
+
+/// A folder's name as the server spells it.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn folder_name(conn: &Connection, folder: FolderId) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT name FROM folders WHERE id = ?1")?
+        .query_row([folder], |row| row.get(0))
+        .optional()
+}
+
+/// The account's folder with a special `role` ("sent", "drafts", ...), as the server names
+/// it.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn folder_with_role(
+    conn: &Connection,
+    account: AccountId,
+    role: &str,
+) -> rusqlite::Result<Option<(FolderId, String)>> {
+    conn.prepare_cached(
+        "SELECT id, name FROM folders WHERE account_id = ?1 AND role = ?2 ORDER BY position LIMIT 1",
+    )?
+    .query_row(params![account, role], |row| Ok((row.get(0)?, row.get(1)?)))
+    .optional()
 }
 
 /// A copy of a message on the server: its folder and UID there.
@@ -1013,6 +1282,51 @@ mod tests {
     }
 
     #[test]
+    fn a_message_taken_out_of_a_folder_can_be_put_back() {
+        let conn = test_connection();
+        let (user, folder) = folder_with_messages(&conn, 2);
+        let message: MessageId = conn
+            .query_row(
+                "SELECT message_id FROM folder_messages WHERE uid = 2",
+                [],
+                |row| row.get(0),
+            )
+            .expect("message");
+        let total = || -> u32 {
+            conn.query_row("SELECT total FROM folders WHERE id = ?1", [folder], |row| {
+                row.get(0)
+            })
+            .expect("count")
+        };
+
+        let unlinked = unlink(&conn, user, message, folder).expect("unlinked");
+        let total_after_unlink = total();
+        let twice = unlink(&conn, user, message, folder).expect("ran");
+        let kept = get_message(&conn, user, message).expect("read").is_some();
+        relink(&conn, folder, 2, message).expect("relinked");
+        let total_after_relink = total();
+        unlink(&conn, user, message, folder).expect("unlinked again");
+        delete_orphans(&conn, &[message]).expect("purged");
+
+        assert_eq!(unlinked.map(|unlinked| unlinked.uid), Some(2));
+        assert_eq!(total_after_unlink, 1);
+        assert_eq!(twice, None);
+        assert!(kept, "an unlinked message waits for its new folder");
+        assert_eq!(total_after_relink, 2);
+        assert!(get_message(&conn, user, message).expect("read").is_none());
+        assert_eq!(
+            folder_info(&conn, user, folder)
+                .expect("read")
+                .map(|info| info.name),
+            Some("INBOX".to_owned())
+        );
+        assert_eq!(
+            folder_info(&conn, UserId::from(999), folder).expect("read"),
+            None
+        );
+    }
+
+    #[test]
     fn marking_read_updates_flags_and_counts_once() {
         let conn = test_connection();
         let (user, folder) = folder_with_messages(&conn, 2);
@@ -1033,14 +1347,15 @@ mod tests {
         };
         recount(&conn, folder).expect("counted");
 
-        let read = set_seen(&conn, user, message, true).expect("marked");
+        let read = set_flag(&conn, user, message, MessageFlag::Seen, true).expect("marked");
         let unread_after_read = unread();
-        let again = set_seen(&conn, user, message, true).expect("marked again");
+        let again = set_flag(&conn, user, message, MessageFlag::Seen, true).expect("marked again");
         let shown = get_message(&conn, user, message)
             .expect("read")
             .expect("found");
-        let stranger = set_seen(&conn, UserId::from(999), message, false).expect("ran");
-        let unmarked = set_seen(&conn, user, message, false).expect("unmarked");
+        let stranger =
+            set_flag(&conn, UserId::from(999), message, MessageFlag::Seen, false).expect("ran");
+        let unmarked = set_flag(&conn, user, message, MessageFlag::Seen, false).expect("unmarked");
         recheck_flags(&conn, &[folder]).expect("reset");
         let (status, checked): (Option<String>, i64) = conn
             .query_row(
@@ -1053,7 +1368,7 @@ mod tests {
         let account = read.as_ref().expect("found").account;
         assert_eq!(
             read,
-            Some(SeenChange {
+            Some(Change {
                 account,
                 folders: vec![folder]
             })
@@ -1061,7 +1376,7 @@ mod tests {
         assert_eq!(unread_after_read, 1);
         assert_eq!(
             again,
-            Some(SeenChange {
+            Some(Change {
                 account,
                 folders: Vec::new()
             })

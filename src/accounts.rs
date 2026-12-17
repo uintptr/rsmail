@@ -16,7 +16,7 @@ macro_rules! view_columns {
         "id, label, email, display_name, login, imap_host, imap_port, smtp_host, smtp_port, \
          checked_at, last_error, \
          (SELECT coalesce(sum(unread), 0) FROM folders \
-          WHERE folders.account_id = accounts.id AND folders.role = 'inbox')"
+          WHERE folders.account_id = accounts.id AND folders.role = 'inbox'), signature"
     };
 }
 
@@ -57,6 +57,9 @@ pub struct AccountInput {
     imap_port: u16,
     smtp_host: String,
     smtp_port: u16,
+    /// Added to new messages and replies, in Markdown.
+    #[serde(default)]
+    signature: String,
 }
 
 /// An [`AccountInput`] that passed validation, trimmed and with defaults filled in. It
@@ -71,6 +74,7 @@ struct ValidInput<'a> {
     imap_port: u16,
     smtp_host: &'a str,
     smtp_port: u16,
+    signature: &'a str,
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -104,6 +108,8 @@ impl AccountInput {
             imap_port: self.imap_port,
             smtp_host,
             smtp_port: self.smtp_port,
+            // Leading blank lines are kept out; its own line breaks are its own.
+            signature: self.signature.trim_matches(['\n', '\r']).trim_end(),
         })
     }
 }
@@ -148,6 +154,8 @@ pub struct AccountView {
     status: AccountStatus,
     /// Unread messages in the inbox, for the account switcher.
     unread: u32,
+    /// Added to new messages and replies, in Markdown.
+    signature: String,
 }
 
 impl AccountView {
@@ -176,6 +184,7 @@ fn view_from_row(row: &Row<'_>) -> rusqlite::Result<AccountView> {
         smtp_port: row.get(8)?,
         status: AccountStatus::from_columns(row.get(9)?, row.get(10)?),
         unread: row.get(11)?,
+        signature: row.get(12)?,
     })
 }
 
@@ -263,8 +272,8 @@ pub fn create(
     let account = conn
         .prepare_cached(concat!(
             "INSERT INTO accounts (user_id, label, email, display_name, login, password_enc, \
-             imap_host, imap_port, smtp_host, smtp_port) \
-             VALUES (?1, ?2, ?3, ?4, ?5, X'', ?6, ?7, ?8, ?9) RETURNING ",
+             imap_host, imap_port, smtp_host, smtp_port, signature) \
+             VALUES (?1, ?2, ?3, ?4, ?5, X'', ?6, ?7, ?8, ?9, ?10) RETURNING ",
             view_columns!()
         ))?
         .query_row(
@@ -277,7 +286,8 @@ pub fn create(
                 valid.imap_host,
                 valid.imap_port,
                 valid.smtp_host,
-                valid.smtp_port
+                valid.smtp_port,
+                valid.signature
             ],
             view_from_row,
         )?;
@@ -316,7 +326,7 @@ pub fn update(
         .prepare_cached(concat!(
             "UPDATE accounts SET label = ?3, email = ?4, display_name = ?5, login = ?6, \
              imap_host = ?7, imap_port = ?8, smtp_host = ?9, smtp_port = ?10, \
-             checked_at = NULL, last_error = NULL \
+             signature = ?11, checked_at = NULL, last_error = NULL \
              WHERE id = ?1 AND user_id = ?2 RETURNING ",
             view_columns!()
         ))?
@@ -331,7 +341,8 @@ pub fn update(
                 valid.imap_host,
                 valid.imap_port,
                 valid.smtp_host,
-                valid.smtp_port
+                valid.smtp_port,
+                valid.signature
             ],
             view_from_row,
         )

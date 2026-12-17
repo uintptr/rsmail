@@ -1,8 +1,14 @@
 //! HTTP routes: the page and its static files, and the JSON API.
 
+use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Context;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 
 use rouille::input::json_input;
 use rouille::{Request, Response, ResponseBody, router, websocket};
@@ -11,18 +17,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, AccountError, AccountInput, AccountView};
 use crate::auth;
+use crate::cache;
+use crate::compose;
 use crate::config::Config;
-use crate::db::{AccountId, FolderId, MessageId, UserId};
+use crate::db::{AccountId, DraftId, FileId, FolderId, MessageId, UserId};
 use crate::display;
+use crate::drafts::{self, DraftInput, NewDraft};
 use crate::error::AppError;
 use crate::events::{self, Event};
 use crate::jobs::{self, Job, Workers};
-use crate::mailbox::{self, MessageView, PageCursor};
+use crate::mailbox::{self, MessageFlag, MessageView, PageCursor};
 use crate::notify::Notice;
 use crate::services::Services;
 use crate::settings::{self, Reading, RemoteImages, SettingsInput};
+use crate::sync;
 
 const INDEX_TEMPLATE: &str = include_str!("../static/index.html");
+/// Largest file that can be attached to a draft.
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+/// Longest attachment name kept, in characters.
+const MAX_FILENAME_CHARS: usize = 200;
+/// Name of an uploaded file the browser sent without one.
+const UNNAMED_UPLOAD: &str = "attachment";
 const ORIGIN_PLACEHOLDER: &str = "{{PUBLIC_ORIGIN}}";
 
 /// Wraps a message's cleaned HTML for the reader's iframe. Mail is designed for a white
@@ -254,27 +270,115 @@ struct ReaderMessage<'a> {
     message: &'a MessageView,
     /// Remote images load without being asked for.
     images_allowed: bool,
+    /// Images its HTML shows are being downloaded; a `parts_ready` event follows.
+    images_pending: bool,
 }
 
-fn get_message(conn: &Connection, user: UserId, id: MessageId) -> Result<Response, AppError> {
+/// What a message opened in the reader still needs from the server: the images its HTML
+/// shows that are not downloaded yet, or for a message stored before those were kept, the
+/// message itself.
+fn reader_job(
+    state: &AppState,
+    conn: &Connection,
+    id: MessageId,
+    message: &MessageView,
+) -> rusqlite::Result<Option<Job>> {
+    if message.needs_refresh() {
+        return Ok(Some(Job::Refresh { message: id }));
+    }
+    let missing: Vec<String> = cache::inline_images(conn, id)?
+        .into_iter()
+        .filter(|image| {
+            !image
+                .key
+                .as_deref()
+                .is_some_and(|key| state.services.cache.has(key))
+        })
+        .map(|image| image.section)
+        .collect();
+    Ok((!missing.is_empty()).then_some(Job::FetchParts {
+        message: id,
+        sections: missing,
+    }))
+}
+
+/// Loads a message for the reader, and queues what it still needs from the server (see
+/// [`reader_job`]).
+fn get_message(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+) -> Result<Response, AppError> {
     let message = mailbox::get_message(conn, user, id)?.ok_or(AppError::NotFound)?;
     let reading = settings::reading(conn, user)?;
+    let job = reader_job(state, conn, id, &message)?;
+    let images_pending = matches!(job, Some(Job::FetchParts { .. }));
+    if let Some(job) = job {
+        jobs::enqueue(conn, message.account(), job)?;
+        state.workers.wake(message.account());
+    }
     Ok(Response::json(&ReaderMessage {
         images_allowed: images_allowed(conn, user, reading, message.sender_address())?,
+        images_pending,
         message: &message,
     }))
+}
+
+/// The MIME type of an image that may go in a `data:` URL: `image/` and a plain subtype.
+fn image_type(mime_type: &str) -> Option<&str> {
+    let subtype = mime_type.strip_prefix("image/")?;
+    let plain = !subtype.is_empty()
+        && subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'));
+    plain.then_some(mime_type)
+}
+
+/// The message's HTML with the images it shows by Content-ID embedded as `data:` URLs, for
+/// those already downloaded. The page's policy allows `data:` images, and a URL inside the
+/// page needs no request (one from the sandboxed frame would lack the sign-in cookie).
+fn embed_inline_images<'a>(
+    state: &AppState,
+    conn: &Connection,
+    id: MessageId,
+    html: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, AppError> {
+    let images = cache::inline_images(conn, id)?;
+    if images.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(html));
+    }
+    let mut used = Vec::new();
+    let embedded = display::embed_images(html, |content_id| {
+        let image = images.iter().find(|image| image.content_id == content_id)?;
+        let key = image.key.as_deref()?;
+        let mime_type = image_type(&image.mime_type)?;
+        let bytes = state.services.cache.read(key).ok()?;
+        used.push(key.to_owned());
+        Some(format!(
+            "data:{mime_type};base64,{}",
+            STANDARD.encode(bytes)
+        ))
+    });
+    let now = sync::unix_now();
+    for key in used {
+        cache::touch(conn, &key, now)?;
+    }
+    Ok(embedded)
 }
 
 /// Serves a message's HTML body as a page of its own, for the reader's sandboxed iframe,
 /// prepared for the user's text size and quote settings. `?images=1` loads remote images
 /// even when the settings would not.
 fn message_html(
+    state: &AppState,
     conn: &Connection,
     user: UserId,
     id: MessageId,
     request: &Request,
 ) -> Result<Response, AppError> {
     let body = mailbox::html_body(conn, user, id)?.ok_or(AppError::NotFound)?;
+    let html = embed_inline_images(state, conn, id, &body.html)?;
     let reading = settings::reading(conn, user)?;
     let images = request.get_param("images").as_deref() == Some("1")
         || images_allowed(conn, user, reading, &body.from_addr)?;
@@ -285,7 +389,7 @@ fn message_html(
     let page = format!(
         "{MAIL_PAGE_START}{}{MAIL_PAGE_BODY}{}{MAIL_PAGE_END}",
         display::page_style(options),
-        display::prepare(&body.html, options)
+        display::prepare(&html, options)
     );
     Ok(Response::html(page)
         .with_unique_header("Content-Security-Policy", mail_page_policy(images))
@@ -294,45 +398,413 @@ fn message_html(
         .with_unique_header("Cache-Control", "private, no-cache"))
 }
 
-#[derive(Deserialize)]
-struct SeenInput {
-    seen: bool,
+/// Tells the user's tabs that `folders` of `account` changed.
+fn announce_changes(state: &AppState, user: UserId, account: AccountId, folders: &[FolderId]) {
+    for folder in folders {
+        state.services.events.publish(
+            user,
+            &Event::MailboxChanged {
+                account_id: account,
+                folder_id: *folder,
+            },
+        );
+    }
 }
 
-/// Marks a message read or unread: at once in the local copy (and in the user's other
-/// tabs), then on the server through the account's worker.
-fn set_seen(
+/// The flags to change; an absent one is left alone.
+#[derive(Deserialize)]
+struct FlagsInput {
+    seen: Option<bool>,
+    flagged: Option<bool>,
+}
+
+/// Sets or clears a message's read and flagged state: at once in the local copy (and in
+/// the user's other tabs), then on the server through the account's worker.
+fn set_flags(
     state: &AppState,
     conn: &mut Connection,
     user: UserId,
     id: MessageId,
     request: &Request,
 ) -> Result<Response, AppError> {
-    let input: SeenInput = json_input(request)?;
+    let input: FlagsInput = json_input(request)?;
+    let changes = [
+        (MessageFlag::Seen, input.seen),
+        (MessageFlag::Flagged, input.flagged),
+    ];
     let tx = conn.transaction()?;
-    let change = mailbox::set_seen(&tx, user, id, input.seen)?.ok_or(AppError::NotFound)?;
-    // Nothing changed locally: the server already agrees, or a waiting job will make it.
-    if change.folders.is_empty() {
-        return Ok(Response::empty_204());
+    let mut touched = Vec::new();
+    let mut account = None;
+    for (flag, on) in changes {
+        let Some(on) = on else { continue };
+        let change = mailbox::set_flag(&tx, user, id, flag, on)?.ok_or(AppError::NotFound)?;
+        account = Some(change.account);
+        // Nothing changed locally: the server already agrees, or a waiting job will make it.
+        if !change.folders.is_empty() {
+            jobs::enqueue_flag(&tx, change.account, id, flag, on)?;
+            touched.extend(change.folders);
+        }
     }
-    jobs::enqueue_seen(&tx, change.account, id, input.seen)?;
     tx.commit()?;
-    state.workers.wake(change.account);
-    for folder in change.folders {
-        state.services.events.publish(
-            user,
-            &Event::MailboxChanged {
-                account_id: change.account,
-                folder_id: folder,
-            },
-        );
+    if let Some(account) = account.filter(|_| !touched.is_empty()) {
+        state.workers.wake(account);
+        touched.sort_unstable_by_key(|folder| i64::from(*folder));
+        touched.dedup();
+        announce_changes(state, user, account, &touched);
     }
+    Ok(Response::empty_204())
+}
+
+/// A move of a message out of `from` into `to`.
+#[derive(Deserialize)]
+struct MoveInput {
+    from: FolderId,
+    to: FolderId,
+}
+
+/// A delete for good of a message out of `from`. Its own request, so that a move missing
+/// its target can never turn into one.
+#[derive(Deserialize)]
+struct DeleteInput {
+    from: FolderId,
+}
+
+/// Moves a message to another folder of its account (`to`), or deletes it for good: at
+/// once in the local copy, then on the server through the account's worker.
+fn relocate(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    id: MessageId,
+    from: FolderId,
+    to: Option<FolderId>,
+) -> Result<Response, AppError> {
+    let tx = conn.transaction()?;
+    if let Some(to) = to {
+        let target = mailbox::folder_info(&tx, user, to)?.ok_or(AppError::NotFound)?;
+        let source = mailbox::folder_info(&tx, user, from)?.ok_or(AppError::NotFound)?;
+        if to == from || target.account != source.account {
+            return Err(AppError::BadRequest(
+                "Choose another folder of the same account.".to_owned(),
+            ));
+        }
+    }
+    let unlinked = mailbox::unlink(&tx, user, id, from)?.ok_or(AppError::NotFound)?;
+    let job = match to {
+        Some(to) => Job::Move {
+            message: id,
+            folder: from,
+            uid: unlinked.uid,
+            to,
+        },
+        None => Job::Delete {
+            message: id,
+            folder: from,
+            uid: unlinked.uid,
+        },
+    };
+    jobs::enqueue(&tx, unlinked.account, job)?;
+    tx.commit()?;
+    state.workers.wake(unlinked.account);
+    announce_changes(state, user, unlinked.account, &[from]);
     Ok(Response::empty_204())
 }
 
 #[derive(Deserialize)]
 struct TrustInput {
     sender: String,
+}
+
+/// Answer to readying an attachment that is already downloaded.
+#[derive(Serialize)]
+struct Ready {
+    ready: bool,
+}
+
+/// Readies an attachment for download: at once (`{"ready": true}`) if it is in the cache;
+/// otherwise its account's worker downloads it (`202 Accepted`) and a `parts_ready` event
+/// follows.
+fn prepare_attachment(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+    section: &str,
+) -> Result<Response, AppError> {
+    let part = cache::part(conn, user, id, section)?.ok_or(AppError::NotFound)?;
+    if let Some(key) = part
+        .key
+        .as_deref()
+        .filter(|key| state.services.cache.has(key))
+    {
+        cache::touch(conn, key, sync::unix_now())?;
+        return Ok(Response::json(&Ready { ready: true }));
+    }
+    let job = Job::FetchParts {
+        message: id,
+        sections: vec![section.to_owned()],
+    };
+    jobs::enqueue(conn, part.account, job)?;
+    state.workers.wake(part.account);
+    Ok(Response::empty_204().with_status_code(202))
+}
+
+/// The type a download is sent as: the part's own, when it is a well-formed MIME type.
+fn download_type(mime_type: &str) -> String {
+    let token = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte))
+    };
+    match mime_type.split_once('/') {
+        Some((kind, subtype)) if token(kind) && token(subtype) => mime_type.to_owned(),
+        _ => "application/octet-stream".to_owned(),
+    }
+}
+
+/// `Content-Disposition` for a download: saved, never shown in the browser, under the
+/// sender's file name. `filename` is a plain ASCII stand-in for old browsers; `filename*`
+/// carries the real name (RFC 6266).
+fn content_disposition(filename: Option<&str>, mime_type: &str) -> String {
+    let name = filename
+        // Only the last part of a name like `C:\Users\ann\report.pdf`.
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(if mime_type == "message/rfc822" {
+            "message.eml"
+        } else {
+            "attachment"
+        });
+    let ascii: String = name
+        .chars()
+        .map(|character| {
+            let plain = character == ' '
+                || (character.is_ascii_graphic() && !matches!(character, '"' | '\\' | '%' | ';'));
+            if plain { character } else { '_' }
+        })
+        .collect();
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Sends a downloaded attachment as a file to save. Its type is kept, so the system opens
+/// it with the right program, but it is never shown inside rsmail: `attachment`
+/// disposition, no type sniffing, and a sandbox in case it is opened directly.
+fn download_attachment(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+    section: &str,
+) -> Result<Response, AppError> {
+    let part = cache::part(conn, user, id, section)?.ok_or(AppError::NotFound)?;
+    let key = part.key.ok_or(AppError::NotFound)?;
+    let file = match state.services.cache.open(&key) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Deleted from the disk: download it again next time.
+            cache::forget(conn, &key)?;
+            return Err(AppError::NotFound);
+        }
+        Err(error) => return Err(AppError::Internal(error.into())),
+    };
+    Ok(Response::from_file(download_type(&part.mime_type), file)
+        .with_unique_header(
+            "Content-Disposition",
+            content_disposition(part.filename.as_deref(), &part.mime_type),
+        )
+        .with_unique_header("X-Content-Type-Options", "nosniff")
+        .with_unique_header("Content-Security-Policy", "sandbox; default-src 'none'")
+        .with_unique_header("Cache-Control", "private, no-cache"))
+}
+
+/// Starts a draft: new, or a reply or forward of a stored message.
+fn create_draft(conn: &Connection, user: UserId, request: &Request) -> Result<Response, AppError> {
+    let input: NewDraft = json_input(request)?;
+    let draft = drafts::create(conn, user, &input, sync::unix_now())?;
+    Ok(Response::json(&draft).with_status_code(201))
+}
+
+/// Queues copying a draft to the account's Drafts folder.
+fn queue_draft_copy(
+    state: &AppState,
+    conn: &Connection,
+    account: AccountId,
+    draft: DraftId,
+) -> Result<(), AppError> {
+    jobs::enqueue(conn, account, Job::SaveDraft { draft })?;
+    state.workers.wake(account);
+    Ok(())
+}
+
+/// Saves what the user typed, and now and then copies the draft to the Drafts folder.
+fn update_draft(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: DraftId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let input: DraftInput = json_input(request)?;
+    let saved = drafts::update(conn, user, id, &input, sync::unix_now())?;
+    if saved.copy_due {
+        queue_draft_copy(state, conn, saved.account, id)?;
+    }
+    Ok(Response::empty_204())
+}
+
+/// The composer closed: a draft with changes since its last copy is copied. The body may
+/// carry the last edits (JSON, as for an update), so a closing tab needs one request, not
+/// two that could arrive in either order.
+fn close_draft(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    id: DraftId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let sends_fields = request
+        .header("Content-Type")
+        .is_some_and(|value| value.starts_with("application/json"));
+    let tx = conn.transaction()?;
+    if sends_fields {
+        let input: DraftInput = json_input(request)?;
+        drafts::update(&tx, user, id, &input, sync::unix_now())?;
+    }
+    let saved = drafts::close(&tx, user, id)?;
+    tx.commit()?;
+    if saved.copy_due {
+        queue_draft_copy(state, conn, saved.account, id)?;
+    }
+    Ok(Response::empty_204())
+}
+
+/// Discards a draft, and its copy in the Drafts folder. Its uploads leave the cache with
+/// the next sweep.
+fn discard_draft(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: DraftId,
+) -> Result<Response, AppError> {
+    let (account, saved_id) = drafts::delete(conn, user, id)?;
+    if let Some(message_id) = saved_id {
+        jobs::enqueue(conn, account, Job::DeleteDraftCopy { message_id })?;
+        state.workers.wake(account);
+    }
+    Ok(Response::empty_204())
+}
+
+/// Answer to a send: how long it can still be taken back.
+#[derive(Serialize)]
+struct Queued {
+    undo_ms: i64,
+}
+
+/// Sends a draft once its undo window has passed. The worker sends it one second after
+/// the window the page shows, so an undo clicked at the last moment still arrives in time.
+fn send_draft(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    id: DraftId,
+) -> Result<Response, AppError> {
+    let tx = conn.transaction()?;
+    let account = drafts::queue_send(&tx, user, id)?;
+    let run_at = sync::unix_now() + drafts::UNDO_SECS + 1;
+    jobs::enqueue_at(&tx, account, Job::Send { draft: id }, run_at)?;
+    tx.commit()?;
+    // The worker sets its timer for the send.
+    state.workers.wake(account);
+    let queued = Queued {
+        undo_ms: drafts::UNDO_SECS * 1000,
+    };
+    Ok(Response::json(&queued).with_status_code(202))
+}
+
+/// Takes back a send in its undo window, and gives the draft back to edit.
+fn undo_send(conn: &mut Connection, user: UserId, id: DraftId) -> Result<Response, AppError> {
+    let tx = conn.transaction()?;
+    let account = drafts::undo_send(&tx, user, id)?;
+    jobs::cancel(&tx, account, &Job::Send { draft: id })?;
+    tx.commit()?;
+    let draft = drafts::get(conn, user, id)?.ok_or(AppError::NotFound)?;
+    Ok(Response::json(&draft))
+}
+
+/// The name an uploaded file is attached under: its last path segment, without control
+/// characters, cut to [`MAX_FILENAME_CHARS`].
+fn upload_name(header: Option<&str>) -> String {
+    let decoded = header.map(display::percent_decode).unwrap_or_default();
+    let base = decoded.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = base
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_FILENAME_CHARS)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        UNNAMED_UPLOAD.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Attaches a file to a draft. The body is the file itself, its name in the `X-Filename`
+/// header (as `encodeURIComponent` writes it) and its type in `Content-Type`, so there is
+/// no multipart form to parse.
+fn attach_file(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: DraftId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let filename = upload_name(request.header("X-Filename"));
+    let declared = request.header("Content-Type").unwrap_or_default();
+    let mime_type = download_type(declared.split(';').next().unwrap_or_default().trim());
+    let body = request
+        .data()
+        .ok_or_else(|| AppError::BadRequest("The file was sent without content.".to_owned()))?;
+    let mut content = Vec::new();
+    body.take(MAX_UPLOAD_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|error| AppError::BadRequest(format!("The upload broke off: {error}")))?;
+    let size = u64::try_from(content.len()).unwrap_or(u64::MAX);
+    if size > MAX_UPLOAD_BYTES {
+        return Err(AppError::BadRequest(
+            "Files over 25 MB cannot be attached.".to_owned(),
+        ));
+    }
+    let key = state
+        .services
+        .cache
+        .put(&content)
+        .context("storing an upload")?;
+    let file = drafts::add_file(conn, user, id, &filename, &mime_type, size, &key)?;
+    Ok(Response::json(&file).with_status_code(201))
+}
+
+/// Markdown to preview.
+#[derive(Deserialize)]
+struct MarkdownInput {
+    text: String,
+}
+
+/// The preview of a draft.
+#[derive(Serialize)]
+struct Preview {
+    html: String,
 }
 
 /// Switches the connection to a WebSocket that carries the user's live updates.
@@ -377,13 +849,66 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
             list_messages(&conn, user, id, request)
         },
         (GET) (/api/messages/{id: MessageId}) => {
-            get_message(&conn, user, id)
+            get_message(state, &conn, user, id)
         },
-        (PUT) (/api/messages/{id: MessageId}/seen) => {
-            set_seen(state, &mut conn, user, id, request)
+        (PUT) (/api/messages/{id: MessageId}/flags) => {
+            set_flags(state, &mut conn, user, id, request)
+        },
+        (POST) (/api/messages/{id: MessageId}/move) => {
+            let input: MoveInput = json_input(request)?;
+            relocate(state, &mut conn, user, id, input.from, Some(input.to))
+        },
+        (POST) (/api/messages/{id: MessageId}/delete) => {
+            let input: DeleteInput = json_input(request)?;
+            relocate(state, &mut conn, user, id, input.from, None)
         },
         (GET) (/api/messages/{id: MessageId}/body) => {
-            message_html(&conn, user, id, request)
+            message_html(state, &conn, user, id, request)
+        },
+        (POST) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
+            prepare_attachment(state, &conn, user, id, &section)
+        },
+        (GET) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
+            download_attachment(state, &conn, user, id, &section)
+        },
+        (POST) (/api/messages/{id: MessageId}/edit) => {
+            let draft = drafts::for_message(&conn, user, id, sync::unix_now())?;
+            Ok(Response::json(&draft))
+        },
+        (POST) (/api/drafts) => {
+            create_draft(&conn, user, request)
+        },
+        (GET) (/api/drafts/{id: DraftId}) => {
+            Ok(Response::json(&drafts::get(&conn, user, id)?.ok_or(AppError::NotFound)?))
+        },
+        (PUT) (/api/drafts/{id: DraftId}) => {
+            update_draft(state, &conn, user, id, request)
+        },
+        (DELETE) (/api/drafts/{id: DraftId}) => {
+            discard_draft(state, &conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/close) => {
+            close_draft(state, &mut conn, user, id, request)
+        },
+        (POST) (/api/drafts/{id: DraftId}/send) => {
+            send_draft(state, &mut conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/undo) => {
+            undo_send(&mut conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/files) => {
+            attach_file(state, &conn, user, id, request)
+        },
+        (DELETE) (/api/drafts/{id: DraftId}/files/{file: FileId}) => {
+            drafts::remove_file(&conn, user, id, file)?;
+            Ok(Response::empty_204())
+        },
+        (POST) (/api/markdown) => {
+            let input: MarkdownInput = json_input(request)?;
+            Ok(Response::json(&Preview { html: compose::preview(&input.text) }))
+        },
+        (GET) (/api/contacts) => {
+            Ok(Response::json(&drafts::contacts(&conn, user)?))
         },
         (GET) (/api/settings) => {
             Ok(Response::json(&settings::get(&conn, user)?))
@@ -432,7 +957,17 @@ fn route(state: &AppState, request: &Request) -> Result<Response, AppError> {
 ///
 /// The response; failures become JSON error responses via `From<AppError>`.
 pub fn handle(state: &AppState, request: &Request) -> Response {
-    route(state, request).unwrap_or_else(Response::from)
+    let started = Instant::now();
+    let response = route(state, request).unwrap_or_else(Response::from);
+    // URLs carry ids and page cursors, never secrets.
+    tracing::debug!(
+        method = request.method(),
+        url = request.raw_url(),
+        status = response.status_code,
+        ms = started.elapsed().as_millis(),
+        "request"
+    );
+    response
 }
 
 #[cfg(test)]
@@ -629,6 +1164,13 @@ mod tests {
 
     /// Stores joe's account and syncs it from a fake server, without starting a worker.
     fn synced_account(state: &AppState) -> AccountId {
+        let html = r#"<p onclick="steal()">Hi <img src="https://tracker.example/p.gif"></p>
+                      <script>alert(1)</script>"#;
+        synced_account_with(state, FakeMessage::html(1, "h@x", "Newsletter", html))
+    }
+
+    /// Like [`synced_account`], with `message` as the inbox's only message.
+    fn synced_account_with(state: &AppState, message: FakeMessage) -> AccountId {
         let pool = &state.services.pool;
         let account: AccountId = {
             let conn = pool.get().expect("connection");
@@ -644,10 +1186,8 @@ mod tests {
             )
             .expect("account")
         };
-        let html = r#"<p onclick="steal()">Hi <img src="https://tracker.example/p.gif"></p>
-                      <script>alert(1)</script>"#;
         let mut store = FakeStore::new(vec![FakeFolder {
-            messages: vec![FakeMessage::html(1, "h@x", "Newsletter", html)],
+            messages: vec![message],
             ..FakeFolder::new("INBOX", Some(Role::Inbox))
         }]);
         sync::sync_account(pool, &mut store, account, |_| {}).expect("synced");
@@ -793,7 +1333,7 @@ mod tests {
         let marked = send(
             &state,
             "PUT",
-            &format!("/api/messages/{id}/seen"),
+            &format!("/api/messages/{id}/flags"),
             Some(json!({"seen": true})),
         );
         let folders = json_body(send(&state, "GET", &folders_url, None));
@@ -801,7 +1341,7 @@ mod tests {
         let missing = send(
             &state,
             "PUT",
-            "/api/messages/999/seen",
+            "/api/messages/999/flags",
             Some(json!({"seen": true})),
         );
 
@@ -811,6 +1351,59 @@ mod tests {
         assert_eq!(missing.status_code, 404);
         let event = tab.try_recv().expect("other tabs told");
         assert!(event.contains("mailbox_changed"), "{event}");
+    }
+
+    #[test]
+    fn messages_can_be_starred_moved_and_deleted_over_the_api() {
+        let state = state();
+        let account = synced_account(&state);
+        let id = only_message(&state);
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let inbox = json_body(send(&state, "GET", &folders_url, None))[0]["id"].clone();
+
+        let starred = send(
+            &state,
+            "PUT",
+            &format!("/api/messages/{id}/flags"),
+            Some(json!({"flagged": true})),
+        );
+        let shown = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+        let into_itself = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/move"),
+            Some(json!({"from": inbox, "to": inbox})),
+        );
+        let nowhere = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/move"),
+            Some(json!({"from": inbox, "to": 999})),
+        );
+        let missing_target = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/move"),
+            Some(json!({"from": inbox})),
+        );
+        let deleted = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/delete"),
+            Some(json!({"from": inbox})),
+        );
+        let folders = json_body(send(&state, "GET", &folders_url, None));
+
+        assert_eq!(starred.status_code, 204);
+        assert_eq!(shown["flagged"], true);
+        assert_eq!(into_itself.status_code, 400);
+        assert_eq!(nowhere.status_code, 404);
+        assert_eq!(
+            missing_target.status_code, 400,
+            "a move without a target never deletes"
+        );
+        assert_eq!(deleted.status_code, 204);
+        assert_eq!(folders[0]["total"], 0);
     }
 
     #[test]
@@ -891,5 +1484,343 @@ mod tests {
         assert_eq!(read["ntfy_topic"], "joe-mail");
         assert_eq!(read["ntfy_has_token"], true);
         assert!(read.get("ntfy_token").is_none());
+    }
+
+    /// Does a worker's part of a download by hand (the test account's password does not
+    /// decrypt, so no worker could log in).
+    fn store_part(state: &AppState, message: i64, section: &str, content: &[u8]) {
+        let key = state.services.cache.put(content).expect("stored");
+        let conn = state.services.pool.get().expect("connection");
+        let size = u64::try_from(content.len()).expect("small");
+        cache::record(&conn, MessageId::from(message), section, &key, size, 0).expect("recorded");
+    }
+
+    /// What opening message `id` would ask of the server.
+    fn reader_job_for(state: &AppState, id: i64) -> Option<Job> {
+        let conn = state.services.pool.get().expect("connection");
+        let id = MessageId::from(id);
+        let user = UserId::from(1);
+        let message = mailbox::get_message(&conn, user, id)
+            .expect("loaded")
+            .expect("found");
+        reader_job(state, &conn, id, &message).expect("decided")
+    }
+
+    /// Waits for a live event of joe's that contains every one of `parts`.
+    fn wait_for_event(tab: &std::sync::mpsc::Receiver<Arc<str>>, parts: &[&str]) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = tab.recv_timeout(left).expect("the event arrives");
+            if parts.iter().all(|part| event.contains(part)) {
+                return event.to_string();
+            }
+        }
+    }
+
+    #[test]
+    fn attachments_are_readied_then_downloaded_as_files() {
+        let state = state();
+        synced_account_with(&state, FakeMessage::with_image_and_pdf(1, "logo@x"));
+        let id = only_message(&state);
+        let url = format!("/api/messages/{id}/attachments/3");
+
+        let tab = state.services.events.subscribe(UserId::from(1));
+        let before_open = reader_job_for(&state, id);
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+        let queued = send(&state, "POST", &url, None);
+        // The worker takes the job; it cannot log in here, so the download fails.
+        let failed = wait_for_event(&tab, &[r#""parts_ready""#, r#""sections":["3"]"#]);
+        let early = send(&state, "GET", &url, None);
+        let unknown = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/attachments/9"),
+            None,
+        );
+        store_part(&state, id, "3", b"%PDF-1");
+        let ready = send(&state, "POST", &url, None);
+        let file = send(&state, "GET", &url, None);
+
+        // Only the PDF is listed: the image belongs in the body.
+        assert_eq!(reader["attachments"].as_array().map(Vec::len), Some(1));
+        assert_eq!(reader["attachments"][0]["filename"], "report.pdf");
+        assert_eq!(reader["images_pending"], true);
+        assert_eq!(
+            before_open,
+            Some(Job::FetchParts {
+                message: MessageId::from(id),
+                sections: vec!["2".to_owned()]
+            })
+        );
+        assert_eq!(queued.status_code, 202);
+        assert!(failed.contains("cannot be decrypted"), "{failed}");
+        assert_eq!(early.status_code, 404);
+        assert_eq!(unknown.status_code, 404);
+        assert_eq!(ready.status_code, 200);
+        assert_eq!(json_body(ready), json!({"ready": true}));
+        assert_eq!(header(&file, "Content-Type"), Some("application/pdf"));
+        assert_eq!(
+            header(&file, "Content-Disposition"),
+            Some("attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf")
+        );
+        assert_eq!(header(&file, "X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(text_body(file), "%PDF-1");
+    }
+
+    #[test]
+    fn images_the_html_shows_are_embedded_once_downloaded() {
+        let state = state();
+        synced_account_with(&state, FakeMessage::with_image_and_pdf(1, "logo@x"));
+        let id = only_message(&state);
+        let body_url = format!("/api/messages/{id}/body");
+
+        let before = text_body(send(&state, "GET", &body_url, None));
+        store_part(&state, id, "2", b"\x89PNG");
+        let after = text_body(send(&state, "GET", &body_url, None));
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+
+        assert_eq!(reader_job_for(&state, id), None);
+        assert!(before.contains(r#"src="cid:logo@x""#), "{before}");
+        assert!(
+            after.contains(r#"src="data:image/png;base64,iVBORw==""#),
+            "{after}"
+        );
+        assert_eq!(reader["images_pending"], false);
+    }
+
+    #[test]
+    fn opening_a_message_stored_before_content_ids_reads_it_again() {
+        let state = state();
+        synced_account_with(&state, FakeMessage::with_image_and_pdf(1, "logo@x"));
+        let id = only_message(&state);
+        state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .execute("UPDATE messages SET refresh = 1", [])
+            .expect("aged");
+
+        let job = reader_job_for(&state, id);
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+
+        assert_eq!(
+            job,
+            Some(Job::Refresh {
+                message: MessageId::from(id)
+            })
+        );
+        assert_eq!(reader["refreshing"], true);
+        assert_eq!(reader["images_pending"], false);
+    }
+
+    #[test]
+    fn downloads_get_a_safe_name_and_type() {
+        assert_eq!(
+            content_disposition(
+                Some("C:\\Users\\ann\\résumé \"final\".pdf"),
+                "application/pdf"
+            ),
+            "attachment; filename=\"r_sum_ _final_.pdf\"; \
+             filename*=UTF-8''r%C3%A9sum%C3%A9%20%22final%22.pdf"
+        );
+        assert_eq!(
+            content_disposition(None, "message/rfc822"),
+            "attachment; filename=\"message.eml\"; filename*=UTF-8''message.eml"
+        );
+        assert_eq!(download_type("text/html"), "text/html");
+        assert_eq!(
+            download_type("text/html; charset=x"),
+            "application/octet-stream"
+        );
+        assert_eq!(image_type("image/svg+xml"), Some("image/svg+xml"));
+        assert_eq!(image_type("image/png\"><script>"), None);
+        assert_eq!(image_type("text/html"), None);
+    }
+
+    /// Posts a file to `url` as the composer does: the file as the body, its name in
+    /// `X-Filename`.
+    fn send_file(
+        state: &AppState,
+        url: &str,
+        name: Option<&str>,
+        mime_type: &str,
+        content: &[u8],
+    ) -> Response {
+        let mut headers = vec![
+            ("Remote-User".to_owned(), "joe".to_owned()),
+            ("Origin".to_owned(), ORIGIN.to_owned()),
+            ("Content-Type".to_owned(), mime_type.to_owned()),
+        ];
+        if let Some(name) = name {
+            headers.push(("X-Filename".to_owned(), name.to_owned()));
+        }
+        let request = Request::fake_http_from(
+            PROXY.parse().expect("valid peer"),
+            "POST",
+            url,
+            headers,
+            content.to_vec(),
+        );
+        handle(state, &request)
+    }
+
+    #[test]
+    fn drafts_are_written_sent_and_taken_back_over_the_api() {
+        let state = state();
+        let account = synced_account(&state);
+        let message = only_message(&state);
+        let account_id = i64::from(account);
+
+        let created = send(
+            &state,
+            "POST",
+            "/api/drafts",
+            Some(json!({"account": account_id, "to": "ann@example.org", "subject": "Lunch"})),
+        );
+        assert_eq!(created.status_code, 201);
+        let draft = json_body(created);
+        let id = draft["id"].as_i64().expect("an id");
+        let url = format!("/api/drafts/{id}");
+        let typed = send(
+            &state,
+            "PUT",
+            &url,
+            Some(json!({"to": "ann@example.org", "subject": "Lunch", "body": "**Noon?**"})),
+        );
+        let shown = json_body(send(&state, "GET", &url, None));
+        let preview = json_body(send(
+            &state,
+            "POST",
+            "/api/markdown",
+            Some(json!({"text": "**Noon?**"})),
+        ));
+        let queued = send(&state, "POST", &format!("{url}/send"), None);
+        let while_queued = send(&state, "PUT", &url, Some(json!({"body": "changed"})));
+        let undone = send(&state, "POST", &format!("{url}/undo"), None);
+        let job_left = {
+            let conn = state.services.pool.get().expect("connection");
+            let send = Job::Send {
+                draft: DraftId::from(id),
+            };
+            jobs::cancel(&conn, account, &send).expect("checked")
+        };
+        let discarded = send(&state, "DELETE", &url, None);
+        let gone = send(&state, "GET", &url, None);
+
+        assert_eq!(draft["state"], "editing");
+        assert_eq!(draft["to"], "ann@example.org");
+        assert_eq!(typed.status_code, 204);
+        assert_eq!(shown["body"], "**Noon?**");
+        assert_eq!(preview["html"], "<p><strong>Noon?</strong></p>\n");
+        assert_eq!(queued.status_code, 202);
+        assert_eq!(json_body(queued), json!({"undo_ms": 10000}));
+        assert_eq!(
+            while_queued.status_code, 409,
+            "a queued draft is not changed"
+        );
+        assert_eq!(undone.status_code, 200);
+        assert_eq!(json_body(undone)["state"], "editing");
+        assert!(!job_left, "undo takes the send job back");
+        assert_eq!(discarded.status_code, 204);
+        assert_eq!(gone.status_code, 404);
+
+        let reply = send(
+            &state,
+            "POST",
+            "/api/drafts",
+            Some(json!({"account": account_id, "kind": "reply", "message": message})),
+        );
+        assert_eq!(reply.status_code, 201);
+        let reply = json_body(reply);
+        let reply_url = format!("/api/drafts/{}", reply["id"]);
+        let closed = send(
+            &state,
+            "POST",
+            &format!("{reply_url}/close"),
+            Some(json!({"subject": "Re: Newsletter", "body": "Thanks"})),
+        );
+        let after_close = json_body(send(&state, "GET", &reply_url, None));
+        let nobody = send(&state, "POST", &format!("{reply_url}/send"), None);
+        let stranger = send_as(&state, "eve", "GET", &reply_url, None);
+
+        assert_eq!(reply["subject"], "Re: Newsletter");
+        assert_eq!(closed.status_code, 204);
+        assert_eq!(
+            after_close["body"], "Thanks",
+            "closing saves the last edits"
+        );
+        assert_eq!(after_close["to"], "");
+        assert_eq!(
+            nobody.status_code, 400,
+            "a draft without recipients is not sent"
+        );
+        assert_eq!(stranger.status_code, 404);
+    }
+
+    #[test]
+    fn files_attach_to_drafts_under_a_safe_name() {
+        let state = state();
+        let account = synced_account(&state);
+        let draft = json_body(send(
+            &state,
+            "POST",
+            "/api/drafts",
+            Some(json!({"account": i64::from(account)})),
+        ));
+        let url = format!("/api/drafts/{}", draft["id"]);
+        let files_url = format!("{url}/files");
+
+        let named = send_file(
+            &state,
+            &files_url,
+            Some("..%2Fplans%2FQ1%20report.pdf"),
+            "application/pdf",
+            b"%PDF-1",
+        );
+        let unnamed = send_file(&state, &files_url, None, "not a type", b"data");
+        let listed = json_body(send(&state, "GET", &url, None));
+        let named = json_body(named);
+        let removed = send(
+            &state,
+            "DELETE",
+            &format!("{files_url}/{}", named["id"]),
+            None,
+        );
+        let after = json_body(send(&state, "GET", &url, None));
+
+        assert_eq!(named["filename"], "Q1 report.pdf");
+        assert_eq!(named["mime_type"], "application/pdf");
+        assert_eq!(named["size"], 6);
+        assert_eq!(unnamed.status_code, 201);
+        let unnamed = json_body(unnamed);
+        assert_eq!(unnamed["filename"], "attachment");
+        assert_eq!(unnamed["mime_type"], "application/octet-stream");
+        assert_eq!(listed["files"].as_array().map(Vec::len), Some(2));
+        assert_eq!(removed.status_code, 204);
+        assert_eq!(after["files"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn upload_names_lose_their_folders_and_control_characters() {
+        assert_eq!(
+            upload_name(Some("C%3A%5Cfakepath%5Cnotes.txt")),
+            "notes.txt"
+        );
+        assert_eq!(upload_name(Some("a%0Ab.txt")), "ab.txt");
+        assert_eq!(upload_name(Some("%2F")), "attachment");
+        assert_eq!(upload_name(None), "attachment");
+    }
+
+    #[test]
+    fn contacts_come_from_the_users_mail() {
+        let state = state();
+        synced_account(&state);
+
+        let contacts = send(&state, "GET", "/api/contacts", None);
+
+        assert_eq!(contacts.status_code, 200);
+        assert!(json_body(contacts).is_array());
     }
 }

@@ -182,6 +182,87 @@ CREATE TABLE trusted_senders (
     PRIMARY KEY (user_id, pattern)
 ) STRICT, WITHOUT ROWID;
 "#,
+    r#"
+-- Images sent with a message and shown by its HTML (cid: URLs) are embedded in the body,
+-- not listed as files. content_id is the part's Content-ID as mime::content_id gives it.
+ALTER TABLE attachments ADD COLUMN content_id TEXT;
+ALTER TABLE attachments ADD COLUMN inline INTEGER NOT NULL DEFAULT 0;
+-- A downloaded part: its file in the cache (named by the SHA-256 of its content), its
+-- decoded size, and when it was last used, so the least recently used go first.
+ALTER TABLE attachments ADD COLUMN cache_key TEXT;
+ALTER TABLE attachments ADD COLUMN cache_size INTEGER;
+ALTER TABLE attachments ADD COLUMN used_at INTEGER;
+CREATE INDEX attachments_by_cache_key ON attachments (cache_key) WHERE cache_key IS NOT NULL;
+-- Messages stored before Content-IDs were kept, whose HTML may show images sent with them,
+-- are read again from the server when opened.
+ALTER TABLE messages ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET refresh = 1 WHERE html_body IS NOT NULL AND has_attachments = 1;
+CREATE TRIGGER messages_fts_update AFTER UPDATE OF subject, from_name, from_addr, to_addrs,
+    cc_addrs, text_body ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.id;
+    INSERT INTO messages_fts (rowid, subject, sender, recipients, body)
+    VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr,
+            new.to_addrs || ' ' || new.cc_addrs, coalesce(new.text_body, ''));
+END;
+"#,
+    r#"
+-- Added to new messages and replies, in Markdown.
+ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT '';
+-- A message's Reply-To ("Name <address>, ...") and References ("<id> <id>") headers, for
+-- replies. NULL for messages stored before they were kept.
+ALTER TABLE messages ADD COLUMN reply_to TEXT;
+ALTER TABLE messages ADD COLUMN refs TEXT;
+-- When a job may run (Unix seconds); 0 is at once. A send waits out its undo window.
+ALTER TABLE jobs ADD COLUMN run_at INTEGER NOT NULL DEFAULT 0;
+
+-- Mail being written. A draft is copied to the account's Drafts folder now and then, and
+-- deleted once sent or discarded.
+CREATE TABLE drafts (
+    id           INTEGER PRIMARY KEY,
+    account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- Recipients as typed: "Name <address>, address, ...".
+    to_addrs     TEXT NOT NULL DEFAULT '',
+    cc_addrs     TEXT NOT NULL DEFAULT '',
+    bcc_addrs    TEXT NOT NULL DEFAULT '',
+    subject      TEXT NOT NULL DEFAULT '',
+    -- Markdown.
+    body         TEXT NOT NULL DEFAULT '',
+    -- The message this replies to, while it is stored: it is marked answered once sent.
+    answering    INTEGER REFERENCES messages (id) ON DELETE SET NULL,
+    -- Its In-Reply-To and References headers, kept even if that message goes.
+    in_reply_to  TEXT,
+    refs         TEXT,
+    -- Message-ID (without brackets) of the draft's copy in the Drafts folder, if any.
+    saved_id     TEXT,
+    -- Counts the changes; saved_version is the one the copy holds (NULL: no copy yet).
+    version       INTEGER NOT NULL DEFAULT 0,
+    saved_version INTEGER,
+    -- Unix times: created, and last copied to the Drafts folder. A draft being written is
+    -- copied about once a minute, and when it is closed.
+    created_at   INTEGER NOT NULL,
+    saved_at     INTEGER,
+    -- 'queued': waiting out the undo window; 'sending': being sent.
+    state        TEXT NOT NULL DEFAULT 'editing'
+                 CHECK (state IN ('editing', 'queued', 'sending')),
+    -- Why the last attempt to send failed.
+    error        TEXT
+) STRICT;
+CREATE INDEX drafts_by_account ON drafts (account_id, saved_id);
+
+-- Files attached to a draft: uploaded (in the attachment cache), or forwarded from a stored
+-- message (downloaded when sent, if not cached by then).
+CREATE TABLE draft_files (
+    id         INTEGER PRIMARY KEY,
+    draft_id   INTEGER NOT NULL REFERENCES drafts (id) ON DELETE CASCADE,
+    filename   TEXT NOT NULL,
+    mime_type  TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    cache_key  TEXT,
+    source_id  INTEGER REFERENCES messages (id) ON DELETE SET NULL,
+    section    TEXT
+) STRICT;
+CREATE INDEX draft_files_by_draft ON draft_files (draft_id);
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
@@ -247,6 +328,14 @@ row_id!(
 row_id!(
     /// Row id of a stored message (shared by every folder that holds it).
     MessageId
+);
+row_id!(
+    /// Row id of a draft.
+    DraftId
+);
+row_id!(
+    /// Row id of a file attached to a draft.
+    FileId
 );
 
 /// Per-connection settings. Every pooled connection runs this when it is opened.

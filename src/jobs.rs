@@ -8,18 +8,24 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use anyhow::Context;
+
 use crate::accounts::{self, AccountError, Credentials};
-use crate::db::{AccountId, FolderId, MessageId, UserId};
+use crate::cache;
+use crate::compose::{self, Built, Outgoing, OutgoingFile};
+use crate::db::{AccountId, DraftId, FolderId, MessageId, UserId};
+use crate::drafts::{self, Copied, Pending};
 use crate::events::Event;
 use crate::mail::MailError;
-use crate::mailbox;
+use crate::mailbox::{self, MessageFlag};
+use crate::mime;
 use crate::notify::Notice;
-use crate::remote::{Change, MailStore};
+use crate::remote::{Change, Flags, MailStore, Section};
 use crate::services::Services;
 use crate::sync::{self, SyncError, SyncEvent};
 
@@ -28,21 +34,85 @@ use crate::sync::{self, SyncError, SyncEvent};
 const SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
 /// The folder watched for new mail. IMAP reserves the name (in any case) for the inbox.
 const INBOX: &str = "INBOX";
+/// Largest part (as sent, encoded) downloaded for the reader. It is held in memory while
+/// it is decoded.
+const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
+/// Gmail's IMAP server. Gmail files mail sent through its SMTP server in Sent by itself.
+const GMAIL_IMAP: &str = "imap.gmail.com";
 
 /// Work for an account's worker. Stored as JSON, tagged by `kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Job {
     /// Log in to IMAP and SMTP and record the result on the account.
     CheckConnection,
     /// Run a sync pass over the account's folders.
     Sync,
-    /// Copy a message's read state, already changed locally, to the server.
-    SetSeen {
+    /// Copy a flag change, already made locally, to the server.
+    SetFlag {
         /// The message.
         message: MessageId,
-        /// Read (`true`) or unread.
-        seen: bool,
+        /// The flag.
+        flag: MessageFlag,
+        /// Set (`true`) or cleared.
+        on: bool,
+    },
+    /// Move a message, already taken out of `folder` locally, to the folder `to`.
+    Move {
+        /// The message.
+        message: MessageId,
+        /// The folder it is in on the server.
+        folder: FolderId,
+        /// Its UID there.
+        uid: u32,
+        /// Where it goes.
+        to: FolderId,
+    },
+    /// Delete a message for good, already taken out of `folder` locally.
+    Delete {
+        /// The message.
+        message: MessageId,
+        /// The folder it is in on the server.
+        folder: FolderId,
+        /// Its UID there.
+        uid: u32,
+    },
+    /// Forget a moved message if no folder picked it up (the sync after a move links it
+    /// to its new folder; a message without a Message-ID cannot be matched and was
+    /// downloaded again).
+    Purge {
+        /// The message.
+        message: MessageId,
+    },
+    /// Download parts of a message into the cache: a file the user opened, or the images
+    /// its HTML shows. A `parts_ready` event reports the outcome.
+    FetchParts {
+        /// The message.
+        message: MessageId,
+        /// The parts' IMAP sections, sorted, so the same request queues once.
+        sections: Vec<String>,
+    },
+    /// Read a message again from the server: one stored before Content-IDs were kept,
+    /// whose images could not be shown. A `message_changed` event follows.
+    Refresh {
+        /// The message.
+        message: MessageId,
+    },
+    /// Send a draft whose undo window has passed. A `send_result` event reports how it
+    /// went.
+    Send {
+        /// The draft.
+        draft: DraftId,
+    },
+    /// Copy a draft's latest version to the Drafts folder, replacing its last copy.
+    SaveDraft {
+        /// The draft.
+        draft: DraftId,
+    },
+    /// Delete the copy of a discarded draft from the Drafts folder.
+    DeleteDraftCopy {
+        /// The copy's Message-ID, without angle brackets.
+        message_id: String,
     },
 }
 
@@ -53,46 +123,88 @@ pub enum Job {
 ///
 /// Returns an error if the job cannot be serialized or inserted.
 pub fn enqueue(conn: &Connection, account: AccountId, job: Job) -> anyhow::Result<()> {
+    enqueue_at(conn, account, job, 0)
+}
+
+/// Like [`enqueue`], for a job that may not run before `run_at` (Unix seconds).
+///
+/// # Errors
+///
+/// Returns an error if the job cannot be serialized or inserted.
+pub fn enqueue_at(
+    conn: &Connection,
+    account: AccountId,
+    job: Job,
+    run_at: i64,
+) -> anyhow::Result<()> {
     let payload = serde_json::to_string(&job)?;
     conn.prepare_cached(
-        "INSERT INTO jobs (account_id, payload) SELECT ?1, ?2 \
+        "INSERT INTO jobs (account_id, payload, run_at) SELECT ?1, ?2, ?3 \
          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE account_id = ?1 AND payload = ?2)",
     )?
-    .execute(params![account, payload])?;
+    .execute(params![account, payload, run_at])?;
     Ok(())
 }
 
-/// Queues copying a message's read state to the server. A waiting job for the opposite
-/// state is dropped first: only the latest choice matters, and the deduplication of
-/// [`enqueue`] would otherwise keep an older job that undoes it.
+/// Drops a job that is still waiting.
+///
+/// # Returns
+///
+/// Whether it was waiting (a job the worker took already runs, or ran).
+///
+/// # Errors
+///
+/// Returns an error if the job cannot be serialized or the queue written.
+pub fn cancel(conn: &Connection, account: AccountId, job: &Job) -> anyhow::Result<bool> {
+    let payload = serde_json::to_string(job)?;
+    let deleted = conn
+        .prepare_cached("DELETE FROM jobs WHERE account_id = ?1 AND payload = ?2")?
+        .execute(params![account, payload])?;
+    Ok(deleted > 0)
+}
+
+/// Queues copying a flag change to the server. A waiting job for the opposite change is
+/// dropped first: only the latest choice matters, and the deduplication of [`enqueue`]
+/// would otherwise keep an older job that undoes it.
 ///
 /// # Errors
 ///
 /// Returns an error if the jobs cannot be serialized or written.
-pub fn enqueue_seen(
+pub fn enqueue_flag(
     conn: &Connection,
     account: AccountId,
     message: MessageId,
-    seen: bool,
+    flag: MessageFlag,
+    on: bool,
 ) -> anyhow::Result<()> {
-    let opposite = serde_json::to_string(&Job::SetSeen {
+    let opposite = serde_json::to_string(&Job::SetFlag {
         message,
-        seen: !seen,
+        flag,
+        on: !on,
     })?;
     conn.prepare_cached("DELETE FROM jobs WHERE account_id = ?1 AND payload = ?2")?
         .execute(params![account, opposite])?;
-    enqueue(conn, account, Job::SetSeen { message, seen })
+    enqueue(conn, account, Job::SetFlag { message, flag, on })
 }
 
-/// Takes the account's oldest job off the queue. The job is deleted as it is taken, so a
-/// job queued while it runs (a refresh during a sync) is a new row and runs afterwards.
-fn take_job(conn: &Connection, account: AccountId) -> rusqlite::Result<Option<String>> {
+/// Takes the account's oldest job that may run at `now` off the queue. The job is deleted
+/// as it is taken, so a job queued while it runs (a refresh during a sync) is a new row and
+/// runs afterwards.
+fn take_job(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached(
-        "DELETE FROM jobs WHERE id = \
-         (SELECT id FROM jobs WHERE account_id = ?1 ORDER BY id LIMIT 1) RETURNING payload",
+        "DELETE FROM jobs WHERE id = (SELECT id FROM jobs WHERE account_id = ?1 \
+         AND run_at <= ?2 ORDER BY id LIMIT 1) RETURNING payload",
     )?
-    .query_row([account], |row| row.get(0))
+    .query_row(params![account, now], |row| row.get(0))
     .optional()
+}
+
+/// How long until the account's next waiting job may run; `None` without one.
+fn next_due(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result<Option<Duration>> {
+    let run_at: Option<i64> = conn
+        .prepare_cached("SELECT min(run_at) FROM jobs WHERE account_id = ?1")?
+        .query_row([account], |row| row.get(0))?;
+    Ok(run_at.map(|run_at| Duration::from_secs(u64::try_from(run_at - now).unwrap_or(0))))
 }
 
 /// Saves the result of a login and tells the owner's open tabs.
@@ -148,6 +260,21 @@ fn check_connection(services: &Services, account: AccountId) -> anyhow::Result<(
     let outcome = services.connector.check(&credentials);
     let error = outcome.err().map(|error| error.to_string());
     record_status(services, account, error.as_deref())
+}
+
+/// The message a draft makes, with `files` attached.
+fn outgoing<'a>(pending: &'a Pending, files: &'a [OutgoingFile]) -> anyhow::Result<Outgoing<'a>> {
+    Ok(Outgoing {
+        from: compose::sender(pending.sender_name.as_deref(), &pending.sender_email)?,
+        to: &pending.to,
+        cc: &pending.cc,
+        bcc: &pending.bcc,
+        subject: &pending.subject,
+        body: &pending.body,
+        in_reply_to: pending.in_reply_to.as_deref(),
+        references: pending.refs.as_deref(),
+        files,
+    })
 }
 
 /// One account's worker: runs its jobs one after another, keeping the IMAP session open
@@ -305,50 +432,481 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Copies a message's read state to the server, on the kept session if there is one.
-    /// If that fails, the folders are flagged for a full flag check and a sync is queued,
-    /// so the local copy goes back to what the server says.
-    fn set_seen(&mut self, message: MessageId, seen: bool) -> anyhow::Result<()> {
-        let places = mailbox::places(&*self.services.pool.get()?, message)?;
-        if places.is_empty() {
-            // Deleted meanwhile.
-            return Ok(());
-        }
+    /// Runs `work` (a write, or a download) on the kept session, or a new one. A kept
+    /// session may have been dropped by the server meanwhile, so a failure there gets one
+    /// more try on a new session; all such work can safely be repeated.
+    ///
+    /// # Returns
+    ///
+    /// What `work` gave, or `None` for an account that was deleted meanwhile (nothing is
+    /// done for it).
+    ///
+    /// # Errors
+    ///
+    /// Any reason the work did not happen: the password cannot be decrypted, the login is
+    /// refused, or the server refuses.
+    fn on_server<T, F>(&mut self, work: F) -> anyhow::Result<Option<T>>
+    where
+        F: Fn(&mut dyn MailStore) -> Result<T, MailError>,
+    {
         let Some(credentials) = load_credentials(self.services, self.account)? else {
-            return Ok(());
-        };
-        // Captures only `places` and `seen`, not `self`, so `self` stays free to borrow
-        // mutably below.
-        let write = |store: &mut dyn MailStore| -> Result<(), MailError> {
-            for place in &places {
-                store.set_seen(&place.name, &[place.uid], seen)?;
-            }
-            Ok(())
+            // No credentials: the account was deleted, or its password no longer decrypts
+            // (already shown on the account).
+            let exists = accounts::owner(&*self.services.pool.get()?, self.account)?.is_some();
+            anyhow::ensure!(!exists, "the account's password cannot be decrypted");
+            return Ok(None);
         };
         let reused = self.session.is_some();
         let mut store = match self.session.take() {
             Some(store) => store,
             None => self.open_session(&credentials)?,
         };
-        let mut outcome = write(store.as_mut());
+        let mut outcome = work(store.as_mut());
         if reused && outcome.is_err() {
-            // The kept session may have been dropped by the server; STORE can be repeated.
             store = self.open_session(&credentials)?;
-            outcome = write(store.as_mut());
+            outcome = work(store.as_mut());
         }
-        match outcome {
-            Ok(()) => {
-                self.session = Some(store);
-                Ok(())
-            }
+        // A session that failed may be broken: only a good one is kept.
+        if outcome.is_ok() {
+            self.session = Some(store);
+        }
+        Ok(Some(outcome?))
+    }
+
+    /// After a write the server refused: the next sync compares every flag of `folders`
+    /// again, so the local copy goes back to what the server says.
+    fn resync(&self, folders: &[FolderId]) -> anyhow::Result<()> {
+        let conn = self.services.pool.get()?;
+        mailbox::recheck_flags(&conn, folders)?;
+        enqueue(&conn, self.account, Job::Sync)
+    }
+
+    /// Copies a flag change to every folder that holds the message.
+    fn set_flag(&mut self, message: MessageId, flag: MessageFlag, on: bool) -> anyhow::Result<()> {
+        let places = mailbox::places(&*self.services.pool.get()?, message)?;
+        if places.is_empty() {
+            // Deleted meanwhile.
+            return Ok(());
+        }
+        let written = self
+            .on_server(|store| {
+                places.iter().try_for_each(|place| {
+                    store.set_flags(&place.name, &[place.uid], flag.flags(), on)
+                })
+            })
+            .map(|_| ());
+        if written.is_err() {
+            let folders: Vec<FolderId> = places.iter().map(|place| place.folder).collect();
+            self.resync(&folders)?;
+        }
+        written
+    }
+
+    /// Moves (`to` is a folder) or deletes (`to` is `None`) a message on the server. The
+    /// message was already taken out of `folder` locally; if the server refuses, it is put
+    /// back.
+    fn relocate(
+        &mut self,
+        message: MessageId,
+        folder: FolderId,
+        uid: u32,
+        to: Option<FolderId>,
+    ) -> anyhow::Result<()> {
+        let (from, target) = {
+            let conn = self.services.pool.get()?;
+            let target = match to {
+                Some(to) => mailbox::folder_name(&conn, to)?,
+                None => None,
+            };
+            (mailbox::folder_name(&conn, folder)?, target)
+        };
+        let Some(from) = from else {
+            // The folder is gone, and the message with it.
+            return Ok(());
+        };
+        let written = self
+            .on_server(|store| match &target {
+                Some(target) => store.move_messages(&from, &[uid], target),
+                None => store.delete_messages(&from, &[uid]),
+            })
+            .map(|_| ());
+        let conn = self.services.pool.get()?;
+        match written {
             Err(error) => {
-                let folders: Vec<FolderId> = places.iter().map(|place| place.folder).collect();
-                let conn = self.services.pool.get()?;
-                mailbox::recheck_flags(&conn, &folders)?;
+                // Whatever stopped it (login, password, server), the message is still there.
+                mailbox::relink(&conn, folder, uid, message)?;
+                if let Some(owner) = accounts::owner(&conn, self.account)? {
+                    self.services.events.publish(
+                        owner,
+                        &Event::MailboxChanged {
+                            account_id: self.account,
+                            folder_id: folder,
+                        },
+                    );
+                }
+                drop(conn);
+                self.resync(&[folder])?;
+                Err(error)
+            }
+            Ok(()) if to.is_some() => {
+                // The sync finds the message in its new folder and links it; the purge
+                // after it forgets the message if it found nothing to link.
                 enqueue(&conn, self.account, Job::Sync)?;
-                Err(error.into())
+                enqueue(&conn, self.account, Job::Purge { message })
+            }
+            Ok(()) => Ok(mailbox::delete_orphans(&conn, &[message])?),
+        }
+    }
+
+    /// Downloads parts of a message into the cache, skipping those already there.
+    fn download_parts(&mut self, message: MessageId, sections: &[String]) -> anyhow::Result<()> {
+        let (place, missing) = {
+            let conn = self.services.pool.get()?;
+            let missing: Vec<String> = sections
+                .iter()
+                .filter(|section| {
+                    let key = cache::stored_key(&conn, message, section).ok().flatten();
+                    !key.is_some_and(|key| self.services.cache.has(&key))
+                })
+                .cloned()
+                .collect();
+            (mailbox::places(&conn, message)?.into_iter().next(), missing)
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let place = place.context("the message is no longer on the server")?;
+        let wanted: Vec<Section> = missing
+            .iter()
+            .map(|section| section.parse())
+            .collect::<Result<_, _>>()?;
+        // The structure first: it gives each part's encoding and size. Parts too large to
+        // hold in memory are not fetched.
+        let fetched = self.on_server(|store| {
+            store.examine(&place.name)?;
+            let Some(summary) = store.summaries(&[place.uid])?.pop() else {
+                return Ok(None);
+            };
+            let fits: Vec<Section> = wanted
+                .iter()
+                .filter(|section| {
+                    summary.parts.iter().any(|part| {
+                        part.section == **section && u64::from(part.size) <= MAX_PART_BYTES
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut contents = if fits.is_empty() {
+                HashMap::new()
+            } else {
+                store.sections(&[place.uid], &fits)?
+            };
+            let contents = contents.remove(&place.uid).unwrap_or_default();
+            Ok(Some((
+                summary,
+                fits.into_iter().zip(contents).collect::<Vec<_>>(),
+            )))
+        })?;
+        let Some((summary, contents)) = fetched.flatten() else {
+            anyhow::bail!("the message is no longer on the server");
+        };
+        let conn = self.services.pool.get()?;
+        let now = sync::unix_now();
+        for (section, name) in wanted.iter().zip(&missing) {
+            let part = summary
+                .parts
+                .iter()
+                .find(|part| part.section == *section)
+                .with_context(|| format!("the message has no part {name} any more"))?;
+            anyhow::ensure!(
+                u64::from(part.size) <= MAX_PART_BYTES,
+                "the attachment is too large to download here ({} MB)",
+                part.size / 1_000_000
+            );
+            let content = contents
+                .iter()
+                .find(|(fetched, _)| fetched == section)
+                .and_then(|(_, content)| content.as_deref())
+                .with_context(|| format!("the server sent nothing for part {name}"))?;
+            let decoded = mime::decode_binary(&part.encoding, content);
+            let key = self.services.cache.put(&decoded)?;
+            let size = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+            cache::record(&conn, message, name, &key, size, now)?;
+        }
+        if cache::evict(&conn, self.services.cache.limit())? > 0 {
+            self.services.cache.sweep(&conn)?;
+        }
+        Ok(())
+    }
+
+    /// Downloads parts and tells the user's tabs how it went.
+    fn fetch_parts(&mut self, message: MessageId, sections: &[String]) -> anyhow::Result<()> {
+        let outcome = self.download_parts(message, sections);
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some(owner) = accounts::owner(&*self.services.pool.get()?, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::PartsReady {
+                    account_id: self.account,
+                    message_id: message,
+                    sections,
+                    error: error.as_deref(),
+                },
+            );
+        }
+        outcome
+    }
+
+    /// Reads a message again from the server and stores what it gives, then tells the
+    /// user's tabs to show the new version.
+    fn refresh(&mut self, message: MessageId) -> anyhow::Result<()> {
+        let place = mailbox::places(&*self.services.pool.get()?, message)?
+            .into_iter()
+            .next();
+        let Some(place) = place else {
+            // Deleted meanwhile.
+            return Ok(());
+        };
+        let read = self.on_server(|store| {
+            store.examine(&place.name)?;
+            sync::read_message(store, place.uid)
+        })?;
+        let Some(read) = read else {
+            return Ok(());
+        };
+        let conn = self.services.pool.get()?;
+        match read {
+            Some(new) => mailbox::update_message(&conn, message, &new)?,
+            // Gone from where it was: the next sync sorts that out.
+            None => mailbox::mark_refreshed(&conn, message)?,
+        }
+        if let Some(owner) = accounts::owner(&conn, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::MessageChanged {
+                    account_id: self.account,
+                    message_id: message,
+                },
+            );
+            for place in mailbox::places(&conn, message)? {
+                // The list's paperclip may have changed.
+                self.services.events.publish(
+                    owner,
+                    &Event::MailboxChanged {
+                        account_id: self.account,
+                        folder_id: place.folder,
+                    },
+                );
             }
         }
+        Ok(())
+    }
+
+    /// The account's folder with `role`, as the server names it.
+    fn folder(&self, role: &str) -> anyhow::Result<Option<String>> {
+        let found = mailbox::folder_with_role(&*self.services.pool.get()?, self.account, role)?;
+        Ok(found.map(|(_, name)| name))
+    }
+
+    /// Reads a draft's files from the cache, downloading forwarded parts that are not there
+    /// yet. With `strict` a file that cannot be had is an error; otherwise it is left out
+    /// (the draft's copy in the Drafts folder can do without).
+    fn draft_files(
+        &mut self,
+        pending: &Pending,
+        strict: bool,
+    ) -> anyhow::Result<Vec<OutgoingFile>> {
+        let mut missing: HashMap<MessageId, Vec<String>> = HashMap::new();
+        {
+            let conn = self.services.pool.get()?;
+            for file in &pending.files {
+                if let (None, Some(source), Some(section)) = (&file.key, file.source, &file.section)
+                {
+                    let cached = cache::stored_key(&conn, source, section)?
+                        .is_some_and(|key| self.services.cache.has(&key));
+                    if !cached {
+                        missing.entry(source).or_default().push(section.clone());
+                    }
+                }
+            }
+        }
+        for (source, sections) in missing {
+            let fetched = self.download_parts(source, &sections);
+            match fetched {
+                Err(error) if strict => return Err(error),
+                Err(error) => tracing::debug!(account = ?self.account, "file left out: {error:#}"),
+                Ok(()) => {}
+            }
+        }
+        let conn = self.services.pool.get()?;
+        let mut files = Vec::new();
+        for file in &pending.files {
+            let key = match (&file.key, file.source, &file.section) {
+                (Some(key), _, _) => Some(key.clone()),
+                (None, Some(source), Some(section)) => cache::stored_key(&conn, source, section)?,
+                _ => None,
+            };
+            match key.map(|key| self.services.cache.read(&key)) {
+                Some(Ok(content)) => files.push(OutgoingFile {
+                    filename: file.filename.clone(),
+                    mime_type: file.mime_type.clone(),
+                    content,
+                }),
+                _ if !strict => {}
+                Some(Err(error)) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("{} cannot be read", file.filename)));
+                }
+                None => anyhow::bail!("{} is no longer available", file.filename),
+            }
+        }
+        Ok(files)
+    }
+
+    /// Sends a draft whose undo window has passed, and tells the user's tabs how it went.
+    /// A draft that could not be sent becomes a draft again, with the reason.
+    fn send(&mut self, draft: DraftId) -> anyhow::Result<()> {
+        if !drafts::begin_sending(&*self.services.pool.get()?, draft)? {
+            // Taken back, or discarded, meanwhile.
+            return Ok(());
+        }
+        let outcome = self.deliver(draft);
+        let conn = self.services.pool.get()?;
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some(reason) = &error {
+            drafts::send_failed(&conn, draft, reason)?;
+        }
+        if let Some(owner) = accounts::owner(&conn, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::SendResult {
+                    account_id: self.account,
+                    draft_id: draft,
+                    error: error.as_deref(),
+                },
+            );
+        }
+        outcome
+    }
+
+    /// Builds a draft's message and hands it to the SMTP server, then files it.
+    fn deliver(&mut self, draft: DraftId) -> anyhow::Result<()> {
+        let pending = drafts::pending(&*self.services.pool.get()?, draft)?
+            .context("the draft was deleted")?;
+        let files = self.draft_files(&pending, true)?;
+        let built = outgoing(&pending, &files)?.build(SystemTime::now())?;
+        let credentials = load_credentials(self.services, self.account)?
+            .context("the account's password cannot be decrypted")?;
+        self.services
+            .connector
+            .send(&credentials, &built.envelope, &built.sent)?;
+        // It went out. Nothing after this may fail the send: the user would send it again.
+        if let Err(error) = self.file_sent(draft, &pending, &built, &credentials) {
+            tracing::error!(account = ?self.account, "sent, but not filed: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// After a send: forgets the draft, puts a copy in Sent (Gmail does that itself),
+    /// deletes the draft's copy from Drafts, and marks the message it answers.
+    fn file_sent(
+        &mut self,
+        draft: DraftId,
+        pending: &Pending,
+        built: &Built,
+        credentials: &Credentials,
+    ) -> anyhow::Result<()> {
+        {
+            let conn = self.services.pool.get()?;
+            drafts::sent(&conn, draft)?;
+            if let (Some(message), Some(owner)) =
+                (pending.answering, accounts::owner(&conn, self.account)?)
+                && let Some(change) =
+                    mailbox::set_flag(&conn, owner, message, MessageFlag::Answered, true)?
+                && !change.folders.is_empty()
+            {
+                enqueue_flag(&conn, self.account, message, MessageFlag::Answered, true)?;
+            }
+        }
+        let gmail = credentials.imap_host.eq_ignore_ascii_case(GMAIL_IMAP);
+        let sent = self.folder("sent")?.filter(|_| !gmail);
+        let saved = self.folder("drafts")?.zip(pending.saved_id.clone());
+        if sent.is_some() || saved.is_some() {
+            self.on_server(|store| {
+                // A retry after a dropped connection must not file it twice.
+                if let Some(sent) = &sent
+                    && store.find_message_id(sent, &built.message_id)?.is_empty()
+                {
+                    store.append(sent, &built.copy, Flags::SEEN)?;
+                }
+                if let Some((folder, saved_id)) = &saved {
+                    let uids = store.find_message_id(folder, saved_id)?;
+                    store.delete_messages(folder, &uids)?;
+                }
+                Ok(())
+            })?;
+        }
+        // The sync finds the copy in Sent, and the draft's copy gone from Drafts.
+        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
+    }
+
+    /// Copies a draft's latest version to the Drafts folder, then deletes the copy before
+    /// it. Each copy has its own Message-ID: the sync stores a message once per
+    /// Message-ID, so a copy that kept the first one would never show its changes.
+    fn save_draft(&mut self, draft: DraftId) -> anyhow::Result<()> {
+        let Some(pending) = drafts::pending(&*self.services.pool.get()?, draft)? else {
+            return Ok(());
+        };
+        if pending.state != "editing" {
+            // Being sent: the send deletes the last copy.
+            return Ok(());
+        }
+        let Some(folder) = self.folder("drafts")? else {
+            // No Drafts folder: the draft lives here only.
+            return Ok(());
+        };
+        let files = self.draft_files(&pending, false)?;
+        let (content, saved_id) = outgoing(&pending, &files)?.build_draft(SystemTime::now())?;
+        self.on_server(|store| {
+            if store.find_message_id(&folder, &saved_id)?.is_empty() {
+                store.append(&folder, &content, Flags::SEEN | Flags::DRAFT)?;
+            }
+            Ok(())
+        })?;
+        let copied = drafts::copied(
+            &*self.services.pool.get()?,
+            draft,
+            &saved_id,
+            pending.version,
+            sync::unix_now(),
+        )?;
+        let stale = match copied {
+            Copied::Replaced(previous) => previous,
+            // Discarded or sent while the copy was being written: it goes too.
+            Copied::Gone => Some(saved_id),
+        };
+        if let Some(stale) = stale {
+            self.delete_copy(&folder, &stale)?;
+        }
+        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
+    }
+
+    /// Deletes the messages with Message-ID `message_id` from `folder`.
+    fn delete_copy(&mut self, folder: &str, message_id: &str) -> anyhow::Result<()> {
+        self.on_server(|store| {
+            let uids = store.find_message_id(folder, message_id)?;
+            store.delete_messages(folder, &uids)
+        })?;
+        Ok(())
+    }
+
+    /// Deletes the copy of a discarded draft from the Drafts folder.
+    fn delete_draft_copy(&mut self, message_id: &str) -> anyhow::Result<()> {
+        let Some(folder) = self.folder("drafts")? else {
+            return Ok(());
+        };
+        self.delete_copy(&folder, message_id)?;
+        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
     }
 
     fn run_job(&mut self, job: Job) -> anyhow::Result<()> {
@@ -359,26 +917,52 @@ impl<'a> Worker<'a> {
                 check_connection(self.services, self.account)
             }
             Job::Sync => self.sync(),
-            Job::SetSeen { message, seen } => self.set_seen(message, seen),
+            Job::SetFlag { message, flag, on } => self.set_flag(message, flag, on),
+            Job::Move {
+                message,
+                folder,
+                uid,
+                to,
+            } => self.relocate(message, folder, uid, Some(to)),
+            Job::Delete {
+                message,
+                folder,
+                uid,
+            } => self.relocate(message, folder, uid, None),
+            Job::Purge { message } => Ok(mailbox::delete_orphans(
+                &*self.services.pool.get()?,
+                &[message],
+            )?),
+            Job::FetchParts { message, sections } => self.fetch_parts(message, &sections),
+            Job::Refresh { message } => self.refresh(message),
+            Job::Send { draft } => self.send(draft),
+            Job::SaveDraft { draft } => self.save_draft(draft),
+            Job::DeleteDraftCopy { message_id } => self.delete_draft_copy(&message_id),
         }
     }
 
-    /// Runs the account's queued jobs until none are left. A job that fails is logged and
-    /// dropped; connection checks and syncs are queued again by the next save, refresh,
-    /// change on the server or restart.
-    fn drain(&mut self) -> anyhow::Result<()> {
+    /// Runs the account's queued jobs that are due until none are left. A job that fails
+    /// is logged and dropped; connection checks and syncs are queued again by the next
+    /// save, refresh, change on the server or restart.
+    ///
+    /// # Returns
+    ///
+    /// How many jobs ran.
+    fn drain(&mut self) -> anyhow::Result<usize> {
         let account = self.account;
+        let mut ran = 0;
         loop {
             // Not `while let`: its scrutinee's temporaries (the pooled connection) would
             // stay alive for the whole loop body, including the job's network calls.
-            let next = take_job(&*self.services.pool.get()?, account)?;
+            let next = take_job(&*self.services.pool.get()?, account, sync::unix_now())?;
             let Some(payload) = next else {
-                return Ok(());
+                return Ok(ran);
             };
+            ran += 1;
             match serde_json::from_str(&payload) {
                 Ok(job) => {
                     if let Err(error) = self.run_job(job) {
-                        tracing::error!(?account, ?job, "job failed: {error:#}");
+                        tracing::error!(?account, job = %payload, "job failed: {error:#}");
                     }
                 }
                 Err(error) => {
@@ -391,28 +975,44 @@ impl<'a> Worker<'a> {
 
 fn run_worker(services: &Services, account: AccountId, wake: &Receiver<()>) {
     let mut worker = Worker::new(services, account);
+    let mut last_work = Instant::now();
     loop {
-        // While a session is kept, wait only so long for work; then log out. A failed
-        // `recv` means the registry dropped the sender (the account was deleted).
-        let woken = if worker.session.is_some() {
-            match wake.recv_timeout(SESSION_IDLE) {
-                Ok(()) => true,
-                Err(RecvTimeoutError::Timeout) => {
-                    worker.close_session();
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => false,
-            }
-        } else {
-            wake.recv().is_ok()
+        // Wait for a wake-up, but no longer than until the next delayed job is due, nor,
+        // while a session is kept, until it has been idle too long.
+        let due = services
+            .pool
+            .get()
+            .map_err(anyhow::Error::from)
+            .and_then(|conn| Ok(next_due(&conn, account, sync::unix_now())?))
+            .unwrap_or_else(|error| {
+                tracing::error!(?account, "cannot read the job queue: {error:#}");
+                None
+            });
+        let idle_left = worker
+            .session
+            .is_some()
+            .then(|| SESSION_IDLE.saturating_sub(last_work.elapsed()));
+        let limit = due.into_iter().chain(idle_left).min();
+        // A failed receive means the registry dropped the sender (the account was deleted).
+        let woken = match limit {
+            Some(limit) => !matches!(
+                wake.recv_timeout(limit),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            None => wake.recv().is_ok(),
         };
         if !woken {
             break;
         }
+        if worker.session.is_some() && last_work.elapsed() >= SESSION_IDLE {
+            worker.close_session();
+        }
         // Several wake-ups that arrived together need only one pass over the queue.
         while wake.try_recv().is_ok() {}
-        if let Err(error) = worker.drain() {
-            tracing::error!(?account, "cannot read the job queue: {error:#}");
+        match worker.drain() {
+            Ok(0) => {}
+            Ok(_) => last_work = Instant::now(),
+            Err(error) => tracing::error!(?account, "cannot read the job queue: {error:#}"),
         }
     }
     worker.close_session();
@@ -718,6 +1318,14 @@ impl Workers {
             enqueue(&tx, account, Job::CheckConnection)?;
             enqueue(&tx, account, Job::Sync)?;
         }
+        // Sends whose job was lost go now; drafts with changes not yet copied get copied.
+        let recovered = drafts::recover(&tx)?;
+        for (account, draft) in recovered.queued {
+            enqueue(&tx, account, Job::Send { draft })?;
+        }
+        for (account, draft) in recovered.unsaved {
+            enqueue(&tx, account, Job::SaveDraft { draft })?;
+        }
         tx.commit()?;
         drop(conn);
         for account in accounts {
@@ -737,6 +1345,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::accounts::{AccountInput, AccountStatus};
+    use crate::cache::PartCache;
     use crate::crypto::SecretCipher;
     use crate::db::{UserId, test_pool};
     use crate::events::EventBus;
@@ -747,9 +1356,18 @@ pub(crate) mod tests {
 
     /// Accepts the password "right" and refuses anything else, without any network. Each
     /// session works on a copy of `server`, which starts with one message in the inbox.
+    /// Sent mail is kept in `outbox`; with `refuse_mail` the SMTP server refuses it.
     pub(crate) struct FakeConnector {
         server: Arc<Mutex<FakeStore>>,
         opened: Arc<AtomicUsize>,
+        outbox: Arc<Mutex<Outbox>>,
+    }
+
+    /// What the fake SMTP server received: each message's recipients and content.
+    #[derive(Debug, Default)]
+    pub(crate) struct Outbox {
+        pub sent: Vec<(Vec<String>, String)>,
+        pub refuse_mail: bool,
     }
 
     impl MailConnector for FakeConnector {
@@ -768,6 +1386,23 @@ pub(crate) mod tests {
             self.opened.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(SharedStore(Arc::clone(&self.server))))
         }
+
+        fn send(
+            &self,
+            credentials: &Credentials,
+            envelope: &lettre::address::Envelope,
+            message: &[u8],
+        ) -> Result<(), MailError> {
+            let mut outbox = self.outbox.lock().expect("outbox lock");
+            if credentials.password.expose_secret() != "right" || outbox.refuse_mail {
+                return Err(MailError::SmtpNoResponse);
+            }
+            let recipients = envelope.to().iter().map(ToString::to_string).collect();
+            outbox
+                .sent
+                .push((recipients, String::from_utf8_lossy(message).into_owned()));
+            Ok(())
+        }
     }
 
     /// Test services, with a handle on the fake server, a count of sessions opened, and
@@ -777,6 +1412,7 @@ pub(crate) mod tests {
         pub server: Arc<Mutex<FakeStore>>,
         pub opened: Arc<AtomicUsize>,
         pub notices: Receiver<Notice>,
+        pub outbox: Arc<Mutex<Outbox>>,
     }
 
     pub(crate) fn test_services() -> TestServices {
@@ -785,6 +1421,7 @@ pub(crate) mod tests {
             ..FakeFolder::new("INBOX", Some(Role::Inbox))
         }])));
         let opened = Arc::new(AtomicUsize::new(0));
+        let outbox = Arc::new(Mutex::new(Outbox::default()));
         let (notifier, notices) = Notifier::new();
         let services = Arc::new(Services {
             pool: test_pool(),
@@ -793,14 +1430,17 @@ pub(crate) mod tests {
             connector: Box::new(FakeConnector {
                 server: Arc::clone(&server),
                 opened: Arc::clone(&opened),
+                outbox: Arc::clone(&outbox),
             }),
             notifier,
+            cache: PartCache::temporary(1024 * 1024),
         });
         TestServices {
             services,
             server,
             opened,
             notices,
+            outbox,
         }
     }
 
@@ -810,7 +1450,7 @@ pub(crate) mod tests {
 
     /// Runs the queue on a new worker, which logs in afresh.
     fn drain(services: &Services, account: AccountId) -> anyhow::Result<()> {
-        Worker::new(services, account).drain()
+        Worker::new(services, account).drain().map(drop)
     }
 
     fn account_with_password(services: &Services, password: &str) -> (UserId, AccountId) {
@@ -835,7 +1475,7 @@ pub(crate) mod tests {
     fn queue(services: &Services, account: AccountId, jobs: &[Job]) {
         let conn = services.pool.get().expect("connection");
         for job in jobs {
-            enqueue(&conn, account, *job).expect("queued");
+            enqueue(&conn, account, job.clone()).expect("queued");
         }
     }
 
@@ -1071,10 +1711,10 @@ pub(crate) mod tests {
         seen: bool,
     ) -> AccountId {
         let conn = services.pool.get().expect("connection");
-        let change = mailbox::set_seen(&conn, user, message, seen)
+        let change = mailbox::set_flag(&conn, user, message, MessageFlag::Seen, seen)
             .expect("marked")
             .expect("found");
-        enqueue_seen(&conn, change.account, message, seen).expect("queued");
+        enqueue_flag(&conn, change.account, message, MessageFlag::Seen, seen).expect("queued");
         change.account
     }
 
@@ -1100,7 +1740,7 @@ pub(crate) mod tests {
 
         let server = test.server.lock().expect("server lock");
         assert_eq!(waiting, 1);
-        assert_eq!(server.seen_writes, 1);
+        assert_eq!(server.writes, 1);
         assert!(server.folders[0].messages[0].flags.contains(Flags::SEEN));
     }
 
@@ -1134,6 +1774,160 @@ pub(crate) mod tests {
                 .contains("\"seen\":true")
         );
         assert_eq!(unread, 1);
+    }
+
+    /// An account synced from a server with an inbox (one message) and an archive.
+    fn synced_with_archive(test: &TestServices) -> (UserId, AccountId, FolderId, FolderId) {
+        test.server
+            .lock()
+            .expect("server lock")
+            .folders
+            .push(FakeFolder::new("Archive", Some(Role::Archive)));
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        let conn = services.pool.get().expect("connection");
+        let folder = |role: &str| -> FolderId {
+            conn.query_row("SELECT id FROM folders WHERE role = ?1", [role], |row| {
+                row.get(0)
+            })
+            .expect("folder")
+        };
+        (user, account, folder("inbox"), folder("archive"))
+    }
+
+    /// Takes the first message out of `folder` locally and queues `job` built from its UID.
+    fn relocate_locally<F>(services: &Services, user: UserId, folder: FolderId, job: F)
+    where
+        F: FnOnce(MessageId, u32) -> Job,
+    {
+        let message = first_message(services);
+        let conn = services.pool.get().expect("connection");
+        let unlinked = mailbox::unlink(&conn, user, message, folder)
+            .expect("unlinked")
+            .expect("found");
+        enqueue(&conn, unlinked.account, job(message, unlinked.uid)).expect("queued");
+    }
+
+    fn links(services: &Services, folder: FolderId) -> i64 {
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "SELECT count(*) FROM folder_messages WHERE folder_id = ?1",
+                [folder],
+                |row| row.get(0),
+            )
+            .expect("count")
+    }
+
+    #[test]
+    fn a_moved_message_is_linked_in_its_new_folder_without_downloading_it_again() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+        let message = first_message(services);
+        let fetches_before = test.server.lock().expect("server lock").section_fetches;
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Move {
+            message,
+            folder: inbox,
+            uid,
+            to: archive,
+        });
+        drain(services, account).expect("moved");
+
+        let server = test.server.lock().expect("server lock");
+        assert!(server.folders[0].messages.is_empty());
+        assert_eq!(server.folders[1].messages.len(), 1);
+        assert_eq!(
+            server.section_fetches, fetches_before,
+            "not downloaded again"
+        );
+        assert_eq!((links(services, inbox), links(services, archive)), (0, 1));
+        assert_eq!(first_message(services), message);
+    }
+
+    #[test]
+    fn a_refused_move_puts_the_message_back() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+        test.server.lock().expect("server lock").refuse_writes = true;
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Move {
+            message,
+            folder: inbox,
+            uid,
+            to: archive,
+        });
+        let taken_out = links(services, inbox);
+        drain(services, account).expect("drained");
+
+        assert_eq!(taken_out, 0);
+        assert_eq!((links(services, inbox), links(services, archive)), (1, 0));
+        let unread: u32 = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row("SELECT unread FROM folders WHERE id = ?1", [inbox], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(unread, 1, "flags rechecked from the server");
+    }
+
+    #[test]
+    fn a_move_that_cannot_log_in_is_undone() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .execute("UPDATE accounts SET password_enc = X'00'", [])
+            .expect("password damaged");
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Move {
+            message,
+            folder: inbox,
+            uid,
+            to: archive,
+        });
+        drain(services, account).expect("drained");
+
+        assert_eq!((links(services, inbox), links(services, archive)), (1, 0));
+        assert_eq!(test.server.lock().expect("server lock").writes, 0);
+    }
+
+    #[test]
+    fn deleting_for_good_removes_the_message_everywhere() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, _) = synced_with_archive(&test);
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Delete {
+            message,
+            folder: inbox,
+            uid,
+        });
+        drain(services, account).expect("deleted");
+
+        let messages: i64 = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .expect("count");
+        assert!(
+            test.server.lock().expect("server lock").folders[0]
+                .messages
+                .is_empty()
+        );
+        assert_eq!(messages, 0);
     }
 
     #[test]
@@ -1196,5 +1990,397 @@ pub(crate) mod tests {
 
         assert!(outcome.is_ok());
         assert_eq!(requests, 0);
+    }
+
+    /// An account synced with one message: HTML showing an image, and a PDF attachment.
+    fn synced_with_attachments(test: &TestServices) -> (UserId, AccountId, MessageId) {
+        test.server.lock().expect("server lock").folders[0].messages =
+            vec![FakeMessage::with_image_and_pdf(1, "logo@x")];
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        (user, account, first_message(services))
+    }
+
+    /// The parts of `message`: section, inline, cache key.
+    fn parts_of(services: &Services, message: MessageId) -> Vec<(String, bool, Option<String>)> {
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .prepare("SELECT section, inline, cache_key FROM attachments WHERE message_id = ?1 ORDER BY section")
+            .expect("query")
+            .query_map([message], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("parts")
+    }
+
+    #[test]
+    fn an_image_the_html_shows_is_not_listed_as_a_file() {
+        let test = test_services();
+        let (_, _, message) = synced_with_attachments(&test);
+
+        let parts = parts_of(&test.services, message);
+
+        assert_eq!(
+            parts,
+            [("2".to_owned(), true, None), ("3".to_owned(), false, None)]
+        );
+    }
+
+    #[test]
+    fn requested_parts_are_downloaded_decoded_into_the_cache() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_with_attachments(&test);
+        let tab = services.events.subscribe(user);
+        let sections = vec!["2".to_owned(), "3".to_owned()];
+
+        queue(
+            services,
+            account,
+            &[Job::FetchParts {
+                message,
+                sections: sections.clone(),
+            }],
+        );
+        drain(services, account).expect("downloaded");
+
+        let parts = parts_of(services, message);
+        let keys: Vec<String> = parts.into_iter().filter_map(|(_, _, key)| key).collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(services.cache.read(&keys[0]).expect("image"), b"\x89PNG");
+        assert_eq!(services.cache.read(&keys[1]).expect("pdf"), b"%PDF-1");
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"parts_ready""#)
+                    && event.contains(r#""sections":["2","3"]"#)
+                    && event.contains(r#""error":null"#)),
+            "{events:?}"
+        );
+
+        // Asked again: nothing is downloaded twice.
+        let fetches = test.server.lock().expect("server lock").section_fetches;
+        queue(services, account, &[Job::FetchParts { message, sections }]);
+        drain(services, account).expect("nothing to do");
+        assert_eq!(
+            test.server.lock().expect("server lock").section_fetches,
+            fetches
+        );
+    }
+
+    #[test]
+    fn a_download_that_fails_says_why() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_with_attachments(&test);
+        test.server.lock().expect("server lock").folders[0]
+            .messages
+            .clear();
+        let tab = services.events.subscribe(user);
+
+        queue(
+            services,
+            account,
+            &[Job::FetchParts {
+                message,
+                sections: vec!["3".to_owned()],
+            }],
+        );
+        drain(services, account).expect("the queue goes on");
+
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"parts_ready""#)
+                    && event.contains("no longer on the server")),
+            "{events:?}"
+        );
+        assert_eq!(parts_of(services, message)[1].2, None);
+    }
+
+    #[test]
+    fn a_message_stored_before_content_ids_were_kept_is_read_again() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_with_attachments(&test);
+        // As migration 5 leaves a message stored by an older version.
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .execute_batch(
+                "UPDATE messages SET refresh = 1, html_body = '<p>Our logo:</p><img alt=\"logo\">';
+                 UPDATE attachments SET inline = 0, content_id = NULL;",
+            )
+            .expect("aged");
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::Refresh { message }]);
+        drain(services, account).expect("read again");
+
+        let conn = services.pool.get().expect("connection");
+        let (html, refresh, files): (String, bool, bool) = conn
+            .query_row(
+                "SELECT html_body, refresh, has_attachments FROM messages WHERE id = ?1",
+                [message],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("message");
+        assert!(html.contains("cid:logo@x"), "{html}");
+        assert!(!refresh && files);
+        drop(conn);
+        assert_eq!(parts_of(services, message)[0], ("2".to_owned(), true, None));
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"message_changed""#)),
+            "{events:?}"
+        );
+    }
+
+    /// A synced account whose server also has Sent and Drafts folders.
+    fn synced_with_sent_and_drafts(test: &TestServices) -> (UserId, AccountId) {
+        {
+            let mut server = test.server.lock().expect("server lock");
+            server
+                .folders
+                .push(FakeFolder::new("Sent", Some(Role::Sent)));
+            server
+                .folders
+                .push(FakeFolder::new("Drafts", Some(Role::Drafts)));
+        }
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        (user, account)
+    }
+
+    /// Starts a draft (a reply to the first message, or a new one) with `to` and `body`.
+    fn draft(
+        services: &Services,
+        user: UserId,
+        account: AccountId,
+        reply: bool,
+        to: &str,
+        body: &str,
+    ) -> DraftId {
+        let message = reply.then(|| first_message(services));
+        let conn = services.pool.get().expect("connection");
+        let input = drafts::NewDraft {
+            account,
+            kind: if reply {
+                drafts::Kind::Reply
+            } else {
+                drafts::Kind::New
+            },
+            message,
+            date_text: String::new(),
+            to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Lunch".to_owned(),
+            body: String::new(),
+        };
+        let draft = drafts::create(&conn, user, &input, sync::unix_now()).expect("created");
+        let typed: drafts::DraftInput =
+            serde_json::from_value(json!({ "to": to, "subject": "Re: Hello", "body": body }))
+                .expect("input");
+        drafts::update(&conn, user, draft.id(), &typed, sync::unix_now()).expect("saved");
+        draft.id()
+    }
+
+    fn queue_send(services: &Services, user: UserId, draft: DraftId) {
+        let conn = services.pool.get().expect("connection");
+        let account = drafts::queue_send(&conn, user, draft).expect("queued");
+        enqueue(&conn, account, Job::Send { draft }).expect("send queued");
+    }
+
+    fn folder_messages(test: &TestServices, name: &str) -> Vec<FakeMessage> {
+        let server = test.server.lock().expect("server lock");
+        server
+            .folders
+            .iter()
+            .find(|folder| folder.name == name)
+            .map(|folder| folder.messages.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_sent_reply_goes_out_lands_in_sent_and_marks_the_original() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_sent_and_drafts(&test);
+        let tab = services.events.subscribe(user);
+        let id = draft(
+            services,
+            user,
+            account,
+            true,
+            "Ann <ann@example.com>",
+            "Sure!",
+        );
+
+        queue_send(services, user, id);
+        drain(services, account).expect("sent");
+
+        let outbox = test.outbox.lock().expect("outbox lock");
+        let [(recipients, message)] = outbox.sent.as_slice() else {
+            panic!("one message sent: {:?}", outbox.sent);
+        };
+        assert_eq!(recipients, &["ann@example.com"]);
+        assert!(message.contains("In-Reply-To: <hello@x>"), "{message}");
+        assert!(message.contains("Sure!"), "{message}");
+        drop(outbox);
+        let sent = folder_messages(&test, "Sent");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].flags.contains(Flags::SEEN));
+        let inbox = folder_messages(&test, "INBOX");
+        assert!(
+            inbox[0].flags.contains(Flags::ANSWERED),
+            "{:?}",
+            inbox[0].flags
+        );
+        let conn = services.pool.get().expect("connection");
+        assert!(drafts::get(&conn, user, id).expect("read").is_none());
+        let sent_locally: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM folder_messages fm JOIN folders f ON f.id = fm.folder_id \
+                 WHERE f.role = 'sent'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(sent_locally, 1, "the sync after the send stored the copy");
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"send_result""#)
+                    && event.contains(r#""error":null"#)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_send_gives_the_draft_back_with_the_reason() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_sent_and_drafts(&test);
+        test.outbox.lock().expect("outbox lock").refuse_mail = true;
+        let tab = services.events.subscribe(user);
+        let id = draft(services, user, account, false, "ann@example.com", "Hi");
+
+        queue_send(services, user, id);
+        let _ = drain(services, account);
+
+        let conn = services.pool.get().expect("connection");
+        let pending = drafts::pending(&conn, id)
+            .expect("read")
+            .expect("still there");
+        assert_eq!(pending.state, "editing");
+        assert!(folder_messages(&test, "Sent").is_empty());
+        let view = serde_json::to_value(drafts::get(&conn, user, id).expect("read")).expect("json");
+        assert_eq!(view["error"], "SMTP server did not respond");
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains("SMTP server did not respond")),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_send_taken_back_in_its_undo_window_never_goes_out() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_sent_and_drafts(&test);
+        let id = draft(services, user, account, false, "ann@example.com", "Hi");
+        {
+            let conn = services.pool.get().expect("connection");
+            drafts::queue_send(&conn, user, id).expect("queued");
+            enqueue_at(
+                &conn,
+                account,
+                Job::Send { draft: id },
+                sync::unix_now() + 10,
+            )
+            .expect("send queued");
+            let due = next_due(&conn, account, sync::unix_now())
+                .expect("read")
+                .expect("waiting");
+            assert!(due > Duration::from_secs(8), "{due:?}");
+        }
+
+        drain(services, account).expect("nothing due yet");
+        assert_eq!(pending(services).len(), 1, "the send still waits");
+        let conn = services.pool.get().expect("connection");
+        drafts::undo_send(&conn, user, id).expect("undone");
+        assert!(cancel(&conn, account, &Job::Send { draft: id }).expect("cancelled"));
+        drop(conn);
+        drain(services, account).expect("nothing to do");
+
+        assert!(test.outbox.lock().expect("outbox lock").sent.is_empty());
+    }
+
+    #[test]
+    fn a_draft_copy_replaces_the_last_and_goes_when_discarded() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_sent_and_drafts(&test);
+        let id = draft(
+            services,
+            user,
+            account,
+            false,
+            "ann@example.com, half",
+            "First",
+        );
+
+        queue(services, account, &[Job::SaveDraft { draft: id }]);
+        drain(services, account).expect("copied");
+        let first = folder_messages(&test, "Drafts");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].flags.contains(Flags::DRAFT));
+        assert!(
+            first[0].header.contains("To: ann@example.com"),
+            "{}",
+            first[0].header
+        );
+
+        let conn = services.pool.get().expect("connection");
+        let typed: drafts::DraftInput =
+            serde_json::from_value(json!({ "to": "ann@example.com", "body": "Second" }))
+                .expect("input");
+        drafts::update(&conn, user, id, &typed, sync::unix_now()).expect("saved");
+        drop(conn);
+        queue(services, account, &[Job::SaveDraft { draft: id }]);
+        drain(services, account).expect("copied again");
+        let second = folder_messages(&test, "Drafts");
+        assert_eq!(second.len(), 1, "the first copy is gone");
+        assert!(second[0].parts[0].1.ends_with(b"--\r\n"));
+        assert_ne!(first[0].header, second[0].header);
+
+        let conn = services.pool.get().expect("connection");
+        let (_, saved_id) = drafts::delete(&conn, user, id).expect("discarded");
+        enqueue(
+            &conn,
+            account,
+            Job::DeleteDraftCopy {
+                message_id: saved_id.expect("copied"),
+            },
+        )
+        .expect("queued");
+        drop(conn);
+        drain(services, account).expect("deleted");
+        assert!(folder_messages(&test, "Drafts").is_empty());
     }
 }

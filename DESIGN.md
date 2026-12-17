@@ -54,10 +54,13 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
 - **Request threads** (rouille). Handlers return `Result<Response, AppError>`. They never
   talk to IMAP, SMTP or ntfy.
 - **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
-  a time: connection checks and sync passes now; flags, move (`UID MOVE` if the server
-  has MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, attachment fetch,
-  send and drafts in later milestones. Its IMAP session is kept between jobs and closed
-  after 5 minutes without work. A kept session that fails is replaced once, at once. A
+  a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
+  MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, downloads of
+  attachments and inline images (`FetchParts`), re-reading old messages (`Refresh`),
+  sending (`Send`), and copying drafts to the Drafts folder (`SaveDraft`,
+  `DeleteDraftCopy`). A job can wait for a time (`jobs.run_at`): the worker sleeps until
+  the first one is due. Its IMAP session is kept between jobs and closed after 5 minutes
+  without work. A kept session that fails is replaced once, at once. A
   connection check (it follows every save) closes the session, which may use an old
   password.
 - **Watcher**, one per account, with its own IMAP connection:
@@ -93,7 +96,9 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
   BODY.PEEK[HEADER]`, then only the text parts (`BODY.PEEK[n]`, one command per part
   layout). A MIME header rebuilt from BODYSTRUCTURE's type, charset and transfer encoding
   lets `mail-parser` decode each part. Parts over 2 MiB and attachments are not
-  downloaded during sync.
+  downloaded during sync. Each part's Content-ID is kept; an image whose Content-ID the
+  HTML uses (`<img src="cid:...">`, or a `background`) is marked inline: it is shown in
+  the body, not listed as a file, and doesn't count for the list's paperclip.
 - A batch whose answer cannot be parsed is split until the bad message is isolated; that
   message is skipped, so one malformed message cannot stall a folder.
 - Unchanged folders are skipped. Each pass first sends `STATUS (MESSAGES UIDNEXT
@@ -124,13 +129,26 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
   the job runs.
 - Writes. rsmail keeps every folder it opens read-only (EXAMINE), because the STATUS
   check CLOSEs the open folder first, and CLOSE on a read-write folder expunges: it would
-  delete messages another client marked `\Deleted` but kept. A write (`SetSeen` for now)
-  SELECTs the folder, sends `UID STORE <uid> +FLAGS.SILENT (\Seen)` (or `-FLAGS`), and
-  EXAMINEs it again at once, which switches back without expunging. Marking a message
-  read changes every folder that holds it. A waiting job for the opposite state is
-  dropped when a new one is queued, so the latest click wins. If the write fails, the
-  folder's stored STATUS and flag-check time are cleared and a sync is queued: the full
-  flag check that follows puts the local copy back in line with the server.
+  delete messages another client marked `\Deleted` but kept. A write SELECTs the folder,
+  does its work, and EXAMINEs it again at once (also after a failure), which switches
+  back without expunging.
+  - *Flags* (`SetFlag`: `\Seen` or `\Flagged`) send `UID STORE <uid> +FLAGS.SILENT (...)`
+    (or `-FLAGS`) in every folder that holds the message. A waiting job for the opposite
+    state is dropped when a new one is queued, so the latest click wins.
+  - *Move* (`Move`) uses `UID MOVE` when the server has MOVE. Otherwise it is `UID COPY`,
+    then `\Deleted` on those UIDs, then `UID EXPUNGE` of those UIDs only, which needs
+    UIDPLUS. Without UIDPLUS the moved originals stay flagged `\Deleted` rather than
+    sending a plain EXPUNGE, which would also remove what other clients flagged.
+  - *Delete* moves to Trash. In Trash itself, or on an account without one, it deletes
+    for good (`Delete`: `\Deleted`, then `UID EXPUNGE` as above).
+  - Locally, a move or delete takes the message out of the folder at once but keeps the
+    message row. After a move, the destination folder's sync finds the new UID and links
+    it to that row by Message-ID, so nothing is downloaded again; a `Purge` job then
+    deletes the row only if no folder took it.
+  - If a write fails for any reason (login, password, server), the local change is undone
+    (a moved message is put back), the folder's stored STATUS and flag-check time are
+    cleared, and a sync is queued: the full flag check that follows puts the local copy
+    back in line with the server.
 
 ### Data model (SQLite, WAL mode)
 
@@ -140,29 +158,41 @@ user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
                  time_format, layout, min_font_px, mark_read_delay, body_format,
                  remote_images, quote_levels)          -- one row, for all accounts
 trusted_senders (user_id, pattern)                     -- address or domain, lowercase
-accounts        (id, user_id, label, email, display_name, sort_order,
+accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
                  capabilities, last_error)
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
                  server_status, flags_checked_at)
 messages        (id, account_id, message_id, date, subject, from_name, from_addr,
-                 to_addrs, cc_addrs, snippet, text_body, html_body (cleaned),
-                 has_attachments, size)
+                 to_addrs, cc_addrs, reply_to, refs, snippet, text_body,
+                 html_body (cleaned), has_attachments, size)
 folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
-attachments     (message_id, section, filename, mime_type, size)
+attachments     (message_id, section, filename, mime_type, size, content_id, inline,
+                 cache_key, cache_size, used_at)     -- cache_*: the downloaded copy
 messages_fts    FTS5 over (subject, sender, recipients, body), contentless, kept in step
                 by triggers on messages
-jobs            (id, account_id, payload)    -- deleted once run; results go to their rows
-drafts          (id, account_id, payload_json, updated_at)
+jobs            (id, account_id, payload, run_at) -- deleted once run; results go to their rows
+drafts          (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, body (Markdown),
+                 answering, in_reply_to, refs, saved_id, version, saved_version,
+                 created_at, saved_at, state (editing | queued | sending), error)
+draft_files     (id, draft_id, filename, mime_type, size, cache_key,
+                 source_id, section)     -- an upload (cache_key) or a forwarded part
 ```
 
 - Message lists use keyset pagination on `(date, message_id)`, 100 rows per page, walking
   the index `folder_messages(folder_id, date DESC, message_id DESC)`.
 - A message no folder holds any more is deleted with its attachments and index entry.
 - HTML is cleaned once, when the message is stored (`ammonia`), and served many times.
-- Downloaded attachments live in `/data/attachments/<sha256>` with a size cap. When the
-  cap is reached, the least recently used files are pruned.
+- Downloaded parts (attachments, inline images) live in `/data/attachments/<sha256>`:
+  named by their content, so one sent with several messages is stored once, and written
+  under another name, then renamed, so a reader never sees half a file. Past
+  `RSMAIL_CACHE_MB`, the least recently used are forgotten; files nothing refers to (those
+  of deleted messages too) are deleted after the next download that evicts, and at
+  startup. A part over 100 MiB is not downloaded.
+- `messages.refresh` marks messages stored before Content-IDs were kept (migration 5:
+  those with HTML and attachments, whose `cid:` images the cleaner had removed). Opening
+  one reads it again from the server (`Refresh` job) and replaces its bodies and parts.
 - The schema version is tracked with `PRAGMA user_version`, and migrations run at startup.
 
 ## Security
@@ -183,8 +213,14 @@ drafts          (id, account_id, payload_json, updated_at)
   scripts or requests, and blocks remote images by default (`img-src data:`). The "Show
   images" button reloads the frame with `img-src https: http: data:`; so does the
   "Always load" setting, and a sender on the user's trusted list (an address, or a domain
-  and its subdomains). Inline `cid:` images are not shown yet; they need attachment
-  download (milestone 4).
+  and its subdomains). Images sent with the message (`cid:` URLs, which the cleaner keeps)
+  are embedded in the served page as `data:` URLs once downloaded: a request from the
+  sandboxed frame would carry no sign-in cookie, and `img-src data:` is always allowed.
+- **Downloads.** An attachment is sent with its own type but `Content-Disposition:
+  attachment` (saved, never shown in the page), `X-Content-Type-Options: nosniff`, and
+  `Content-Security-Policy: sandbox` in case it is opened directly. The file name is
+  reduced to its last path segment, with an ASCII stand-in and the real name in
+  `filename*` (RFC 6266).
 - **Preparing a body** (`display.rs`). Each time a body is served it is adjusted for the
   reader, so a changed setting applies to stored mail at once. The stored HTML is the
   cleaner's html5ever serialization, where a `<` outside a quoted value always starts a
@@ -213,9 +249,26 @@ Fonts and are chosen in the UI milestone.
 - **Body.** Three panes: folders with unread counts, the message list, and the reader. The
   reader can also sit below the list, or be off (it replaces the list, with a Back
   button). On narrow screens only one pane shows at a time, whatever the setting.
-- **Reader.** A *Mark read*/*Mark unread* button (`PUT /api/messages/{id}/seen`); an
-  open unread message is marked read after the configured delay. For HTML with blocked
-  images: *Show images* and *Always from this sender*
+- **Message list.** Each row shows the sender, time, subject and snippet, a paperclip
+  when there are files, and two icons under the time: an envelope that marks the message
+  read or unread (open when unread, closed when read, as on the reader's button), and a
+  trash that deletes it as the reader's *Delete* does (Trash, or for good after a
+  confirmation). With a mouse the icons show on the row under the pointer, in room the
+  row always keeps; touch screens always show them. An action the server refuses leaves
+  the row as it was, with that icon red and a tooltip saying why. With a mouse, a row
+  dragged onto a sidebar folder moves there, as *Move to...* does: the dragged row fades,
+  a pill with the subject follows the pointer, and the folder under it gets a ring (not
+  the folder the message is in). A refused move marks the row's trash icon.
+- **Reader.** A one-row toolbar above the message, its labels shown when the reader is
+  wide enough: *Reply*, *Reply all*, *Forward*, *Archive* (to the Archive folder, or Gmail's All Mail), *Delete* (to
+  Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*,
+  *Mark read*/*Mark unread* and *Star* (`PUT /api/messages/{id}/flags`,
+  `POST /api/messages/{id}/move`, `POST /api/messages/{id}/delete`). Keys: `r` reply,
+  `a` reply all, `f` forward, `e` archive, `#` or Delete delete, `s` star, `u`
+  read/unread, and `c` (with or without a message) a new message. A moved message leaves the list at
+  once, and comes back if the server refuses; an error shows on the toolbar, cut to one
+  line. An open unread message is marked read after the configured delay. For HTML with
+  blocked images: *Show images* and *Always from this sender*
   (`POST /api/settings/trusted-senders`). A plain-text body collapses quoted lines (`>`)
   deeper than the setting, like HTML quotes.
 - **Settings** (account menu; `GET`/`PUT /api/settings`). One page for all accounts, saved
@@ -228,22 +281,61 @@ Fonts and are chosen in the UI milestone.
   - Notifications: see below.
   SnappyMail settings rsmail does not need: a check-mail interval (mail arrives through
   IDLE), messages per page (the list scrolls), threads (not in v1), language (English
-  only) and the editor (Markdown only). Identity belongs to each account, with compose.
+  only) and the editor (Markdown only). The name on outgoing mail and the signature
+  belong to each account (account settings).
+  - Writing: a button that makes the browser open `mailto:` links in rsmail
+    (`navigator.registerProtocolHandler`, `/?mailto=%s`; the page starts a new message
+    from the link and takes it off the address bar).
 - **Sync state.** Shown on the folder pane's refresh button, never as a line of text: it
   spins while checking, turns red with a dot after a failure, and its tooltip gives the last
   check time or the error. Status changes never move the page's content.
-- **Compose.** To/Cc/Bcc, Subject, and a Markdown textarea with `spellcheck="true"`. A
-  preview is rendered by Rust (`POST /api/markdown`, debounced). Replies quote the
-  original's text as a Markdown blockquote. Attachments are uploaded one at a time as raw
-  bodies (`POST /api/uploads`, filename in a header), so no multipart parsing is needed.
-  Drafts autosave locally and to the account's Drafts folder.
+- **Compose.** The composer takes the reader's place (the pencil in the list's header, or
+  a reply or forward). Its toolbar: *Send* (also Ctrl+Enter), *Attach*, *Discard*, a
+  saved-state icon (a check; a spinner while saving; red, with the reason in its tooltip,
+  if saving failed, and a click tries again) and *Close*. Below: From, To (with *Cc* and
+  *Bcc* toggles), Subject, *Write* and *Preview* tabs, the Markdown textarea with
+  `spellcheck="true"`, and the attached files as pills.
+  - Drafts live on the server (`POST /api/drafts`, `GET`/`PUT`/`DELETE
+    /api/drafts/{id}`). Typing saves 1.5 s after it pauses. The account's worker copies
+    a draft to its Drafts folder at most once a minute and when the composer closes
+    (`POST /api/drafts/{id}/close`, which carries the last edits, so a closing tab sends
+    one `keepalive` request). Each copy has a new Message-ID and replaces the previous
+    one. A draft opened and closed untouched is thrown away. Opening a message of the
+    Drafts folder opens it in the composer (`POST /api/messages/{id}/edit`): the draft it
+    was saved from, or a new one made from it. Opening another message closes the
+    composer, keeping the draft.
+  - Replies put the caret above the quote: the text, the signature, then
+    "On <date>, <sender> wrote:" and the original's text as a blockquote. They go to
+    Reply-To, or From (a reply to one's own message goes to its recipients again); reply
+    all adds the To and Cc, minus the account's own address. They carry In-Reply-To and
+    References, and once sent the original gets `\Answered`. Forwards start with the
+    original's header lines and carry its files (downloaded at send time if they are
+    not cached).
+  - The preview is the HTML recipients get, made by Rust (`POST /api/markdown`). A sent
+    message is `multipart/alternative`: the Markdown as the plain-text part (Markdown
+    reads well as text), and HTML from `pulldown-cmark`, cleaned by `ammonia`. Single
+    line breaks are kept, so signatures and quotes keep their shape.
+  - Files are uploaded one at a time as raw bodies (`POST /api/drafts/{id}/files`, the
+    name in `X-Filename`, up to 25 MB), so no multipart parsing is needed; they can also
+    be dropped onto the composer. `DELETE /api/drafts/{id}/files/{file}` removes one.
+  - Address suggestions come from `GET /api/contacts`: the people in the user's mail,
+    those written to first, then those heard from most. They match the start of an
+    address, a name or a word of it; arrows choose, Enter or Tab picks.
+  - Undo send: *Send* queues a `Send` job to run 11 s later and closes the composer. A
+    toast counts down 10 s with *Undo* (`POST /api/drafts/{id}/undo`), which takes the
+    job back and reopens the draft. The worker sends with SMTP, puts a copy in Sent
+    (except on Gmail, which files it itself), deletes the draft's Drafts copy and
+    reports `send_result`: "Message sent", or "Not sent: <reason>" with *Open draft*
+    (the draft is editable again, the reason on its toolbar). A send interrupted by a
+    restart is not retried (it may have gone out): the draft comes back with a warning.
 - **Live updates.** `GET /api/live` is a WebSocket carrying JSON events: `account_status`,
   `sync_started`, `sync_finished` (with an error, if any), `mailbox_changed` (a folder's
   messages or counts changed; the page reloads them, and the account menu's unread
   counts, after a short pause), `new_mail` (account, inbox, and each new message's id,
   sender and subject) and `ntfy_result` (the outcome of a test push). Later:
-  `message_changed`, `attachment_ready`, `job_failed`. A ping every 30 s keeps idle
-  proxies from closing it.
+  `parts_ready` (parts of a message were downloaded, or the reason they could not be),
+  `message_changed` (a message was read again; the reader reloads it) and `send_result`
+  (a draft was sent, or the reason it was not). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
 - **Notifications.** The Settings page's Notifications section holds both kinds:
   - Browser: permission is asked for on a click, and each device can turn it off
     (localStorage). A tab shows `new_mail` only while rsmail is not in front. The
@@ -253,8 +345,12 @@ Fonts and are chosen in the UI milestone.
     optional access token (encrypted, never sent back) and the detail level. A push
     names the sender and subject of one message, lists up to five of several, or with
     "count" says only how many arrived. Tapping it opens `RSMAIL_PUBLIC_URL`.
-- **Attachments.** Clicking one queues a fetch job (`202 Accepted`). The
-  `attachment_ready` event then triggers the download from the local cache.
+- **Attachments.** Clicking one (`POST /api/messages/{id}/attachments/{section}`) answers
+  `{"ready": true}` when it is in the cache; otherwise it queues a `FetchParts` job
+  (`202 Accepted`) and its paperclip turns into a spinner until `parts_ready` arrives.
+  The page then follows a link to `GET` the same URL, which saves the file. Opening a
+  message queues `FetchParts` for its inline images that aren't downloaded
+  (`images_pending`); when they arrive, the message frame reloads with them.
 
 It is a WebSocket rather than Server-Sent Events because rouille's HTTP layer buffers
 streamed bodies in 8 KB chunks, which would delay events. WebSocket frames are flushed
@@ -273,7 +369,8 @@ everything, with the values the variables currently give.
 |---|---|---|
 | (none) | `RSMAIL_SECRET_KEY` | 32-byte key, base64. Encrypts mail passwords and ntfy tokens. Deliberately not a flag: arguments show in `ps` and `docker inspect`. |
 | `-k, --key-file` | `RSMAIL_SECRET_KEY_FILE` | File holding the key in base64 (a Docker secret). Wins over `RSMAIL_SECRET_KEY`. |
-| `--db` | `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. |
+| `--db` | `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. Downloaded attachments go in `attachments/` next to it. |
+| `--cache-mb` | `RSMAIL_CACHE_MB` | Most disk space for downloaded attachments, in MiB, default `1024`. The least recently used go first. |
 | `-a, --address` | `RSMAIL_ADDRESS` | Listen address, default `0.0.0.0`. |
 | `-p, --port` | `RSMAIL_PORT` | Listen port, default `8080`. |
 | `--trusted-proxies` | `RSMAIL_TRUSTED_PROXIES` | Required. Comma-separated addresses or CIDRs allowed to connect and send `Remote-User`, such as the proxy network. |
@@ -328,12 +425,13 @@ auth to every route.
 3. **Live (built, in testing).** Watcher threads (IDLE, or polling), STATUS skipping and
    CONDSTORE, kept worker sessions, inbox unread counts in the account menu, browser
    notifications, and ntfy pushes with a settings dialog and a test button.
-4. **Actions.** Settings for all accounts and read/unread (built, in testing); flags,
-   move, delete, attachment download.
-5. **Write.** Compose with Markdown preview, reply/forward, attachment upload, SMTP send,
-   Sent handling, drafts. Registering rsmail as the browser's `mailto:` handler
+4. **Actions.** Settings for all accounts, read/unread, star, archive, move and delete
+   (built, in testing); attachment download and inline images (built, in testing).
+5. **Write (built, in testing).** Compose with Markdown preview, reply/forward, attachment
+   upload, SMTP send with undo, Sent handling, drafts, address suggestions, a signature
+   per account. Registering rsmail as the browser's `mailto:` handler
    (`navigator.registerProtocolHandler`), a button on the Settings page.
-6. **Ship.** Search UI, Dockerfile, a sample compose file with Authelia labels. Possibly a
+6. **Ship.** Search UI, the Dockerfile and a sample compose file with Authelia labels. Possibly a
    *Log out* menu item that links to Authelia's logout page (an optional `--logout-url`).
 
 ## Risks

@@ -121,6 +121,49 @@ h3 {
   color: var(--pico-primary);
 }
 
+/* Hovering the name types it out, r(eal)s(nappy)mail, a letter at a time (app.js). */
+.brand-name {
+  white-space: nowrap;
+}
+
+.brand-fill > span {
+  display: none;
+}
+
+/* A letter lands like a typewriter key: dropped in from a touch above, ink settling. */
+.brand-fill > .typed {
+  display: inline-block;
+  animation: brand-strike 0.08s ease-out;
+}
+
+@keyframes brand-strike {
+  from {
+    opacity: 0.35;
+    transform: translateY(-0.12em);
+  }
+}
+
+/* The caret takes no room (its margins cancel its width), so letters don't move when it
+   comes and goes. Two classes, to outweigh the rule hiding untyped letters around it. */
+.brand .brand-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin: 0 -1px;
+  vertical-align: -0.12em;
+  background: var(--pico-primary);
+}
+
+.brand .brand-caret.idle {
+  animation: brand-blink 0.6s steps(1) infinite;
+}
+
+@keyframes brand-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
 .icon-button {
   display: inline-flex;
   padding: 0.45rem;
@@ -562,6 +605,13 @@ body {
   color: var(--pico-muted-color);
 }
 
+/* A folder a dragged message would move to. An inset ring, so nothing moves. */
+.folder-link.drop-target {
+  background: var(--rs-accent-soft);
+  box-shadow: inset 0 0 0 2px var(--pico-primary-background);
+  color: var(--rs-text);
+}
+
 .folder-link[aria-current="true"] {
   background: var(--rs-accent-soft);
   color: var(--pico-primary);
@@ -681,6 +731,92 @@ body {
   font-size: 0.85rem;
 }
 
+.row-bottom {
+  display: flex;
+  /* A grid item is as wide as its content unless told otherwise, which would stretch the
+     row to the snippet's full length instead of cutting it off. */
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.row-bottom .row-snippet {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Mark read or unread, and delete, from the list, under the time. Their room is always
+   kept, so the snippet keeps its width when they show. */
+.row-actions {
+  display: inline-flex;
+  flex: none;
+  gap: 0.15rem;
+  margin-right: -0.2rem;
+}
+
+.row-action {
+  display: inline-flex;
+  padding: 0.2rem;
+  border-radius: 0.3rem;
+  color: var(--pico-muted-color);
+  cursor: pointer;
+}
+
+.row-action .icon {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.row-action:hover {
+  background: var(--pico-muted-border-color);
+  color: var(--rs-text);
+}
+
+.row-delete:hover,
+.row-action.failed {
+  color: var(--rs-bad);
+}
+
+/* With a mouse they show on the row under the pointer; touch screens always show them. */
+@media (hover: hover) {
+  .row-action {
+    opacity: 0;
+  }
+
+  .message-row:hover .row-action,
+  .message-row:focus-visible .row-action,
+  .row-action.failed {
+    opacity: 1;
+  }
+}
+
+/* The row being dragged to a folder. */
+.message-row.dragging {
+  opacity: 0.45;
+}
+
+/* What follows the pointer during a drag: drawn off screen, then copied by the browser. */
+.drag-label {
+  position: fixed;
+  top: -10rem;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 18rem;
+  padding: 0.35rem 0.8rem;
+  border-radius: 999px;
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.drag-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .list-sentinel {
   height: 1px;
 }
@@ -692,6 +828,8 @@ body {
   flex-direction: column;
   overflow: hidden;
   border-right: 0;
+  /* The toolbar shows its labels when the reader, not the window, is wide enough. */
+  container-type: inline-size;
 }
 
 .reader-empty {
@@ -759,27 +897,107 @@ body {
   font-weight: 700;
 }
 
-.reader-actions {
+/* One row, always: an error or a narrow reader never pushes the message down. */
+.reader-toolbar,
+.compose-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 3rem;
+  padding: 0.3rem 1rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+}
+
+.reader-toolbar .tool,
+.compose-toolbar .tool {
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.tool-label {
+  display: none;
+}
+
+@container (min-width: 60rem) {
+  .tool-label {
+    display: inline;
+  }
+}
+
+/* The composer's toolbar has fewer buttons: its labels fit sooner. */
+@container (min-width: 34rem) {
+  .compose-toolbar .tool-label {
+    display: inline;
+  }
+}
+
+.tool-separator {
+  flex: none;
+  width: 1px;
+  height: 1.4rem;
+  margin: 0 0.35rem;
+  background: var(--pico-muted-border-color);
+}
+
+.tool-group {
+  display: flex;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+.reader-toolbar .reader-error,
+.compose-toolbar .reader-error {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0 0.5rem;
+  overflow: hidden;
+  font-size: 0.85rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.star-toggle.on .icon {
+  color: #e8a317;
+  fill: currentColor;
+}
+
+.delete-forever:hover .icon,
+.delete-forever:focus-visible .icon {
+  color: var(--pico-del-color);
+}
+
+.reader-toolbar .move-select {
+  flex: none;
+  width: auto;
+  margin: 0 0 0 0.25rem;
+  padding: 0.3rem 2.2rem 0.3rem 0.8rem;
+  font-size: 0.85rem;
+  background-position: center right 0.6rem;
+}
+
+/* "Remote images are hidden", with the buttons that show them. */
+.reader-images {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   margin-top: 0.8rem;
-}
-
-.reader-actions .form-error {
-  margin: 0;
   font-size: 0.85rem;
 }
 
-.reader-actions button {
+.reader-images button {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
   width: auto;
   margin: 0;
-  padding: 0.3rem 0.8rem;
-  font-size: 0.85rem;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.82rem;
 }
 
 .attachments {
@@ -791,15 +1009,63 @@ body {
 }
 
 .attachments li {
+  margin: 0;
+  list-style: none;
+}
+
+.attachment {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  width: auto;
+  max-width: 100%;
   margin: 0;
   padding: 0.25rem 0.7rem;
   border: 1px solid var(--pico-muted-border-color);
   border-radius: 999px;
+  background: transparent;
+  /* Pico sets a button's --pico-color to the white of primary buttons: take the page's. */
+  color: inherit;
   font-size: 0.82rem;
-  list-style: none;
+  box-shadow: none;
+}
+
+.attachment:hover,
+.attachment:focus-visible {
+  border-color: var(--pico-primary);
+  background: var(--pico-dropdown-hover-background-color);
+  color: inherit;
+}
+
+.attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* While downloading, a spinner takes the paperclip's place (same size: nothing moves).
+   Pico's own aria-busy spinner would add width, so it is turned off. */
+.attachment[aria-busy="true"]::before {
+  display: none;
+}
+
+.attachment-busy,
+.attachment.loading > .icon {
+  display: none;
+}
+
+.attachment.loading .attachment-busy {
+  display: inline-flex;
+}
+
+.attachment.loading .attachment-busy .icon {
+  animation: spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .attachment.loading .attachment-busy .icon {
+    animation: none;
+  }
 }
 
 /* Mail HTML is designed for white paper, so it gets a white sheet in both themes. */
@@ -838,9 +1104,398 @@ body {
 }
 
 .back-button {
+  align-items: center;
   gap: 0.4rem;
-  margin: 0 0 0.6rem -0.45rem;
+  margin: 0 0.5rem 0 0;
   font-size: 0.9rem;
+}
+
+/* Composer: in the reader's place. The header and tabs keep their size; the text takes the
+   rest of the height and scrolls inside. */
+
+.composer {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.composer.drop-files {
+  outline: 2px dashed var(--pico-primary);
+  outline-offset: -0.5rem;
+}
+
+.compose-send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.45rem;
+  width: auto;
+  margin: 0 0.4rem 0 0;
+  padding: 0.3rem 1rem;
+  font-size: 0.88rem;
+}
+
+.save-state {
+  margin: 0;
+}
+
+.save-state.pending .icon {
+  opacity: 0.35;
+}
+
+.compose-fields {
+  flex: none;
+  padding: 0.25rem 1.5rem 0;
+}
+
+.compose-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+  font-size: 0.92rem;
+}
+
+.compose-row:focus-within {
+  border-bottom-color: var(--pico-primary);
+}
+
+.compose-row > label,
+.compose-label {
+  flex: none;
+  width: 4rem;
+  margin: 0;
+  color: var(--pico-muted-color);
+  font-size: 0.85rem;
+}
+
+.compose-from > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Plain lines in the header, not boxes: the row's border is the field's. */
+.compose-row input {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  margin: 0;
+  padding: 0.45rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 0.92rem;
+}
+
+.compose-row input:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+.compose-toggles {
+  display: flex;
+  flex: none;
+  gap: 0.15rem;
+}
+
+.compose-toggles button {
+  width: auto;
+  margin: 0;
+  padding: 0.15rem 0.5rem;
+  border: 0;
+  background: transparent;
+  color: var(--pico-muted-color);
+  font-size: 0.82rem;
+  box-shadow: none;
+}
+
+/* Inside a button Pico's --pico-color is the white of primary buttons: text colors here
+   come from --rs-text instead. */
+.compose-toggles button:hover,
+.compose-toggles button:focus-visible {
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--rs-text);
+}
+
+.compose-tabs {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 0.25rem;
+  padding: 0.5rem 1.5rem 0;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+}
+
+.compose-tabs [role="tab"] {
+  width: auto;
+  margin: 0 0 -1px;
+  padding: 0.3rem 0.8rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--pico-muted-color);
+  font-size: 0.85rem;
+  box-shadow: none;
+}
+
+.compose-tabs [role="tab"]:hover,
+.compose-tabs [role="tab"]:focus-visible {
+  color: var(--rs-text);
+}
+
+.compose-tabs [role="tab"][aria-selected="true"] {
+  border-bottom-color: var(--pico-primary);
+  color: var(--rs-text);
+}
+
+.compose-hint {
+  margin: 0 0 0.35rem auto;
+  font-size: 0.78rem;
+  cursor: help;
+}
+
+.compose-body {
+  flex: 1;
+  min-height: 6rem;
+  margin: 0;
+  padding: 1rem 1.5rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  resize: none;
+}
+
+.compose-body:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+.compose-body[hidden] {
+  display: none;
+}
+
+.compose-preview {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem 1.5rem;
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+}
+
+.compose-preview blockquote {
+  margin: 0.5rem 0;
+  padding: 0 0 0 0.9rem;
+  border-left: 3px solid var(--pico-muted-border-color);
+  color: var(--pico-muted-color);
+}
+
+.compose-preview img {
+  max-width: 100%;
+}
+
+.compose-files {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  max-height: 30%;
+  margin: 0;
+  overflow-y: auto;
+  padding: 0.6rem 1.5rem;
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+.compose-files:empty {
+  display: none;
+}
+
+.compose-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  margin: 0;
+  padding: 0.2rem 0.3rem 0.2rem 0.7rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 999px;
+  font-size: 0.82rem;
+  list-style: none;
+}
+
+.compose-file.loading {
+  padding-right: 0.7rem;
+  opacity: 0.7;
+}
+
+.compose-file-icon {
+  display: inline-flex;
+}
+
+.compose-file.loading .compose-file-icon .icon {
+  animation: spin 1s linear infinite;
+}
+
+.compose-file-remove {
+  display: inline-flex;
+  width: auto;
+  margin: 0;
+  padding: 0.15rem;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--pico-muted-color);
+  box-shadow: none;
+}
+
+.compose-file-remove:hover,
+.compose-file-remove:focus-visible {
+  background: var(--pico-muted-border-color);
+  color: var(--rs-bad);
+}
+
+.compose-file-remove .icon {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+/* Address suggestions, under the field being typed in, over what follows. */
+.suggestions {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 4.75rem;
+  z-index: 5;
+  max-height: 17rem;
+  margin: 0.15rem 0 0;
+  overflow-y: auto;
+  padding: 0.3rem 0;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 0.5rem;
+  background: var(--pico-dropdown-background-color);
+  box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.15);
+  list-style: none;
+}
+
+.suggestions li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  margin: 0;
+  padding: 0.35rem 0.8rem;
+  font-size: 0.88rem;
+  list-style: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.suggestions li[aria-selected="true"] {
+  background: var(--pico-dropdown-hover-background-color);
+}
+
+.suggestions .suggestion-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.suggestions .muted {
+  overflow: hidden;
+  font-size: 0.8rem;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compose-file.loading .compose-file-icon .icon {
+    animation: none;
+  }
+}
+
+/* Toasts: notes floating at the bottom left, over the page, so nothing moves. */
+.toasts {
+  position: fixed;
+  bottom: 1rem;
+  left: 1rem;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: min(30rem, calc(100vw - 2rem));
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.45rem 0.45rem 1rem;
+  border-radius: 0.6rem;
+  background: #2a2d34;
+  color: #f3f1ec;
+  box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.25);
+  font-size: 0.88rem;
+}
+
+.toast.failed {
+  background: #7a1f1f;
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast-button {
+  flex: none;
+  width: auto;
+  margin: 0;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: transparent;
+  color: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.toast-button:hover,
+.toast-button:focus-visible {
+  border-color: #fff;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+}
+
+.toast-close {
+  display: inline-flex;
+  flex: none;
+  width: auto;
+  margin: 0;
+  padding: 0.3rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  box-shadow: none;
+}
+
+.toast-close:hover,
+.toast-close:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  opacity: 1;
+}
+
+.toast-close .icon {
+  width: 0.9rem;
+  height: 0.9rem;
 }
 
 @media (max-width: 1200px) {

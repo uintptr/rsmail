@@ -4,15 +4,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
+use std::str::FromStr;
 use std::time::Duration;
 
 use imap::extensions::idle::{SetReadTimeout, WaitOutcome};
 use imap::types::{Flag, UnsolicitedResponse};
 use imap_proto::types::{
-    BodyContentCommon, BodyParams, BodyStructure, ContentEncoding, MessageSection, NameAttribute,
-    SectionPath,
+    BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure, ContentEncoding,
+    MessageSection, NameAttribute, SectionPath,
 };
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use thiserror::Error;
 
 use crate::mail::{MailError, TlsStream};
 use crate::mime;
@@ -122,6 +124,36 @@ impl Flags {
     /// Whether every flag of `other` is set.
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// The flags as an IMAP list for STORE, e.g. `(\Seen \Flagged)`.
+    fn imap_list(self) -> String {
+        let names = [
+            (Self::SEEN, "\\Seen"),
+            (Self::FLAGGED, "\\Flagged"),
+            (Self::ANSWERED, "\\Answered"),
+            (Self::DRAFT, "\\Draft"),
+        ];
+        let set: Vec<&str> = names
+            .iter()
+            .filter(|(flag, _)| self.contains(*flag))
+            .map(|(_, name)| *name)
+            .collect();
+        format!("({})", set.join(" "))
+    }
+
+    /// The flags as the `imap` crate names them, for APPEND.
+    fn to_imap(self) -> Vec<Flag<'static>> {
+        [
+            (Self::SEEN, Flag::Seen),
+            (Self::FLAGGED, Flag::Flagged),
+            (Self::ANSWERED, Flag::Answered),
+            (Self::DRAFT, Flag::Draft),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| self.contains(*flag))
+        .map(|(_, name)| name)
+        .collect()
     }
 
     /// Sets or clears the flags of `other`.
@@ -244,6 +276,27 @@ impl fmt::Display for Section {
     }
 }
 
+/// A section number that is not `TEXT` or dotted part numbers.
+#[derive(Debug, Error)]
+#[error("not an IMAP section: {0:?}")]
+pub struct BadSection(String);
+
+// The reverse of `Display`: reads a section back from the database or a URL.
+impl FromStr for Section {
+    type Err = BadSection;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "TEXT" {
+            return Ok(Self::Text);
+        }
+        text.split('.')
+            .map(|number| number.parse::<u32>().ok().filter(|number| *number > 0))
+            .collect::<Option<Vec<u32>>>()
+            .map(Self::Part)
+            .ok_or_else(|| BadSection(text.to_owned()))
+    }
+}
+
 /// A leaf of a message's MIME tree, from its BODYSTRUCTURE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
@@ -257,6 +310,8 @@ pub struct Part {
     pub encoding: String,
     /// The file name, decoded.
     pub filename: Option<String>,
+    /// The Content-ID, without its angle brackets: HTML shows the part as `cid:<id>`.
+    pub content_id: Option<String>,
     /// Whether the part is an attachment rather than a candidate for the message body.
     pub attachment: bool,
     /// Size of the encoded content in bytes.
@@ -353,14 +408,59 @@ pub trait MailStore {
         sections: &[Section],
     ) -> Result<SectionContents, MailError>;
 
-    /// Marks messages `uids` of `folder` read (`seen`) or unread on the server. The store's
-    /// open folder is read-only again afterwards.
+    /// Sets (`on`) or clears `flags` on messages `uids` of `folder`. Like every write, it
+    /// leaves the store's open folder read-only again.
     ///
     /// # Errors
     ///
     /// Returns `MailError::FolderUnavailable` if the server refuses to open the folder, and
     /// other IMAP failures.
-    fn set_seen(&mut self, folder: &str, uids: &[u32], seen: bool) -> Result<(), MailError>;
+    fn set_flags(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        flags: Flags,
+        on: bool,
+    ) -> Result<(), MailError>;
+
+    /// Moves messages `uids` of `folder` to the folder `to`, where they get new UIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderUnavailable` if the server refuses to open the folder, and
+    /// other IMAP failures (e.g. an unknown target).
+    fn move_messages(&mut self, folder: &str, uids: &[u32], to: &str) -> Result<(), MailError>;
+
+    /// Deletes messages `uids` of `folder` for good: flags them `\Deleted` and expunges
+    /// them, only them, where the server can (UIDPLUS).
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderUnavailable` if the server refuses to open the folder, and
+    /// other IMAP failures.
+    fn delete_messages(&mut self, folder: &str, uids: &[u32]) -> Result<(), MailError>;
+
+    /// Adds a message to `folder` with `flags`: a sent message to Sent, a draft to Drafts.
+    ///
+    /// # Arguments
+    ///
+    /// * `folder` - The folder's name on the server
+    /// * `content` - The whole message, header and body, with CRLF line ends
+    /// * `flags` - Flags the new message gets
+    ///
+    /// # Errors
+    ///
+    /// Returns the IMAP failure, e.g. an unknown folder.
+    fn append(&mut self, folder: &str, content: &[u8], flags: Flags) -> Result<(), MailError>;
+
+    /// The UIDs of the messages of `folder` whose Message-ID is `message_id` (given
+    /// without angle brackets). Opens the folder read-only.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderUnavailable` if the server refuses to open the folder, and
+    /// other IMAP failures.
+    fn find_message_id(&mut self, folder: &str, message_id: &str) -> Result<Vec<u32>, MailError>;
 
     /// Waits until the server reports a change in `folder` (IDLE), at most `timeout`.
     ///
@@ -397,6 +497,12 @@ fn fetched_flags(fetches: &imap::types::Fetches, upto: u32) -> Vec<(u32, Flags)>
         .filter_map(|fetch| Some((fetch.uid?, Flags::from_imap(fetch.flags()))))
         .filter(|(uid, _)| *uid <= upto)
         .collect()
+}
+
+/// Writes a folder name as an IMAP quoted string. The `imap` crate quotes it for MOVE but
+/// not for COPY, where a name with a space ("Deleted Messages") would break the command.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Writes UIDs as an IMAP set with ranges: `[1, 2, 3, 7]` becomes `1:3,7`.
@@ -468,12 +574,7 @@ fn encoding_name(encoding: &ContentEncoding<'_>) -> String {
     }
 }
 
-fn leaf(
-    common: &BodyContentCommon<'_>,
-    encoding: &ContentEncoding<'_>,
-    size: u32,
-    path: &[u32],
-) -> Part {
+fn leaf(common: &BodyContentCommon<'_>, other: &BodyContentSinglePart<'_>, path: &[u32]) -> Part {
     let mime_type = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
     let filename = filename(common);
     let disposed_as_attachment = common
@@ -488,11 +589,12 @@ fn leaf(
             Section::Part(path.to_vec())
         },
         charset: param(&common.ty.params, "charset").map(str::to_owned),
-        encoding: encoding_name(encoding),
+        encoding: encoding_name(&other.transfer_encoding),
         attachment: !readable || disposed_as_attachment || filename.is_some(),
         filename,
+        content_id: other.id.as_deref().and_then(mime::content_id),
         mime_type,
-        size,
+        size: other.octets,
     }
 }
 
@@ -508,11 +610,11 @@ fn collect_parts(structure: &BodyStructure<'_>, path: &mut Vec<u32>, parts: &mut
             }
         }
         BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } => {
-            parts.push(leaf(common, &other.transfer_encoding, other.octets, path));
+            parts.push(leaf(common, other, path));
         }
         // A forwarded message is shown as one attachment; its own parts are not body text.
         BodyStructure::Message { common, other, .. } => {
-            let mut part = leaf(common, &other.transfer_encoding, other.octets, path);
+            let mut part = leaf(common, other, path);
             part.attachment = true;
             parts.push(part);
         }
@@ -559,6 +661,10 @@ where
     idle: bool,
     /// CONDSTORE is enabled: folders report HIGHESTMODSEQ and FETCH takes CHANGEDSINCE.
     condstore: bool,
+    /// The server has MOVE; otherwise a move is COPY, then delete.
+    moves: bool,
+    /// The server has UIDPLUS, so UID EXPUNGE can remove chosen messages only.
+    uidplus: bool,
     /// The folder opened by the last EXAMINE.
     selected: Option<String>,
 }
@@ -577,6 +683,9 @@ where
         let capabilities = session.capabilities()?;
         let idle = capabilities.has_str("IDLE");
         let condstore = capabilities.has_str("CONDSTORE") && capabilities.has_str("ENABLE");
+        let moves = capabilities.has_str("MOVE");
+        let uidplus = capabilities.has_str("UIDPLUS");
+        tracing::debug!(idle, condstore, moves, uidplus, "IMAP capabilities");
         drop(capabilities);
         if condstore {
             session.run_command_and_check_ok("ENABLE CONDSTORE")?;
@@ -585,6 +694,8 @@ where
             session,
             idle,
             condstore,
+            moves,
+            uidplus,
             selected: None,
         };
         store.discard_unsolicited();
@@ -596,6 +707,44 @@ where
     fn discard_unsolicited(&mut self) {
         let _ = self.session.take_all_unsolicited();
     }
+
+    /// Runs `work` with `folder` open read-write, then makes it read-only again.
+    ///
+    /// Writes need SELECT. Everything else here expects a read-only folder, because
+    /// `status` CLOSEs the open folder, and CLOSE on a read-write folder expunges: it would
+    /// delete messages another client marked `\Deleted` but kept. EXAMINE right after
+    /// switches back without expunging, also when `work` failed.
+    fn write<F>(&mut self, folder: &str, work: F) -> Result<(), MailError>
+    where
+        F: FnOnce(&mut imap::Session<S>) -> imap::Result<()>,
+    {
+        self.session
+            .select(folder)
+            .map_err(|error| unavailable(folder, error))?;
+        self.selected = None;
+        let done = work(&mut self.session);
+        let reopened = self.session.examine(folder);
+        if reopened.is_ok() {
+            self.selected = Some(folder.to_owned());
+        }
+        self.discard_unsolicited();
+        done?;
+        reopened.map_err(|error| unavailable(folder, error))?;
+        Ok(())
+    }
+}
+
+/// Flags the messages `set` `\Deleted` and expunges those only. Without UIDPLUS a plain
+/// EXPUNGE would also remove what other clients flagged, so they are left flagged.
+fn delete_set<S>(session: &mut imap::Session<S>, set: &str, uidplus: bool) -> imap::Result<()>
+where
+    S: Read + Write,
+{
+    session.uid_store(set, "+FLAGS.SILENT (\\Deleted)")?;
+    if uidplus {
+        session.uid_expunge(set)?;
+    }
+    Ok(())
 }
 
 impl<S> MailStore for ImapStore<S>
@@ -757,33 +906,72 @@ where
         Ok(contents)
     }
 
-    fn set_seen(&mut self, folder: &str, uids: &[u32], seen: bool) -> Result<(), MailError> {
+    fn set_flags(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+        flags: Flags,
+        on: bool,
+    ) -> Result<(), MailError> {
         if uids.is_empty() {
             return Ok(());
         }
-        // STORE needs the folder opened read-write (SELECT). Everything else here expects
-        // a read-only folder, because `status` CLOSEs the open folder, and CLOSE on a
-        // read-write folder expunges: it would delete messages another client marked
-        // \Deleted but kept. EXAMINE right after switches back without expunging.
-        self.session
-            .select(folder)
-            .map_err(|error| unavailable(folder, error))?;
-        self.selected = None;
-        let change = if seen {
-            "+FLAGS.SILENT (\\Seen)"
-        } else {
-            "-FLAGS.SILENT (\\Seen)"
-        };
-        let stored = self.session.uid_store(uid_set(uids), change).map(drop);
-        // Back to read-only even when STORE failed.
-        let reopened = self.session.examine(folder);
-        if reopened.is_ok() {
-            self.selected = Some(folder.to_owned());
+        let sign = if on { '+' } else { '-' };
+        let change = format!("{sign}FLAGS.SILENT {}", flags.imap_list());
+        self.write(folder, |session| {
+            session.uid_store(uid_set(uids), &change).map(drop)
+        })
+    }
+
+    fn move_messages(&mut self, folder: &str, uids: &[u32], to: &str) -> Result<(), MailError> {
+        if uids.is_empty() {
+            return Ok(());
         }
+        let set = uid_set(uids);
+        let (moves, uidplus) = (self.moves, self.uidplus);
+        self.write(folder, |session| {
+            if moves {
+                return session.uid_mv(&set, to);
+            }
+            session.uid_copy(&set, quoted(to))?;
+            delete_set(session, &set, uidplus)
+        })
+    }
+
+    fn delete_messages(&mut self, folder: &str, uids: &[u32]) -> Result<(), MailError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let set = uid_set(uids);
+        let uidplus = self.uidplus;
+        self.write(folder, |session| delete_set(session, &set, uidplus))
+    }
+
+    fn append(&mut self, folder: &str, content: &[u8], flags: Flags) -> Result<(), MailError> {
+        let appended = self
+            .session
+            .append(folder, content)
+            .flags(flags.to_imap())
+            .finish();
+        // An APPEND to the open folder makes the server announce the new message.
         self.discard_unsolicited();
-        stored?;
-        reopened.map_err(|error| unavailable(folder, error))?;
-        Ok(())
+        appended
+            .map(drop)
+            .map_err(|error| unavailable(folder, error))
+    }
+
+    fn find_message_id(&mut self, folder: &str, message_id: &str) -> Result<Vec<u32>, MailError> {
+        if self.selected.as_deref() != Some(folder) {
+            self.examine(folder)?;
+        }
+        // HEADER matches a substring, so the bare id finds "<id>".
+        let found = self
+            .session
+            .uid_search(format!("HEADER Message-ID {}", quoted(message_id)))?;
+        self.discard_unsolicited();
+        let mut uids: Vec<u32> = found.into_iter().collect();
+        uids.sort_unstable();
+        Ok(uids)
     }
 
     fn wait_for_change(&mut self, folder: &str, timeout: Duration) -> Result<Change, MailError> {
@@ -859,6 +1047,50 @@ pub(crate) mod fake {
             message
         }
 
+        /// A multipart message: HTML that shows the image `cid:logo@x` (section 1), that
+        /// image (2), and a PDF attachment (3), the last two base64-encoded.
+        pub(crate) fn with_image_and_pdf(uid: u32, message_id: &str) -> Self {
+            let part = |number: u32, mime_type: &str, encoding: &str| Part {
+                section: Section::Part(vec![number]),
+                mime_type: mime_type.to_owned(),
+                charset: None,
+                encoding: encoding.to_owned(),
+                filename: None,
+                content_id: None,
+                attachment: true,
+                size: 0,
+            };
+            let html = r#"<p>Our logo:</p><img src="cid:logo@x" alt="logo">"#;
+            let mut message = Self::text(uid, message_id, "Logo and report", "");
+            message.parts = vec![
+                (
+                    Part {
+                        charset: Some("utf-8".to_owned()),
+                        attachment: false,
+                        ..part(1, "text/html", "7bit")
+                    },
+                    html.as_bytes().to_vec(),
+                ),
+                (
+                    Part {
+                        content_id: Some("logo@x".to_owned()),
+                        ..part(2, "image/png", "base64")
+                    },
+                    // "\x89PNG" in base64.
+                    b"iVBORw==\r\n".to_vec(),
+                ),
+                (
+                    Part {
+                        filename: Some("report.pdf".to_owned()),
+                        ..part(3, "application/pdf", "base64")
+                    },
+                    // "%PDF-1" in base64.
+                    b"JVBERi0x\r\n".to_vec(),
+                ),
+            ];
+            message
+        }
+
         /// A plain-text message that is not multipart.
         pub(crate) fn text(uid: u32, message_id: &str, subject: &str, body: &str) -> Self {
             Self {
@@ -876,6 +1108,7 @@ pub(crate) mod fake {
                         charset: Some("utf-8".to_owned()),
                         encoding: "7bit".to_owned(),
                         filename: None,
+                        content_id: None,
                         attachment: false,
                         size: u32::try_from(body.len()).unwrap_or(u32::MAX),
                     },
@@ -970,9 +1203,9 @@ pub(crate) mod fake {
         pub section_fetches: usize,
         pub examines: usize,
         pub flag_fetches: usize,
-        /// How many `set_seen` calls reached the store.
-        pub seen_writes: usize,
-        /// `set_seen` fails, as on a read-only mailbox.
+        /// How many writes reached the store.
+        pub writes: usize,
+        /// Writes fail, as on a read-only mailbox.
         pub refuse_writes: bool,
         pub condstore: bool,
         pub idle: Vec<Change>,
@@ -985,6 +1218,20 @@ pub(crate) mod fake {
                 folders,
                 ..Self::default()
             }
+        }
+
+        /// Like [`FakeStore::find`], for a write: counts it, or fails when writes are
+        /// refused.
+        fn writable(&mut self, name: &str) -> Result<usize, MailError> {
+            let index = self.find(name)?;
+            if self.refuse_writes {
+                return Err(MailError::FolderUnavailable {
+                    folder: name.to_owned(),
+                    reason: "NO Mailbox is read-only".to_owned(),
+                });
+            }
+            self.writes += 1;
+            Ok(index)
         }
 
         fn find(&self, name: &str) -> Result<usize, MailError> {
@@ -1113,15 +1360,14 @@ pub(crate) mod fake {
             Ok(contents)
         }
 
-        fn set_seen(&mut self, name: &str, uids: &[u32], seen: bool) -> Result<(), MailError> {
-            let index = self.find(name)?;
-            if self.refuse_writes {
-                return Err(MailError::FolderUnavailable {
-                    folder: name.to_owned(),
-                    reason: "NO Mailbox is read-only".to_owned(),
-                });
-            }
-            self.seen_writes += 1;
+        fn set_flags(
+            &mut self,
+            name: &str,
+            uids: &[u32],
+            flags: Flags,
+            on: bool,
+        ) -> Result<(), MailError> {
+            let index = self.writable(name)?;
             let folder = &mut self.folders[index];
             for uid in uids {
                 let current = folder
@@ -1129,12 +1375,75 @@ pub(crate) mod fake {
                     .iter()
                     .find(|message| message.uid == *uid)
                     .map(|message| message.flags);
-                if let Some(mut flags) = current {
-                    flags.set(Flags::SEEN, seen);
-                    folder.set_flags(*uid, flags);
+                if let Some(mut changed) = current {
+                    changed.set(flags, on);
+                    folder.set_flags(*uid, changed);
                 }
             }
             Ok(())
+        }
+
+        fn move_messages(&mut self, name: &str, uids: &[u32], to: &str) -> Result<(), MailError> {
+            let from = self.writable(name)?;
+            let to = self.find(to)?;
+            let moved: Vec<FakeMessage> = self.folders[from]
+                .messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .cloned()
+                .collect();
+            for message in moved {
+                self.folders[from].expunge(message.uid);
+                let target = &mut self.folders[to];
+                let uid = target
+                    .messages
+                    .iter()
+                    .map(|message| message.uid)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                target.deliver(FakeMessage { uid, ..message });
+            }
+            Ok(())
+        }
+
+        fn delete_messages(&mut self, name: &str, uids: &[u32]) -> Result<(), MailError> {
+            let index = self.writable(name)?;
+            for uid in uids {
+                self.folders[index].expunge(*uid);
+            }
+            Ok(())
+        }
+
+        fn append(&mut self, name: &str, content: &[u8], flags: Flags) -> Result<(), MailError> {
+            let index = self.writable(name)?;
+            let text = String::from_utf8_lossy(content);
+            let (header, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let folder = &mut self.folders[index];
+            let uid = folder
+                .messages
+                .iter()
+                .map(|message| message.uid)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            // The whole body as one text part: enough for a sync to store it.
+            let mut message = FakeMessage::text(uid, "", "", body);
+            message.header = format!("{header}\r\n\r\n");
+            message.flags = flags;
+            folder.deliver(message);
+            Ok(())
+        }
+
+        fn find_message_id(&mut self, name: &str, message_id: &str) -> Result<Vec<u32>, MailError> {
+            let index = self.find(name)?;
+            let wanted = format!("message-id: <{}>", message_id.to_lowercase());
+            Ok(self.folders[index]
+                .messages
+                .iter()
+                .filter(|message| message.header.to_lowercase().contains(&wanted))
+                .map(|message| message.uid)
+                .collect())
         }
 
         fn wait_for_change(&mut self, name: &str, _: Duration) -> Result<Change, MailError> {
@@ -1197,8 +1506,34 @@ pub(crate) mod fake {
             self.server().sections(uids, sections)
         }
 
-        fn set_seen(&mut self, folder: &str, uids: &[u32], seen: bool) -> Result<(), MailError> {
-            self.server().set_seen(folder, uids, seen)
+        fn set_flags(
+            &mut self,
+            folder: &str,
+            uids: &[u32],
+            flags: Flags,
+            on: bool,
+        ) -> Result<(), MailError> {
+            self.server().set_flags(folder, uids, flags, on)
+        }
+
+        fn move_messages(&mut self, folder: &str, uids: &[u32], to: &str) -> Result<(), MailError> {
+            self.server().move_messages(folder, uids, to)
+        }
+
+        fn delete_messages(&mut self, folder: &str, uids: &[u32]) -> Result<(), MailError> {
+            self.server().delete_messages(folder, uids)
+        }
+
+        fn append(&mut self, folder: &str, content: &[u8], flags: Flags) -> Result<(), MailError> {
+            self.server().append(folder, content, flags)
+        }
+
+        fn find_message_id(
+            &mut self,
+            folder: &str,
+            message_id: &str,
+        ) -> Result<Vec<u32>, MailError> {
+            self.server().find_message_id(folder, message_id)
         }
 
         fn wait_for_change(
@@ -1530,8 +1865,10 @@ mod tests {
             ),
         );
 
-        store.set_seen("INBOX", &[3, 4], true).expect("marked");
-        let refused = store.set_seen("INBOX", &[3], false);
+        store
+            .set_flags("INBOX", &[3, 4], Flags::SEEN, true)
+            .expect("marked");
+        let refused = store.set_flags("INBOX", &[3], Flags::SEEN | Flags::FLAGGED, false);
 
         let commands = sent_commands(&sent);
         assert!(commands.contains("a4 SELECT \"INBOX\""), "{commands}");
@@ -1541,12 +1878,87 @@ mod tests {
         );
         assert!(commands.contains("a6 EXAMINE \"INBOX\""), "{commands}");
         assert!(
-            commands.contains("a8 UID STORE 3 -FLAGS.SILENT (\\Seen)"),
+            commands.contains("a8 UID STORE 3 -FLAGS.SILENT (\\Seen \\Flagged)"),
             "{commands}"
         );
         assert!(commands.contains("a9 EXAMINE \"INBOX\""), "{commands}");
         assert!(refused.is_err());
         assert_eq!(store.selected.as_deref(), Some("INBOX"));
+    }
+
+    /// Answers to SELECT, one command, and EXAMINE: the shape of every write.
+    fn write_answers(first_tag: u32, commands: usize) -> String {
+        let mut answers = format!("a{first_tag} OK [READ-WRITE] Selected.\r\n");
+        for tag in first_tag + 1..=first_tag + u32::try_from(commands).expect("few") {
+            answers.push_str(&format!("a{tag} OK Done\r\n"));
+        }
+        let examine = first_tag + u32::try_from(commands).expect("few") + 1;
+        answers.push_str(&format!("a{examine} OK [READ-ONLY] Selected.\r\n"));
+        answers
+    }
+
+    #[test]
+    fn a_server_with_move_moves_in_one_command() {
+        const MOVE_START: &str = concat!(
+            "a1 OK LOGIN completed\r\n",
+            "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n",
+            "a2 OK Success\r\n",
+        );
+        let (mut store, sent) = scripted_store(MOVE_START, &write_answers(3, 1));
+
+        store
+            .move_messages("INBOX", &[7], "Deleted Messages")
+            .expect("moved");
+
+        let commands = sent_commands(&sent);
+        assert!(commands.contains("a3 SELECT \"INBOX\""), "{commands}");
+        assert!(
+            commands.contains("a4 UID MOVE 7 \"Deleted Messages\""),
+            "{commands}"
+        );
+        assert!(commands.contains("a5 EXAMINE \"INBOX\""), "{commands}");
+    }
+
+    #[test]
+    fn without_move_a_move_is_copy_then_delete_of_those_messages_only() {
+        let (mut store, sent) = scripted_store(MODERN_START, &write_answers(4, 3));
+
+        store
+            .move_messages("INBOX", &[7, 8], "[Gmail]/Trash")
+            .expect("moved");
+
+        let commands = sent_commands(&sent);
+        assert!(
+            commands.contains("a5 UID COPY 7:8 \"[Gmail]/Trash\""),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("a6 UID STORE 7:8 +FLAGS.SILENT (\\Deleted)"),
+            "{commands}"
+        );
+        assert!(commands.contains("a7 UID EXPUNGE 7:8"), "{commands}");
+        assert!(commands.contains("a8 EXAMINE \"INBOX\""), "{commands}");
+        assert!(!commands.contains(" EXPUNGE\r\n"), "{commands}");
+    }
+
+    #[test]
+    fn without_uidplus_deleted_messages_stay_flagged_rather_than_expunge_others() {
+        const OLD_START: &str = concat!(
+            "a1 OK LOGIN completed\r\n",
+            "* CAPABILITY IMAP4rev1\r\n",
+            "a2 OK Success\r\n",
+        );
+        let (mut store, sent) = scripted_store(OLD_START, &write_answers(3, 1));
+
+        store.delete_messages("Trash", &[3]).expect("deleted");
+
+        let commands = sent_commands(&sent);
+        assert!(
+            commands.contains("a4 UID STORE 3 +FLAGS.SILENT (\\Deleted)"),
+            "{commands}"
+        );
+        assert!(!commands.contains("EXPUNGE"), "{commands}");
+        assert!(commands.contains("a5 EXAMINE \"Trash\""), "{commands}");
     }
 
     fn parts_of(bodystructure: &str) -> Vec<Part> {
@@ -1581,6 +1993,7 @@ mod tests {
                 charset: Some("UTF-8".to_owned()),
                 encoding: "quoted-printable".to_owned(),
                 filename: None,
+                content_id: None,
                 attachment: false,
                 size: 42,
             }]
@@ -1615,6 +2028,20 @@ mod tests {
                 ("2".to_owned(), "application/pdf", true, Some("résumé.pdf")),
             ]
         );
+    }
+
+    #[test]
+    fn related_images_keep_their_content_id() {
+        let parts = parts_of(concat!(
+            r#"(("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 40 2)"#,
+            r#"("IMAGE" "PNG" ("NAME" "logo.png") "<Logo.1@Example.com>" NIL "BASE64" 500"#,
+            r#" NIL ("INLINE" NIL) NIL NIL) "RELATED")"#,
+        ));
+
+        assert_eq!(parts[0].content_id, None);
+        assert_eq!(parts[1].content_id.as_deref(), Some("logo.1@example.com"));
+        assert_eq!(parts[1].section.to_string(), "2");
+        assert!(parts[1].attachment);
     }
 
     #[test]

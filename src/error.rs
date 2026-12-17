@@ -6,6 +6,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::accounts::AccountError;
+use crate::compose::ComposeError;
+use crate::drafts::DraftError;
 use crate::settings::SettingsError;
 
 /// Why a request failed. Every handler returns `Result<Response, AppError>`, and this one
@@ -24,6 +26,10 @@ pub enum AppError {
     /// The request was malformed; the message is shown to the user.
     #[error("{0}")]
     BadRequest(String),
+    /// The request clashes with the resource's state (a draft being sent); the message is
+    /// shown to the user.
+    #[error("{0}")]
+    Conflict(String),
     /// A server-side failure. Logged in full; the browser sees a generic message.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -68,6 +74,20 @@ impl From<AccountError> for AppError {
     }
 }
 
+impl From<DraftError> for AppError {
+    fn from(error: DraftError) -> Self {
+        match error {
+            DraftError::NotFound => Self::NotFound,
+            DraftError::Conflict(message) => Self::Conflict(message.to_owned()),
+            DraftError::Compose(
+                error @ (ComposeError::BadAddress(_) | ComposeError::NoRecipients),
+            ) => Self::BadRequest(error.to_string()),
+            DraftError::Compose(error) => Self::Internal(error.into()),
+            DraftError::Database(error) => error.into(),
+        }
+    }
+}
+
 /// JSON body of an error response: `{"error": "..."}`.
 #[derive(Serialize)]
 struct ErrorBody<'a> {
@@ -81,6 +101,7 @@ impl From<AppError> for Response {
             AppError::Forbidden => 403,
             AppError::NotFound => 404,
             AppError::BadRequest(_) => 400,
+            AppError::Conflict(_) => 409,
             AppError::Internal(cause) => {
                 // `{:#}` prints the whole anyhow context chain on one line.
                 tracing::error!("request failed: {cause:#}");

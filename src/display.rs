@@ -1,6 +1,6 @@
-//! Prepares a stored HTML body for one reader: raises text the sender made too small, and
-//! collapses deeply nested quotes. This runs each time a body is served, so a changed
-//! setting applies to mail that is already stored.
+//! Prepares a stored HTML body for one reader: puts in the images sent with the message,
+//! raises text the sender made too small, and collapses deeply nested quotes. This runs
+//! each time a body is served, so a changed setting applies to mail that is already stored.
 //!
 //! The input is the cleaner's output, serialized by html5ever. In it, text has `<` and `&`
 //! escaped, and every attribute value is in double quotes with `"` escaped. So a `<` outside
@@ -10,6 +10,8 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::ops::Range;
+
+use crate::mime;
 
 /// Opens a collapsed quote. `<details>` needs no script, so it works in the sandboxed frame.
 const QUOTE_OPEN: &str = "<details class=\"rs-quote\"><summary>Quoted text</summary>";
@@ -23,6 +25,8 @@ const PX_PER_PT: f64 = 4.0 / 3.0;
 const HIDDEN_BELOW_PX: f64 = 4.0;
 /// The page's own base text size (see the mail page style in `web`).
 const BASE_PX: u32 = 15;
+/// Attributes that load an image: `<img src>`, and `background` on tables and cells.
+const IMAGE_ATTRIBUTES: [&str; 2] = ["src", "background"];
 
 /// How to prepare a body.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +191,148 @@ fn raise_in_tag(tag: &str, min: u32) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(tag)
+}
+
+/// The spans of the values of a tag's attributes named in `names`. In the cleaner's output
+/// every value is double-quoted, so a value runs from `="` to the next `"`.
+fn attribute_values(tag: &str, names: &[&str]) -> Vec<Range<usize>> {
+    let bytes = tag.as_bytes();
+    let mut spans = Vec::new();
+    // Past `<` and the element name.
+    let mut index = 1;
+    while index < bytes.len() && !bytes[index].is_ascii_whitespace() && bytes[index] != b'>' {
+        index += 1;
+    }
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'>' | b'/')
+        {
+            index += 1;
+        }
+        if index == name_start {
+            return spans;
+        }
+        // An attribute without a value.
+        if !tag[index..].starts_with("=\"") {
+            continue;
+        }
+        let value_start = index + 2;
+        let value_end = tag[value_start..]
+            .find('"')
+            .map_or(tag.len(), |end| value_start + end);
+        if names
+            .iter()
+            .any(|name| tag[name_start..index].eq_ignore_ascii_case(name))
+        {
+            spans.push(value_start..value_end);
+        }
+        index = value_end + 1;
+    }
+}
+
+/// Decodes `%xx` escapes, as in the ID part of a `cid:` URL or a file name the browser
+/// encoded with `encodeURIComponent`. Bytes that are not UTF-8 become U+FFFD.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The Content-ID a `cid:` attribute value points at, in the form [`mime::content_id`]
+/// gives; `None` for any other URL.
+fn cid_target(value: &str) -> Option<String> {
+    let id = value
+        .get(..4)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+        .map(|_| &value[4..])?;
+    // The serializer wrote `&` as `&amp;`; the URL itself escapes with `%`.
+    mime::content_id(&percent_decode(&id.replace("&amp;", "&")))
+}
+
+/// Calls `visit` with each tag of `html` and the offset it starts at.
+fn for_each_tag<F>(html: &str, mut visit: F)
+where
+    F: FnMut(usize, &str),
+{
+    let mut offset = 0;
+    while let Some(found) = html[offset..].find('<') {
+        let start = offset + found;
+        let end = start + tag_len(&html[start..]);
+        visit(start, &html[start..end]);
+        offset = end;
+    }
+}
+
+/// The images sent with a message that its HTML shows: the Content-IDs of its `cid:`
+/// image URLs, in the form [`mime::content_id`] gives.
+pub fn cid_references(html: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for_each_tag(html, |_, tag| {
+        for span in attribute_values(tag, &IMAGE_ATTRIBUTES) {
+            if let Some(id) = cid_target(&tag[span]) {
+                found.push(id);
+            }
+        }
+    });
+    found
+}
+
+/// Replaces `cid:` image URLs with what `image` gives for their Content-ID (a `data:` URL).
+/// URLs it has nothing for are left alone; they show as missing images.
+///
+/// # Arguments
+///
+/// * `html` - The body as stored (already cleaned)
+/// * `image` - Looks up an image by Content-ID; what it returns goes inside a
+///   double-quoted attribute, so it must not contain `"` or `&`
+pub fn embed_images<F>(html: &str, mut image: F) -> Cow<'_, str>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for_each_tag(html, |start, tag| {
+        for span in attribute_values(tag, &IMAGE_ATTRIBUTES) {
+            if let Some(url) = cid_target(&tag[span.clone()]).and_then(|id| image(&id)) {
+                edits.push((start + span.start..start + span.end, url));
+            }
+        }
+    });
+    if edits.is_empty() {
+        return Cow::Borrowed(html);
+    }
+    let added: usize = edits.iter().map(|(_, url)| url.len()).sum();
+    let mut embedded = String::with_capacity(html.len() + added);
+    let mut copied = 0;
+    for (span, url) in edits {
+        embedded.push_str(&html[copied..span.start]);
+        embedded.push_str(&url);
+        copied = span.end;
+    }
+    embedded.push_str(&html[copied..]);
+    Cow::Owned(embedded)
 }
 
 fn push_raised<'a>(
@@ -385,5 +531,35 @@ mod tests {
         assert!(small.contains(r#"font[size="1"]"#) && !small.contains(r#"font[size="2"]"#));
         assert!(!small.contains("html{"));
         assert!(large.contains("html{font-size:16px}") && large.contains(r#"font[size="2"]"#));
+    }
+
+    #[test]
+    fn cid_references_come_from_image_attributes_only() {
+        let html = concat!(
+            r#"<p>See cid:not-a-tag</p><img alt="x" src="cid:Logo%40Example.com">"#,
+            r#"<table background="CID:bg&amp;1"><tr><td><img src="https://x/y.png">"#,
+            r#"<a href="cid:link">a</a></td></tr></table>"#,
+        );
+
+        assert_eq!(cid_references(html), ["logo@example.com", "bg&1"]);
+    }
+
+    #[test]
+    fn known_cid_images_are_embedded_and_unknown_ones_left() {
+        let html =
+            r#"<img src="cid:a@x" width="10"><img src="cid:b@x"><img src="https://x/c.png">"#;
+
+        let embedded = embed_images(html, |id| {
+            (id == "a@x").then(|| "data:image/png;base64,AA==".to_owned())
+        });
+
+        assert_eq!(
+            embedded,
+            r#"<img src="data:image/png;base64,AA==" width="10"><img src="cid:b@x"><img src="https://x/c.png">"#
+        );
+        assert!(matches!(
+            embed_images("<p>no images</p>", |_| None),
+            Cow::Borrowed(_)
+        ));
     }
 }

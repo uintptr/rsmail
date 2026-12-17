@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 use crate::db::{AccountId, FolderId, MessageId, Pool};
+use crate::display;
 use crate::mail::MailError;
 use crate::mailbox::{self, FolderPlan, FolderState, NewAttachment, NewMessage, SyncFolder};
 use crate::mime::{self, Envelope};
@@ -42,7 +43,7 @@ pub enum SyncEvent {
 }
 
 /// Unix time now, in seconds.
-fn unix_now() -> i64 {
+pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -250,6 +251,13 @@ fn build_message(
     };
     let html = decode(plan.html).map(|html| mime::clean_html(&html));
     let text = decode(plan.text).or_else(|| html.as_deref().map(mime::html_to_text));
+    // Images the HTML shows by Content-ID belong in the body, not in the list of files.
+    let shown: HashSet<String> = html
+        .as_deref()
+        .map(display::cid_references)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let date = match (envelope.date, summary.internal_date) {
         (Some(sent), Some(received)) if sent > received + MAX_CLOCK_SKEW => received,
         (Some(sent), _) => sent,
@@ -263,6 +271,8 @@ fn build_message(
         from_addr: envelope.from_addr,
         to: envelope.to,
         cc: envelope.cc,
+        reply_to: envelope.reply_to,
+        references: envelope.references,
         snippet: text.as_deref().map(mime::snippet).unwrap_or_default(),
         text_body: text,
         html_body: html,
@@ -276,9 +286,37 @@ fn build_message(
                 filename: part.filename.clone(),
                 mime_type: part.mime_type.clone(),
                 size: part.size,
+                content_id: part.content_id.clone(),
+                inline: part.mime_type.starts_with("image/")
+                    && part
+                        .content_id
+                        .as_ref()
+                        .is_some_and(|id| shown.contains(id)),
             })
             .collect(),
     }
+}
+
+/// Reads one message of the open folder again: its structure and bodies, as a sync would
+/// have stored it.
+///
+/// # Returns
+///
+/// `None` if the folder no longer has the UID.
+///
+/// # Errors
+///
+/// Returns the IMAP failure.
+pub fn read_message(store: &mut dyn MailStore, uid: u32) -> Result<Option<NewMessage>, MailError> {
+    let Some(summary) = store.summaries(&[uid])?.pop() else {
+        return Ok(None);
+    };
+    let envelope = mime::parse_envelope(&summary.header);
+    let fetched = [(summary, envelope)];
+    let bodies = fetch_bodies(store, &fetched)?;
+    let [(summary, envelope)] = fetched;
+    let contents = bodies.get(&uid).map_or(&[][..], Vec::as_slice);
+    Ok(Some(build_message(&summary, envelope, contents)))
 }
 
 /// Downloads and stores one batch of new messages of the open folder. A message whose

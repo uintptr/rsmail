@@ -88,6 +88,17 @@ pub struct Args {
     )]
     db_path: PathBuf,
 
+    /// Most disk space, in MiB, for downloaded attachments (kept in an `attachments`
+    /// folder next to the database). The least recently used go first.
+    #[arg(
+        long = "cache-mb",
+        env = "RSMAIL_CACHE_MB",
+        value_name = "MIB",
+        default_value_t = 1024,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    cache_mb: u64,
+
     /// Address to listen on; 0.0.0.0 means every interface.
     #[arg(
         short = 'a',
@@ -182,6 +193,10 @@ pub struct Config {
     pub secret_key: SecretBox<[u8; KEY_LEN]>,
     /// SQLite database file.
     pub db_path: PathBuf,
+    /// Where downloaded attachments are kept: `attachments` next to the database.
+    pub cache_dir: PathBuf,
+    /// Most bytes of downloaded attachments to keep.
+    pub cache_limit: u64,
     /// Address the HTTP server listens on.
     pub bind: SocketAddr,
     /// Networks allowed to connect and to assert `Remote-User`, i.e. the reverse proxy.
@@ -234,6 +249,8 @@ impl Config {
         };
         Ok(Self {
             secret_key,
+            cache_dir: args.db_path.with_file_name("attachments"),
+            cache_limit: args.cache_mb.saturating_mul(1024 * 1024),
             db_path: args.db_path,
             bind: SocketAddr::new(args.address, args.port),
             trusted_proxies: args.trusted_proxies,
@@ -270,6 +287,8 @@ pub fn test_config() -> Config {
     Config {
         secret_key: SecretBox::new(Box::new([0; KEY_LEN])),
         db_path: PathBuf::from(":memory:"),
+        cache_dir: PathBuf::from("attachments"),
+        cache_limit: 1024 * 1024,
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("valid CIDR")],
         public_origin: "https://mail.example.com".to_owned(),
@@ -320,7 +339,15 @@ mod tests {
     fn flags_take_values_and_fill_in_defaults() {
         let defaults = config(&[], Some(KEY_B64)).expect("valid");
         let custom = config(
-            &["-a", "[::]", "--port=9000", "--db", "x.db"],
+            &[
+                "-a",
+                "[::]",
+                "--port=9000",
+                "--db",
+                "data/x.db",
+                "--cache-mb",
+                "5",
+            ],
             Some(KEY_B64),
         )
         .expect("valid");
@@ -329,8 +356,12 @@ mod tests {
         assert_eq!(defaults.db_path, PathBuf::from("/data/rsmail.db"));
         assert_eq!(defaults.bind.to_string(), "0.0.0.0:8080");
         assert_eq!(defaults.public_origin, "https://mail.example.com");
+        assert_eq!(defaults.cache_dir, PathBuf::from("/data/attachments"));
+        assert_eq!(defaults.cache_limit, 1024 * 1024 * 1024);
         assert_eq!(custom.bind.to_string(), "[::]:9000");
-        assert_eq!(custom.db_path, PathBuf::from("x.db"));
+        assert_eq!(custom.db_path, PathBuf::from("data/x.db"));
+        assert_eq!(custom.cache_dir, PathBuf::from("data/attachments"));
+        assert_eq!(custom.cache_limit, 5 * 1024 * 1024);
     }
 
     #[test]

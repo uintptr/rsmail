@@ -51,7 +51,9 @@ static CLEANER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
             "dir",
         ])
         .set_tag_attribute_value("a", "target", "_blank")
-        .url_schemes(HashSet::from(["http", "https", "mailto"]));
+        // `cid:` points at an image sent with the message; the reader swaps it for the
+        // image itself. Nothing loads from a `cid:` URL as it stands.
+        .url_schemes(HashSet::from(["http", "https", "mailto", "cid"]));
     builder
 });
 
@@ -72,6 +74,10 @@ pub struct Envelope {
     pub to: String,
     /// Copy recipients, in the same form.
     pub cc: String,
+    /// Where replies should go (Reply-To), in the same form; empty when absent.
+    pub reply_to: String,
+    /// The thread's earlier Message-IDs (References), as `<id> <id>`; empty when absent.
+    pub references: String,
 }
 
 fn format_addresses(list: Option<AddressList<'_>>) -> String {
@@ -118,6 +124,16 @@ pub fn parse_envelope(header: &[u8]) -> Envelope {
             .to_owned(),
         to: format_addresses(message.to()),
         cc: format_addresses(message.cc()),
+        reply_to: format_addresses(message.reply_to()),
+        references: message
+            .references()
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| format!("<{id}>"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -161,6 +177,46 @@ pub fn decode_part(part: &Part, content: &[u8]) -> Option<String> {
         message.body_text(0)
     };
     body.map(Cow::into_owned)
+}
+
+/// Undoes a part's transfer encoding (base64, quoted-printable), for content that is not
+/// text: attachments and images.
+///
+/// # Arguments
+///
+/// * `encoding` - The part's Content-Transfer-Encoding, lower case
+/// * `content` - Its content as fetched
+///
+/// # Returns
+///
+/// The decoded bytes; content in an unknown encoding is returned as it came.
+pub fn decode_binary(encoding: &str, content: &[u8]) -> Vec<u8> {
+    // As in `decode_part`: mail-parser decodes once given a header to go with the content.
+    let header = format!(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+        header_safe(encoding)
+    );
+    let mut raw = header.into_bytes();
+    raw.extend_from_slice(content);
+    MessageParser::new()
+        .parse(&raw)
+        .map(|message| message.root_part().decoded().into_owned())
+        .unwrap_or_else(|| content.to_vec())
+}
+
+/// The form a Content-ID is stored and compared in: no angle brackets or surrounding
+/// space, lower case (mailers differ in case between the header and the HTML).
+///
+/// # Returns
+///
+/// `None` for an empty ID.
+pub fn content_id(raw: &str) -> Option<String> {
+    let id = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    (!id.is_empty()).then(|| id.to_lowercase())
 }
 
 /// Removes everything from mail HTML that could run code or break out of the reader.
@@ -292,6 +348,7 @@ mod tests {
             charset: Some(charset.to_owned()),
             encoding: encoding.to_owned(),
             filename: None,
+            content_id: None,
             attachment: false,
             size: 0,
         }
@@ -383,5 +440,39 @@ mod tests {
         assert_eq!(decode_folder_name("&ZeVnLIqe-"), "日本語");
         assert_eq!(decode_folder_name("broken &abc"), "broken &abc");
         assert_eq!(decode_folder_name("INBOX"), "INBOX");
+    }
+
+    #[test]
+    fn binary_parts_decode_their_transfer_encoding() {
+        // "PNG\r\n\x00\xff" in base64, folded the way mailers fold it.
+        assert_eq!(
+            decode_binary("base64", b"UE5HDQoA\r\n/w==\r\n"),
+            b"PNG\r\n\x00\xff"
+        );
+        assert_eq!(decode_binary("quoted-printable", b"a=3Db=\r\nc"), b"a=bc");
+        assert_eq!(
+            decode_binary("7bit", b"Subject: hi\r\n\r\nbody"),
+            b"Subject: hi\r\n\r\nbody"
+        );
+    }
+
+    #[test]
+    fn content_ids_lose_brackets_and_case() {
+        assert_eq!(
+            content_id(" <Logo.1@Example.com> ").as_deref(),
+            Some("logo.1@example.com")
+        );
+        assert_eq!(content_id("<>"), None);
+    }
+
+    #[test]
+    fn cleaning_keeps_cid_images_and_drops_other_schemes() {
+        let html = clean_html(
+            r#"<img src="cid:logo@x"><img src="javascript:alert(1)"><img src="data:image/png;base64,AA">"#,
+        );
+
+        assert!(html.contains(r#"src="cid:logo@x""#), "{html}");
+        assert!(!html.contains("javascript"), "{html}");
+        assert!(!html.contains("data:"), "{html}");
     }
 }

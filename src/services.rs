@@ -1,5 +1,6 @@
 //! Shared handles used by both request threads and background workers.
 
+use crate::cache::PartCache;
 use crate::crypto::SecretCipher;
 use crate::db::Pool;
 use crate::events::EventBus;
@@ -19,4 +20,6 @@ pub struct Services {
     pub connector: Box<dyn MailConnector>,
     /// Queues pushes for the notifier thread.
     pub notifier: Notifier,
+    /// Downloaded attachments and inline images.
+    pub cache: PartCache,
 }

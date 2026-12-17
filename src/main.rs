@@ -2,10 +2,13 @@
 
 mod accounts;
 mod auth;
+mod cache;
+mod compose;
 mod config;
 mod crypto;
 mod db;
 mod display;
+mod drafts;
 mod error;
 mod events;
 mod jobs;
@@ -24,6 +27,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
 
+use crate::cache::PartCache;
 use crate::config::{Args, Config};
 use crate::crypto::SecretCipher;
 use crate::events::EventBus;
@@ -90,13 +94,24 @@ fn main() -> anyhow::Result<()> {
         tracing::warn!("RSMAIL_DEV_USER is set: requests without Remote-User act as {user:?}");
     }
     let (notifier, notices) = Notifier::new();
+    let cache = PartCache::new(config.cache_dir.clone(), config.cache_limit)
+        .with_context(|| format!("creating {}", config.cache_dir.display()))?;
     let services = Arc::new(Services {
         pool: db::open(&config.db_path)?,
         cipher: SecretCipher::new(&config.secret_key),
         events: EventBus::default(),
         connector: Box::new(LiveConnector::new().context("setting up TLS")?),
         notifier,
+        cache,
     });
+    // Files of messages deleted since the last run.
+    let swept = services
+        .cache
+        .sweep(&*services.pool.get()?)
+        .context("cleaning the attachment cache")?;
+    if swept > 0 {
+        tracing::info!(swept, "deleted cached attachments nothing refers to");
+    }
     notify::spawn(Arc::clone(&services), config.public_origin.clone(), notices)
         .context("starting the notifier")?;
     let workers = Workers::new(Arc::clone(&services));

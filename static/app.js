@@ -115,10 +115,14 @@ function reloadToSignIn() {
   return true;
 }
 
-async function api(method, path, body) {
-  const options = { method, credentials: 'same-origin' };
-  if (body !== undefined) {
-    options.headers = { 'Content-Type': 'application/json' };
+// Calls the server. `body` is sent as JSON, or as it is when it is a file (a Blob), with
+// `headers` saying what it is.
+async function api(method, path, body, headers = {}) {
+  const options = { method, credentials: 'same-origin', headers };
+  if (body instanceof Blob) {
+    options.body = body;
+  } else if (body !== undefined) {
+    options.headers = { ...headers, 'Content-Type': 'application/json' };
     options.body = JSON.stringify(body);
   }
   let response;
@@ -138,7 +142,8 @@ async function api(method, path, body) {
     const problem = await response.json().catch(() => ({ error: response.statusText }));
     throw new Error(problem.error);
   }
-  return response.status === 204 || response.status === 202 ? null : response.json();
+  const type = response.headers.get('Content-Type') ?? '';
+  return type.startsWith('application/json') ? response.json() : null;
 }
 
 // Formatting
@@ -175,12 +180,16 @@ function formatFullDate(seconds) {
   return new Date(seconds * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short', ...clockOptions() });
 }
 
-function formatSize(bytes) {
-  // Attachments are base64 on the wire, about 4/3 of their real size.
-  const size = bytes * 0.75;
+function formatBytes(size) {
   if (size < 1024) return `${Math.round(size)} B`;
   if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`;
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// The size of a received attachment, which the server counts in base64, about 4/3 of the
+// file itself.
+function formatSize(bytes) {
+  return formatBytes(bytes * 0.75);
 }
 
 function senderName(message) {
@@ -318,6 +327,10 @@ function buildMailView(account) {
   const listTitle = element('h2', {});
   const newMail = element('button', { type: 'button', class: 'new-mail', 'data-action': 'show-new', hidden: '' },
     'New mail');
+  const compose = element('button', {
+    type: 'button', class: 'icon-button', 'data-action': 'compose',
+    title: 'New message (c)', 'aria-label': 'New message',
+  }, icon('pen'));
   const list = element('div', { class: 'message-list' });
   const sentinel = element('div', { class: 'list-sentinel' });
   const listPane = element('section', { class: 'pane list-pane', 'aria-label': 'Messages' },
@@ -326,7 +339,7 @@ function buildMailView(account) {
         type: 'button', class: 'icon-button narrow-only', 'data-action': 'show-folders',
         'aria-label': 'Folders',
       }, icon('menu')),
-      listTitle, newMail),
+      listTitle, newMail, compose),
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
@@ -346,6 +359,8 @@ function buildMailView(account) {
 }
 
 function closeMailView() {
+  const current = leaveComposer();
+  if (current) finishDraft(current);
   view?.observer.disconnect();
   view = null;
   document.title = 'rsmail';
@@ -417,6 +432,18 @@ function renderFolders() {
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
 }
 
+// A mouse shortcut on a list row; the keyboard has its keys and the reader its buttons. A
+// span, since a button may not sit inside a link, and hidden from screen readers so the
+// link reads as the message alone.
+function rowAction(name, idAttribute, message, iconName, title) {
+  return element('span', {
+    class: `row-action row-${name}`,
+    [idAttribute]: String(message.id),
+    title,
+    'aria-hidden': 'true',
+  }, icon(iconName));
+}
+
 function messageRow(message) {
   const classes = ['message-row'];
   if (!message.seen) classes.push('unread');
@@ -429,7 +456,13 @@ function messageRow(message) {
       element('time', { class: 'row-date', datetime: new Date(message.date * 1000).toISOString() },
         formatListDate(message.date))),
     element('span', { class: 'row-subject' }, message.subject || '(no subject)'),
-    element('span', { class: 'row-snippet' }, message.snippet));
+    element('span', { class: 'row-bottom' },
+      element('span', { class: 'row-snippet' }, message.snippet),
+      element('span', { class: 'row-actions' },
+        rowAction('seen', 'data-seen-id', message, message.seen ? 'mail' : 'mail-open',
+          message.seen ? 'Mark unread' : 'Mark read'),
+        rowAction('delete', 'data-delete-id', message, 'trash',
+          deletesForGood() ? 'Delete forever' : 'Delete'))));
 }
 
 function listPlaceholder() {
@@ -459,9 +492,8 @@ function markSelected() {
 }
 
 function renderReader() {
-  if (!view) return;
-  const back = element('button', { type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list' },
-    icon('back'), 'Back');
+  // While writing, the composer has the reader's place; it renders the reader when it closes.
+  if (!view || composer) return;
   const message = state.message;
   if (!message) {
     const text = state.messageId === null ? 'Select a message to read it.' : 'Loading...';
@@ -476,30 +508,34 @@ function renderReader() {
     element('br'),
     recipients);
   const html = showsHtml(message);
-  const actions = [seenButton(message)];
-  if (html && !message.images_allowed && !state.showImages) {
-    actions.push(
+  const toolbar = element('div', { class: 'reader-toolbar', role: 'toolbar', 'aria-label': 'Message actions' },
+    element('button', { type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list' },
+      icon('back'), 'Back'),
+    toolButton('reply', 'reply', 'Reply', 'Reply (r)'),
+    toolButton('reply-all', 'reply-all', 'Reply all', 'Reply to all (a)'),
+    toolButton('forward', 'forward', 'Forward', 'Forward (f)'),
+    element('span', { class: 'tool-separator', 'aria-hidden': 'true' }),
+    ...moveActions(),
+    element('span', { class: 'tool-group' }, seenButton(message), starButton(message)));
+  const images = !html || message.images_allowed || state.showImages ? null
+    : element('div', { class: 'reader-images muted' },
+      element('span', {}, 'Remote images are hidden.'),
       element('button', { type: 'button', class: 'secondary outline small', 'data-action': 'show-images' },
         icon('image'), 'Show images'),
       element('button', {
         type: 'button', class: 'secondary outline small', 'data-action': 'trust-sender',
         title: `Always load images from ${message.from_addr}`,
       }, 'Always from this sender'));
-  }
   const attachments = message.attachments.length === 0 ? null : element('ul', { class: 'attachments' },
-    ...message.attachments.map((attachment) => element('li', { title: attachment.mime_type },
-      icon('paperclip'),
-      element('span', {}, attachment.filename ?? attachment.mime_type),
-      element('span', { class: 'muted' }, formatSize(attachment.size)))));
+    ...message.attachments.map((attachment) => element('li', {}, attachmentButton(message, attachment))));
   const head = element('header', { class: 'reader-head' },
-    back,
     element('h2', {}, message.subject || '(no subject)'),
     element('div', { class: 'reader-meta' },
       avatar(message.from_name, message.from_addr),
       sender,
       element('time', { class: 'muted', datetime: new Date(message.date * 1000).toISOString() },
         formatFullDate(message.date))),
-    element('div', { class: 'reader-actions' }, ...actions),
+    images,
     attachments);
   let body;
   if (html) {
@@ -515,7 +551,25 @@ function renderReader() {
   } else {
     body = textBody(message.text_body ?? '');
   }
-  view.reader.replaceChildren(head, body);
+  view.reader.replaceChildren(toolbar, head, body);
+}
+
+// An attachment of the open message: a click downloads it. While the server sends it, the
+// paperclip turns into a spinner.
+function attachmentButton(message, attachment) {
+  const name = attachment.filename ?? attachment.mime_type;
+  const busy = pendingDownloads.has(downloadKey(message.id, attachment.section));
+  return element('button', {
+    type: 'button',
+    class: `attachment${busy ? ' loading' : ''}`,
+    'data-section': attachment.section,
+    'aria-busy': String(busy),
+    title: `Download ${name} (${attachment.mime_type})`,
+  },
+  icon('paperclip'),
+  element('span', { class: 'attachment-busy' }, icon('refresh')),
+  element('span', { class: 'attachment-name' }, name),
+  element('span', { class: 'muted' }, formatSize(attachment.size)));
 }
 
 // HTML unless the user prefers plain text and the message has some.
@@ -524,18 +578,75 @@ function showsHtml(message) {
   return !(state.settings.body_format === 'text' && message.text_body);
 }
 
-function seenButton(message) {
-  const label = message.seen ? 'Mark unread' : 'Mark read';
+// A reader toolbar button: an icon, with its label shown when the reader is wide enough.
+// The tooltip names the keyboard shortcut.
+function toolButton(action, iconName, label, tooltip, extraClass = '') {
   return element('button', {
-    type: 'button', class: 'secondary outline small seen-toggle', 'data-action': 'toggle-seen',
-  }, icon('mail'), label);
+    type: 'button', class: `icon-button tool ${extraClass}`.trim(), 'data-action': action,
+    title: tooltip, 'aria-label': label,
+  }, icon(iconName), element('span', { class: 'tool-label' }, label));
 }
 
-// Updates the reader's read/unread button without rebuilding the reader (which would
+// The icon shows what a click does: an open envelope to mark read, a closed one to mark unread.
+function seenButton(message) {
+  const label = message.seen ? 'Mark unread' : 'Mark read';
+  return toolButton('toggle-seen', message.seen ? 'mail' : 'mail-open', label, `${label} (u)`, 'seen-toggle');
+}
+
+function starButton(message) {
+  const button = toolButton('toggle-star', 'star', 'Star', message.flagged ? 'Remove star (s)' : 'Star (s)',
+    `star-toggle${message.flagged ? ' on' : ''}`);
+  button.setAttribute('aria-pressed', String(message.flagged));
+  return button;
+}
+
+// Updates the reader's read and star buttons without rebuilding the reader (which would
 // reload the message frame).
-function renderSeenButton() {
-  const button = view?.reader.querySelector('.seen-toggle');
-  if (button && state.message) button.replaceWith(seenButton(state.message));
+function renderFlagButtons() {
+  if (!view || !state.message) return;
+  view.reader.querySelector('.seen-toggle')?.replaceWith(seenButton(state.message));
+  view.reader.querySelector('.star-toggle')?.replaceWith(starButton(state.message));
+}
+
+function folderWithRole(...roles) {
+  for (const role of roles) {
+    const folder = state.folders.find((candidate) => candidate.role === role);
+    if (folder) return folder;
+  }
+  return null;
+}
+
+// Where Archive moves mail: the Archive folder, or Gmail's All Mail (which removes the
+// Inbox label). None while viewing that folder itself.
+function archiveTarget() {
+  const target = folderWithRole('archive', 'all');
+  return target && target.id !== state.folderId ? target : null;
+}
+
+// Delete moves to Trash; in Trash itself, or without one, it deletes for good.
+function deletesForGood() {
+  const trash = folderWithRole('trash');
+  return !trash || trash.id === state.folderId;
+}
+
+function moveActions() {
+  const actions = [];
+  if (archiveTarget()) actions.push(toolButton('archive', 'archive', 'Archive', 'Archive (e)'));
+  const forever = deletesForGood();
+  const label = forever ? 'Delete forever' : 'Delete';
+  actions.push(toolButton('delete', 'trash', label, `${label} (#)`, forever ? 'delete-forever' : ''));
+  const others = state.folders.filter((folder) => folder.id !== state.folderId);
+  if (others.length) {
+    const select = element('select', { class: 'move-select', 'aria-label': 'Move to folder' },
+      element('option', { value: '' }, 'Move to...'),
+      ...others.map((folder) => element('option', { value: String(folder.id) },
+        `${'\u00a0'.repeat(folder.depth * 3)}${folder.name}`)));
+    select.addEventListener('change', () => {
+      if (select.value) relocate(Number(select.value));
+    });
+    actions.push(select);
+  }
+  return actions;
 }
 
 // How deep a plain-text line is quoted: "> > text" is 2.
@@ -674,34 +785,111 @@ function scheduleMarkRead(message) {
   const delay = state.settings.mark_read_delay;
   if (message.seen || delay === null) return;
   markReadTimer = setTimeout(() => {
-    if (state.message?.id === message.id && !state.message.seen) setSeen(message.id, true);
+    if (state.message?.id === message.id && !state.message.seen) setFlag(message.id, 'seen', true);
   }, delay * 1000);
 }
 
-// Shows a message as read or unread in the list and the reader, before the server confirms.
-function applySeenLocally(id, seen) {
+function showReaderError(text) {
+  // On the toolbar, cut to one line (the tooltip has all of it), so nothing below moves.
+  const toolbar = view?.reader.querySelector('.reader-toolbar');
+  toolbar?.querySelector('.reader-error')?.remove();
+  toolbar?.querySelector('.tool-group')
+    ?.before(element('span', { class: 'form-error reader-error', role: 'alert', title: text }, text));
+}
+
+// Shows a flag ('seen' or 'flagged') set or cleared in the list and the reader, before the
+// server confirms.
+function applyFlagLocally(id, flag, on) {
   const listed = state.messages.find((message) => message.id === id);
-  if (listed) listed.seen = seen;
-  view?.list.querySelector(`.message-row[data-message-id="${id}"]`)?.classList.toggle('unread', !seen);
+  if (listed) {
+    listed[flag] = on;
+    view?.list.querySelector(`.message-row[data-message-id="${id}"]`)?.replaceWith(messageRow(listed));
+  }
   if (state.message?.id === id) {
-    state.message.seen = seen;
-    renderSeenButton();
+    state.message[flag] = on;
+    renderFlagButtons();
   }
 }
 
-// Marks a message read or unread. Folder counts follow from the server's live event.
-async function setSeen(id, seen) {
-  if (state.message?.id === id) clearTimeout(markReadTimer);
-  applySeenLocally(id, seen);
+// Sets or clears a flag. Folder counts follow from the server's live event.
+async function setFlag(id, flag, on) {
+  if (flag === 'seen' && state.message?.id === id) clearTimeout(markReadTimer);
+  applyFlagLocally(id, flag, on);
   try {
-    await api('PUT', `/api/messages/${id}/seen`, { seen });
+    await api('PUT', `/api/messages/${id}/flags`, { [flag]: on });
   } catch (error) {
-    applySeenLocally(id, !seen);
-    if (state.message?.id === id) {
-      view?.reader.querySelector('.reader-actions')
-        ?.append(element('span', { class: 'form-error', role: 'alert' }, error.message));
-    }
+    applyFlagLocally(id, flag, !on);
+    if (state.message?.id === id) showReaderError(error.message);
+    else if (flag === 'seen') markRowFailed(id, 'seen', `Could not mark ${on ? 'read' : 'unread'}: ${error.message}`);
   }
+}
+
+// The read toggle on a list row.
+function toggleSeenById(id) {
+  const listed = state.messages.find((message) => message.id === id);
+  if (listed) setFlag(id, 'seen', !listed.seen);
+}
+
+// Takes a message out of the list and closes it in the reader.
+function removeFromList(id) {
+  state.messages = state.messages.filter((message) => message.id !== id);
+  view?.list.querySelector(`.message-row[data-message-id="${id}"]`)?.remove();
+  if (state.messages.length === 0) renderMessages();
+  if (state.messageId === id) {
+    clearTimeout(markReadTimer);
+    Object.assign(state, { messageId: null, message: null });
+    renderReader();
+    setPane('list');
+  }
+}
+
+// A list row action ('seen' or 'delete') that the server refused: the row is as it was,
+// the action's icon turns red, and its tooltip says why.
+function markRowFailed(id, action, text) {
+  const icon = view?.list.querySelector(`.message-row[data-message-id="${id}"] .row-${action}`);
+  icon?.classList.add('failed');
+  icon?.setAttribute('title', text);
+}
+
+// Moves a message of the current folder out of it (`to` a folder), or deletes it for good
+// (`to` null). The local copy changes at once; the server follows in the background.
+async function relocateMessage(id, to) {
+  if (state.folderId === null) return;
+  const from = state.folderId;
+  try {
+    if (to === null) await api('POST', `/api/messages/${id}/delete`, { from });
+    else await api('POST', `/api/messages/${id}/move`, { from, to });
+  } catch (error) {
+    if (state.message?.id === id) showReaderError(error.message);
+    else markRowFailed(id, 'delete', `Could not ${to === null ? 'delete' : 'move'}: ${error.message}`);
+    return;
+  }
+  removeFromList(id);
+}
+
+// The same, for the open message.
+function relocate(to) {
+  if (state.message) relocateMessage(state.message.id, to);
+}
+
+function archiveMessage() {
+  const target = archiveTarget();
+  if (target) relocate(target.id);
+}
+
+// Deletes a message of the current folder: to Trash, or for good (after asking) in Trash
+// itself or without one.
+function deleteById(id) {
+  if (!deletesForGood()) {
+    relocateMessage(id, folderWithRole('trash').id);
+    return;
+  }
+  // A plain confirmation: this step cannot be undone.
+  if (window.confirm('Delete this message for good? It cannot be recovered.')) relocateMessage(id, null);
+}
+
+function deleteMessage() {
+  if (state.message) deleteById(state.message.id);
 }
 
 async function trustSender() {
@@ -710,8 +898,7 @@ async function trustSender() {
   try {
     await api('POST', '/api/settings/trusted-senders', { sender: message.from_addr });
   } catch (error) {
-    view?.reader.querySelector('.reader-actions')
-      ?.append(element('span', { class: 'form-error', role: 'alert' }, error.message));
+    showReaderError(error.message);
     return;
   }
   message.images_allowed = true;
@@ -720,7 +907,86 @@ async function trustSender() {
   if (state.message === message) renderReader();
 }
 
+// Attachments being fetched from the mail server, by "message:section": the timer that
+// stops waiting.
+const pendingDownloads = new Map();
+const DOWNLOAD_TIMEOUT_MS = 120000;
+
+function downloadKey(messageId, section) {
+  return `${messageId}:${section}`;
+}
+
+function attachmentUrl(messageId, section) {
+  return `/api/messages/${messageId}/attachments/${encodeURIComponent(section)}`;
+}
+
+// Shows an attachment of the open message as downloading, or not.
+function markDownloading(messageId, section, busy) {
+  if (state.message?.id !== messageId) return;
+  const button = view?.reader.querySelector(`.attachment[data-section="${CSS.escape(section)}"]`);
+  button?.classList.toggle('loading', busy);
+  button?.setAttribute('aria-busy', String(busy));
+}
+
+// The server answers with "Content-Disposition: attachment", so following the link saves
+// the file and the page stays.
+function saveAttachment(messageId, section) {
+  const link = element('a', { href: attachmentUrl(messageId, section), download: '' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+// Ends a download that was waiting: saves the file, or says why it failed.
+function endDownload(messageId, section, error) {
+  const key = downloadKey(messageId, section);
+  if (!pendingDownloads.has(key)) return;
+  clearTimeout(pendingDownloads.get(key));
+  pendingDownloads.delete(key);
+  markDownloading(messageId, section, false);
+  if (!error) saveAttachment(messageId, section);
+  else if (state.message?.id === messageId) showReaderError(`Could not download the attachment: ${error}`);
+}
+
+// Downloads an attachment of the open message. One already fetched is saved at once;
+// otherwise the server fetches it and a parts_ready event ends the wait.
+async function downloadAttachment(section) {
+  const messageId = state.message?.id;
+  if (messageId === undefined) return;
+  const key = downloadKey(messageId, section);
+  if (pendingDownloads.has(key)) return;
+  // Waiting starts before the request: the event can arrive before its answer.
+  pendingDownloads.set(key, setTimeout(
+    () => endDownload(messageId, section, 'the mail server did not send it in time'),
+    DOWNLOAD_TIMEOUT_MS,
+  ));
+  markDownloading(messageId, section, true);
+  try {
+    const answer = await api('POST', attachmentUrl(messageId, section));
+    if (answer?.ready) endDownload(messageId, section, null);
+  } catch (error) {
+    endDownload(messageId, section, error.message);
+  }
+}
+
+// Parts of a message arrived from the server: attachments waiting to be saved, or the
+// images the open message's HTML shows (its frame reloads to put them in).
+function applyPartsReady(event) {
+  for (const section of event.sections) endDownload(event.message_id, section, event.error);
+  const message = state.message;
+  if (message?.id !== event.message_id || !message.images_pending) return;
+  message.images_pending = false;
+  const frame = view?.reader.querySelector('.mail-frame');
+  // Setting src, even to the same address, loads the frame again.
+  if (frame && !event.error) frame.src = frame.getAttribute('src');
+}
+
 async function openMessage(id) {
+  closeComposer();
+  if (state.folderId !== null && state.folderId === folderWithRole('drafts')?.id) {
+    editDraftMessage(id);
+    return;
+  }
   clearTimeout(markReadTimer);
   Object.assign(state, { messageId: id, message: null, showImages: false });
   markSelected();
@@ -791,9 +1057,9 @@ async function refreshListInPlace() {
     if (!update) return;
     state.messages[index] = update;
     view.list.querySelector(`.message-row[data-message-id="${message.id}"]`)?.replaceWith(messageRow(update));
-    if (state.message?.id === message.id && state.message.seen !== update.seen) {
-      state.message.seen = update.seen;
-      renderSeenButton();
+    if (state.message?.id === message.id) {
+      Object.assign(state.message, { seen: update.seen, flagged: update.flagged });
+      renderFlagButtons();
     }
   });
   const known = new Set(state.messages.map((message) => message.id));
@@ -841,6 +1107,7 @@ function openAccountDialog(account) {
       fields[name].value = account[name] ?? '';
     }
     fields.display_name.value = account.display_name ?? '';
+    fields.signature.value = account.signature ?? '';
   }
   fields.password.required = account === null;
   dom.dialogTitle.textContent = account ? 'Account settings' : 'Add account';
@@ -868,6 +1135,7 @@ function formPayload() {
     imap_port: Number(fields.imap_port.value),
     smtp_host: fields.smtp_host.value,
     smtp_port: Number(fields.smtp_port.value),
+    signature: fields.signature.value,
   };
 }
 
@@ -1198,6 +1466,16 @@ function handleLiveMessage(message) {
     case 'ntfy_result':
       applyNtfyResult(event);
       break;
+    case 'parts_ready':
+      applyPartsReady(event);
+      break;
+    case 'message_changed':
+      // Read again from the server (an older copy): show the new one.
+      if (event.message_id === state.messageId) reloadMessage();
+      break;
+    case 'send_result':
+      applySendResult(event);
+      break;
     default:
       break;
   }
@@ -1221,6 +1499,827 @@ function connectLive() {
   });
 }
 
+// Composer: a message is written in the reader's place. What is typed is saved on the
+// server a moment after typing stops, so a closed tab or a crash loses at most that moment.
+// The server copies the draft to the account's Drafts folder now and then, and on close.
+
+// Typing has to pause this long before the draft is saved.
+const SAVE_DELAY_MS = 1500;
+// The server refuses larger files (MAX_UPLOAD_BYTES in web.rs).
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+// How long "Message sent" stays on screen.
+const SENT_TOAST_MS = 4000;
+const MAX_SUGGESTIONS = 8;
+const MARKDOWN_HINT = 'Markdown: **bold**, *italic*, [link](https://...), - list, > quote. '
+  + 'Line breaks are kept.';
+
+// The open composer, or null:
+// { draft, fresh, dirty, saving, error, timer, uploads, sending, els }.
+// `fresh` means created here and not touched since: closing it throws it away.
+let composer = null;
+// People to suggest in the address fields ({ name, email }), best first.
+let contacts = [];
+// The address suggestions on screen: { input, list, items, index, start, end }.
+let suggest = null;
+// Sends waiting out their undo window or the server: draft id -> { toast, timer }.
+const sends = new Map();
+
+// Toasts: short notes at the bottom of the screen. They float over the page, so nothing
+// under them moves.
+
+function toastArea() {
+  let area = document.querySelector('.toasts');
+  if (!area) {
+    area = element('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });
+    document.body.append(area);
+  }
+  return area;
+}
+
+function removeToast(toast) {
+  toast.remove();
+}
+
+// Shows `text`, with buttons ({ label, run }) and a close button. A toast with `timeout`
+// (milliseconds) goes by itself.
+function showToast(text, { buttons = [], timeout = null, failed = false } = {}) {
+  const message = element('span', { class: 'toast-text' }, text);
+  const close = element('button', { type: 'button', class: 'toast-close', 'aria-label': 'Dismiss' }, icon('x'));
+  const toast = element('div', { class: failed ? 'toast failed' : 'toast' }, message);
+  for (const { label, run } of buttons) {
+    const button = element('button', { type: 'button', class: 'toast-button' }, label);
+    button.addEventListener('click', run);
+    toast.append(button);
+  }
+  toast.append(close);
+  close.addEventListener('click', () => removeToast(toast));
+  toastArea().append(toast);
+  if (timeout !== null) setTimeout(() => removeToast(toast), timeout);
+  return toast;
+}
+
+// Replaces a toast's text and buttons, keeping its place. One the user dismissed stays
+// dismissed.
+function updateToast(toast, text, options = {}) {
+  if (!toast.isConnected) return toast;
+  const fresh = showToast(text, options);
+  toast.replaceWith(fresh);
+  return fresh;
+}
+
+// Contacts for the address suggestions, fetched again each time a composer opens (the list
+// changes as mail comes in).
+async function loadContacts() {
+  try {
+    contacts = await api('GET', '/api/contacts');
+  } catch {
+    // Suggestions are a convenience: without them the fields still work.
+  }
+}
+
+function accountOf(draft) {
+  return state.accounts.find((account) => account.id === draft.account_id) ?? null;
+}
+
+// One line of the header: a label and an input.
+function composeRow(label, name, value, extra = null) {
+  const id = `compose-${name}`;
+  const input = element('input', {
+    id, name, autocomplete: 'off', spellcheck: name === 'subject' ? 'true' : 'false',
+  });
+  input.value = value;
+  const row = element('div', { class: `compose-row compose-${name}` },
+    element('label', { for: id }, label), input, extra);
+  return { row, input };
+}
+
+function filePill(file, pending = false) {
+  const remove = pending ? null : element('button', {
+    type: 'button', class: 'compose-file-remove', title: `Remove ${file.filename}`,
+    'aria-label': `Remove ${file.filename}`,
+  }, icon('x'));
+  remove?.addEventListener('click', () => removeFile(file.id));
+  return element('li', { class: pending ? 'compose-file loading' : 'compose-file', 'data-file-id': String(file.id ?? '') },
+    element('span', { class: 'compose-file-icon' }, icon(pending ? 'refresh' : 'paperclip')),
+    element('span', { class: 'attachment-name', title: file.filename }, file.filename),
+    element('span', { class: 'muted' }, formatBytes(file.size)),
+    remove);
+}
+
+function buildComposer(draft, fresh) {
+  const account = accountOf(draft);
+  const from = account?.display_name ? `${account.display_name} <${account.email}>` : (account?.email ?? '');
+  const editing = draft.state === 'editing';
+
+  const send = editing
+    ? element('button', { type: 'button', class: 'compose-send', 'data-action': 'send-draft', title: 'Send (Ctrl+Enter)' },
+      icon('send'), 'Send')
+    : element('button', { type: 'button', class: 'compose-send', disabled: '' }, icon('send'), 'Sending');
+  const saveState = element('button', {
+    type: 'button', class: 'icon-button save-state', 'data-action': 'save-draft',
+  }, icon('check'));
+  const toolbar = element('div', { class: 'compose-toolbar', role: 'toolbar', 'aria-label': 'Draft actions' },
+    send,
+    toolButton('attach-file', 'paperclip', 'Attach', 'Attach files (or drop them here)'),
+    toolButton('discard-draft', 'trash', 'Discard', 'Discard this draft'),
+    element('span', { class: 'tool-group' },
+      saveState,
+      toolButton('close-composer', 'x', 'Close', 'Close (the draft is kept)')));
+
+  const toggles = element('span', { class: 'compose-toggles' },
+    element('button', { type: 'button', 'data-action': 'show-cc', title: 'Add copy recipients' }, 'Cc'),
+    element('button', { type: 'button', 'data-action': 'show-bcc', title: 'Add hidden copy recipients' }, 'Bcc'));
+  const to = composeRow('To', 'to', draft.to, toggles);
+  const cc = composeRow('Cc', 'cc', draft.cc);
+  const bcc = composeRow('Bcc', 'bcc', draft.bcc);
+  cc.row.hidden = !draft.cc;
+  bcc.row.hidden = !draft.bcc;
+  const subject = composeRow('Subject', 'subject', draft.subject);
+  for (const { input } of [to, cc, bcc]) {
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-expanded', 'false');
+    input.addEventListener('input', () => showSuggestions(input));
+    input.addEventListener('keydown', handleSuggestionKey);
+    input.addEventListener('blur', hideSuggestions);
+  }
+  const fields = element('div', { class: 'compose-fields' },
+    element('div', { class: 'compose-row compose-from' },
+      element('span', { class: 'compose-label' }, 'From'), element('span', {}, from)),
+    to.row, cc.row, bcc.row, subject.row);
+
+  const writeTab = element('button', {
+    type: 'button', role: 'tab', 'aria-selected': 'true', 'data-action': 'show-write',
+  }, 'Write');
+  const previewTab = element('button', {
+    type: 'button', role: 'tab', 'aria-selected': 'false', 'data-action': 'show-preview',
+  }, 'Preview');
+  const tabs = element('div', { class: 'compose-tabs', role: 'tablist', 'aria-label': 'Message text' },
+    writeTab, previewTab, element('span', { class: 'compose-hint muted', title: MARKDOWN_HINT }, 'Markdown'));
+  const body = element('textarea', {
+    class: 'compose-body', name: 'body', spellcheck: 'true', 'aria-label': 'Message text',
+    placeholder: 'Write your message. Markdown works: **bold**, *italic*, - lists.',
+  });
+  body.value = draft.body;
+  const preview = element('div', { class: 'compose-preview', hidden: '' });
+  const files = element('ul', { class: 'compose-files' }, ...draft.files.map((file) => filePill(file)));
+  const fileInput = element('input', { type: 'file', multiple: '', hidden: '' });
+  fileInput.addEventListener('change', () => {
+    uploadFiles(fileInput.files);
+    fileInput.value = '';
+  });
+
+  const root = element('div', { class: 'composer' }, toolbar, fields, tabs, body, preview, files, fileInput);
+  if (!editing) {
+    for (const input of [to.input, cc.input, bcc.input, subject.input, body]) input.readOnly = true;
+  }
+  root.addEventListener('input', (event) => {
+    if (event.target.matches('.compose-row input, .compose-body')) markDirty();
+  });
+  root.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      sendDraft();
+    }
+  });
+  return {
+    draft,
+    fresh,
+    dirty: false,
+    saving: null,
+    error: null,
+    timer: null,
+    uploads: 0,
+    sending: false,
+    els: {
+      root, toolbar, send, saveState, to: to.input, cc: cc.input, bcc: bcc.input,
+      ccRow: cc.row, bccRow: bcc.row, subject: subject.input, body, preview, files,
+      fileInput, writeTab, previewTab,
+    },
+  };
+}
+
+// Shows a problem on the composer's toolbar, on one line (the tooltip has all of it).
+function showComposeError(text, current = composer) {
+  if (!current) return;
+  current.els.toolbar.querySelector('.reader-error')?.remove();
+  if (!text) return;
+  current.els.toolbar.querySelector('.tool-group')
+    .before(element('span', { class: 'form-error reader-error', role: 'alert', title: text }, text));
+}
+
+// The save state, on an icon that never changes size: a check when saved, a spinner while
+// saving, and red when saving failed (a click tries again).
+function renderSaveState(current = composer) {
+  if (!current || current !== composer) return;
+  const button = current.els.saveState;
+  let name = 'check';
+  let label = 'Saved';
+  if (current.error) {
+    name = 'refresh';
+    label = `Not saved: ${current.error}. Click to try again.`;
+  } else if (current.saving) {
+    name = 'refresh';
+    label = 'Saving...';
+  } else if (current.dirty) {
+    label = 'Not saved yet';
+  }
+  button.replaceChildren(icon(name));
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.dataset.state = current.error ? 'failed' : '';
+  button.classList.toggle('spinning', Boolean(current.saving) && !current.error);
+  button.classList.toggle('pending', current.dirty && !current.saving && !current.error);
+}
+
+function markDirty() {
+  if (!composer) return;
+  composer.dirty = true;
+  composer.fresh = false;
+  renderSaveState();
+  clearTimeout(composer.timer);
+  const current = composer;
+  composer.timer = setTimeout(() => saveDraft(current), SAVE_DELAY_MS);
+}
+
+function draftFields(current) {
+  const { to, cc, bcc, subject, body } = current.els;
+  return { to: to.value, cc: cc.value, bcc: bcc.value, subject: subject.value, body: body.value };
+}
+
+// Saves what was typed since the last save. One save at a time, in order. True once
+// everything typed is saved.
+async function saveDraft(current) {
+  clearTimeout(current.timer);
+  while (current.saving) await current.saving;
+  if (!current.dirty) return current.error === null;
+  current.dirty = false;
+  current.saving = api('PUT', `/api/drafts/${current.draft.id}`, draftFields(current))
+    .then(() => {
+      current.error = null;
+    })
+    .catch((error) => {
+      current.dirty = true;
+      current.error = error.message;
+    })
+    .finally(() => {
+      current.saving = null;
+      renderSaveState(current);
+    });
+  renderSaveState(current);
+  await current.saving;
+  return current.error === null && !current.dirty;
+}
+
+// Takes the composer off the screen's books; the caller decides what happens to the draft.
+function leaveComposer() {
+  const current = composer;
+  if (!current) return null;
+  clearTimeout(current.timer);
+  hideSuggestions();
+  composer = null;
+  return current;
+}
+
+// What the reader shows once the composer is gone: the message it was opened from, if any.
+function showReaderAfterComposer() {
+  if (!state.message) {
+    state.messageId = null;
+    markSelected();
+    setPane('list');
+  }
+  renderReader();
+}
+
+// Keeps a closed draft: its last edits are saved and the server copies it to the Drafts
+// folder. A draft opened here and never touched is thrown away instead.
+async function finishDraft(current) {
+  while (current.saving) await current.saving;
+  if (current.draft.state !== 'editing') return;
+  try {
+    if (current.fresh) {
+      await api('DELETE', `/api/drafts/${current.draft.id}`);
+    } else {
+      await api('POST', `/api/drafts/${current.draft.id}/close`,
+        current.dirty ? draftFields(current) : undefined);
+    }
+  } catch (error) {
+    showToast(`The draft could not be saved: ${error.message}`, {
+      failed: true,
+      buttons: [{ label: 'Open draft', run: (event) => reopenDraft(current.draft.id, event) }],
+    });
+  }
+}
+
+function closeComposer() {
+  const current = leaveComposer();
+  if (!current) return;
+  showReaderAfterComposer();
+  finishDraft(current);
+}
+
+function focusComposer(current, kind) {
+  const { to, body } = current.els;
+  if (kind !== 'reply' && !to.value.trim()) {
+    to.focus();
+    return;
+  }
+  // Replies are written above the quote.
+  body.focus();
+  body.setSelectionRange(0, 0);
+  body.scrollTop = 0;
+}
+
+function openComposer(draft, { fresh = false, kind = 'edit' } = {}) {
+  if (!view) return;
+  const previous = leaveComposer();
+  if (previous) finishDraft(previous);
+  composer = buildComposer(draft, fresh);
+  view.reader.replaceChildren(composer.els.root);
+  setPane('reader');
+  renderSaveState();
+  if (draft.error) showComposeError(`Not sent: ${draft.error}`);
+  else if (draft.state !== 'editing') showComposeError('This message is being sent.');
+  focusComposer(composer, kind);
+  loadContacts();
+}
+
+// Starts a draft: a new message (with fields filled in ahead, from a mailto: link), or a
+// reply or forward of the open message.
+async function startDraft(kind, fields = {}) {
+  if (!view) return;
+  const request = { account: view.accountId, kind, ...fields };
+  if (kind !== 'new') {
+    const message = state.message;
+    if (!message) return;
+    request.message = message.id;
+    request.date_text = formatFullDate(message.date);
+  }
+  let draft;
+  try {
+    draft = await api('POST', '/api/drafts', request);
+  } catch (error) {
+    if (kind === 'new') showToast(`Could not start a message: ${error.message}`, { failed: true });
+    else showReaderError(`Could not start the ${kind === 'forward' ? 'forward' : 'reply'}: ${error.message}`);
+    return;
+  }
+  openComposer(draft, { fresh: true, kind: kind === 'reply_all' ? 'reply' : kind });
+}
+
+// A message of the Drafts folder: opened in the composer to carry on writing.
+async function editDraftMessage(id) {
+  Object.assign(state, { messageId: id, message: null });
+  markSelected();
+  let draft;
+  try {
+    draft = await api('POST', `/api/messages/${id}/edit`);
+  } catch (error) {
+    if (state.messageId === id && !composer) {
+      view?.reader.replaceChildren(element('p', { class: 'form-error reader-empty' }, error.message));
+      setPane('reader');
+    }
+    return;
+  }
+  if (state.messageId === id) openComposer(draft);
+}
+
+// Opens a draft by id (after an undo, or a send that failed), switching account if needed.
+async function reopenDraft(id, event) {
+  event?.currentTarget?.closest('.toast')?.remove();
+  let draft;
+  try {
+    draft = await api('GET', `/api/drafts/${id}`);
+  } catch (error) {
+    showToast(`Could not open the draft: ${error.message}`, { failed: true });
+    return;
+  }
+  showDraft(draft);
+}
+
+function showDraft(draft) {
+  if (state.activeId !== draft.account_id) setActive(draft.account_id);
+  openComposer(draft);
+}
+
+async function discardDraft() {
+  const current = composer;
+  if (!current) return;
+  if (!current.fresh && !confirm('Discard this draft? It is deleted from the Drafts folder too.')) return;
+  leaveComposer();
+  showReaderAfterComposer();
+  while (current.saving) await current.saving;
+  try {
+    await api('DELETE', `/api/drafts/${current.draft.id}`);
+  } catch (error) {
+    showToast(`Could not discard the draft: ${error.message}`, { failed: true });
+  }
+}
+
+// Write and Preview: the preview is the HTML the recipients get, made by the server.
+async function showTab(name) {
+  const current = composer;
+  if (!current) return;
+  const { body, preview, writeTab, previewTab } = current.els;
+  writeTab.setAttribute('aria-selected', String(name === 'write'));
+  previewTab.setAttribute('aria-selected', String(name === 'preview'));
+  body.hidden = name !== 'write';
+  preview.hidden = name !== 'preview';
+  if (name === 'write') {
+    body.focus();
+    return;
+  }
+  preview.replaceChildren();
+  let html;
+  try {
+    ({ html } = await api('POST', '/api/markdown', { text: body.value }));
+  } catch (error) {
+    preview.replaceChildren(element('p', { class: 'form-error' }, error.message));
+    return;
+  }
+  // Cleaned by the server (ammonia): no scripts, styles or event handlers get through.
+  preview.innerHTML = html;
+}
+
+function showAddressRow(name) {
+  if (!composer) return;
+  const row = name === 'cc' ? composer.els.ccRow : composer.els.bccRow;
+  row.hidden = false;
+  row.querySelector('input').focus();
+}
+
+// Sending
+
+// Shows the undo toast, counting down, then waits for the server's word on the send.
+function trackSend(draft, undoMs) {
+  const deadline = Date.now() + undoMs;
+  sends.get(draft.id)?.toast.remove();
+  const toast = showToast('', { buttons: [{ label: 'Undo', run: () => undoSend(draft.id) }] });
+  const entry = { toast, timer: null };
+  sends.set(draft.id, entry);
+  const tick = () => {
+    const left = Math.ceil((deadline - Date.now()) / 1000);
+    if (left > 0) {
+      entry.toast.querySelector('.toast-text').textContent = `Sending in ${left} s`;
+      entry.timer = setTimeout(tick, 250);
+    } else {
+      entry.toast = updateToast(entry.toast, 'Sending...');
+    }
+  };
+  tick();
+}
+
+async function sendDraft() {
+  const current = composer;
+  if (!current || current.sending || current.draft.state !== 'editing') return;
+  if (current.uploads > 0) {
+    showComposeError('Wait until the files are attached.', current);
+    return;
+  }
+  current.sending = true;
+  current.els.send.disabled = true;
+  showComposeError('', current);
+  let queued = null;
+  try {
+    if (!(await saveDraft(current))) throw new Error(`The draft could not be saved: ${current.error}`);
+    queued = await api('POST', `/api/drafts/${current.draft.id}/send`);
+  } catch (error) {
+    current.sending = false;
+    current.els.send.disabled = false;
+    showComposeError(error.message, current);
+    return;
+  }
+  if (composer === current) {
+    leaveComposer();
+    showReaderAfterComposer();
+  }
+  trackSend(current.draft, queued.undo_ms);
+}
+
+async function undoSend(id) {
+  const entry = sends.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  let draft;
+  try {
+    draft = await api('POST', `/api/drafts/${id}/undo`);
+  } catch (error) {
+    entry.toast = updateToast(entry.toast, `Could not undo: ${error.message}`, { failed: true });
+    return;
+  }
+  sends.delete(id);
+  entry.toast?.remove();
+  showDraft(draft);
+}
+
+// The server sent a draft, or gave up on it (it is a draft again, with the reason).
+function applySendResult(event) {
+  const entry = sends.get(event.draft_id);
+  if (entry) clearTimeout(entry.timer);
+  sends.delete(event.draft_id);
+  if (event.error) {
+    const options = {
+      failed: true,
+      buttons: [{ label: 'Open draft', run: (click) => reopenDraft(event.draft_id, click) }],
+    };
+    const text = `Not sent: ${event.error}`;
+    // Shown even if the user dismissed the countdown: the message did not go.
+    if (entry?.toast.isConnected) updateToast(entry.toast, text, options);
+    else showToast(text, options);
+  } else if (entry) {
+    updateToast(entry.toast, 'Message sent.', { timeout: SENT_TOAST_MS });
+  }
+}
+
+// Files
+
+async function uploadFile(current, file) {
+  current.uploads += 1;
+  current.fresh = false;
+  const pill = filePill({ filename: file.name, size: file.size }, true);
+  current.els.files.append(pill);
+  try {
+    const saved = await api('POST', `/api/drafts/${current.draft.id}/files`, file, {
+      'Content-Type': file.type || 'application/octet-stream',
+      'X-Filename': encodeURIComponent(file.name),
+    });
+    current.draft.files.push(saved);
+    pill.replaceWith(filePill(saved));
+  } catch (error) {
+    pill.remove();
+    showComposeError(`Could not attach ${file.name}: ${error.message}`, current);
+  } finally {
+    current.uploads -= 1;
+  }
+}
+
+function uploadFiles(files) {
+  const current = composer;
+  if (!current || current.draft.state !== 'editing') return;
+  for (const file of files) {
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showComposeError(`${file.name} is over 25 MB, too big to attach.`, current);
+    } else {
+      uploadFile(current, file);
+    }
+  }
+}
+
+async function removeFile(id) {
+  const current = composer;
+  if (!current) return;
+  const pill = current.els.files.querySelector(`[data-file-id="${id}"]`);
+  pill?.classList.add('loading');
+  try {
+    await api('DELETE', `/api/drafts/${current.draft.id}/files/${id}`);
+  } catch (error) {
+    pill?.classList.remove('loading');
+    showComposeError(`Could not remove the file: ${error.message}`, current);
+    return;
+  }
+  current.draft.files = current.draft.files.filter((file) => file.id !== id);
+  pill?.remove();
+}
+
+function isFileDrag(event) {
+  return Boolean(event.dataTransfer?.types.includes('Files'));
+}
+
+function overComposer(event) {
+  return Boolean(composer && event.target instanceof Node && composer.els.root.contains(event.target)
+    && composer.draft.state === 'editing');
+}
+
+// Address suggestions: as an address is typed, matching people from the user's mail.
+
+// The entry the caret is in: from the separator before it to the one after.
+function addressEntry(input) {
+  const { value } = input;
+  const caret = input.selectionStart ?? value.length;
+  let start = 0;
+  let quoted = false;
+  let angle = false;
+  for (let index = 0; index < caret; index += 1) {
+    const character = value[index];
+    if (character === '"') quoted = !quoted;
+    else if (!quoted && character === '<') angle = true;
+    else if (!quoted && character === '>') angle = false;
+    else if (!quoted && !angle && (character === ',' || character === ';')) start = index + 1;
+  }
+  const rest = value.slice(caret).search(/[,;]/);
+  const end = rest === -1 ? value.length : caret + rest;
+  return { start, end, text: value.slice(start, end).trim() };
+}
+
+// The addresses already in the draft's address fields, lowercased.
+function addressesInDraft() {
+  const found = new Set();
+  for (const input of [composer.els.to, composer.els.cc, composer.els.bcc]) {
+    for (const match of input.value.matchAll(/[^\s<>,;"]+@[^\s<>,;"]+/g)) found.add(match[0].toLowerCase());
+  }
+  return found;
+}
+
+// Contacts whose address, name, or a word of the name starts with `text`, then those that
+// contain it, in the server's order (people written to first).
+function matchContacts(text) {
+  const needle = text.toLowerCase();
+  if (!needle) return [];
+  const taken = addressesInDraft();
+  const starting = [];
+  const containing = [];
+  for (const contact of contacts) {
+    const email = contact.email.toLowerCase();
+    const name = contact.name.toLowerCase();
+    if (taken.has(email)) continue;
+    if (email.startsWith(needle) || name.startsWith(needle)
+      || name.split(/\s+/).some((word) => word.startsWith(needle))) {
+      starting.push(contact);
+      if (starting.length === MAX_SUGGESTIONS) break;
+    } else if (email.includes(needle) || name.includes(needle)) {
+      containing.push(contact);
+    }
+  }
+  return [...starting, ...containing].slice(0, MAX_SUGGESTIONS);
+}
+
+function hideSuggestions() {
+  if (!suggest) return;
+  suggest.list.remove();
+  suggest.input.removeAttribute('aria-controls');
+  suggest.input.removeAttribute('aria-activedescendant');
+  suggest.input.setAttribute('aria-expanded', 'false');
+  suggest = null;
+}
+
+function markSuggestion(index) {
+  suggest.index = index;
+  suggest.list.querySelectorAll('li').forEach((item, position) => {
+    item.setAttribute('aria-selected', String(position === index));
+    if (position === index) {
+      suggest.input.setAttribute('aria-activedescendant', item.id);
+      item.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
+
+function showSuggestions(input) {
+  hideSuggestions();
+  const entry = addressEntry(input);
+  // Once the entry has an address in angle brackets it is complete.
+  if (entry.text.includes('<')) return;
+  const items = matchContacts(entry.text);
+  if (items.length === 0) return;
+  const list = element('ul', { class: 'suggestions', role: 'listbox', id: 'compose-suggestions' },
+    ...items.map((contact, index) => element('li', { role: 'option', id: `compose-suggestion-${index}` },
+      element('span', { class: 'suggestion-name' }, contact.name || contact.email),
+      contact.name ? element('span', { class: 'muted' }, contact.email) : null)));
+  // Pressing on a suggestion would take the focus from the field (and hide the list): it
+  // is picked on mousedown, before that happens.
+  list.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    const item = event.target.closest('li');
+    if (item) pickSuggestion([...list.children].indexOf(item));
+  });
+  input.closest('.compose-row').append(list);
+  input.setAttribute('aria-controls', list.id);
+  input.setAttribute('aria-expanded', 'true');
+  suggest = { input, list, items, index: 0, start: entry.start, end: entry.end };
+  markSuggestion(0);
+}
+
+// How a contact is written in an address field: "Ann Lee <ann@x.org>".
+function contactText(contact) {
+  if (!contact.name) return contact.email;
+  const name = /[",;<>@()[\]:\\.]/.test(contact.name)
+    ? `"${contact.name.replace(/["\\]/g, '\\$&')}"`
+    : contact.name;
+  return `${name} <${contact.email}>`;
+}
+
+function pickSuggestion(index) {
+  if (!suggest) return;
+  const { input, items, start, end } = suggest;
+  const contact = items[index];
+  if (!contact) return;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end).replace(/^\s*[,;]?\s*/, '');
+  const inserted = `${before && !before.endsWith(' ') ? ' ' : ''}${contactText(contact)}, `;
+  input.value = before + inserted + after;
+  const caret = (before + inserted).length;
+  input.setSelectionRange(caret, caret);
+  hideSuggestions();
+  markDirty();
+}
+
+function handleSuggestionKey(event) {
+  if (!suggest || suggest.input !== event.target) return;
+  const count = suggest.items.length;
+  switch (event.key) {
+    case 'ArrowDown':
+      markSuggestion((suggest.index + 1) % count);
+      break;
+    case 'ArrowUp':
+      markSuggestion((suggest.index - 1 + count) % count);
+      break;
+    case 'Enter':
+      if (event.ctrlKey || event.metaKey) return;
+      pickSuggestion(suggest.index);
+      break;
+    case 'Tab':
+      if (event.shiftKey) return;
+      pickSuggestion(suggest.index);
+      break;
+    case 'Escape':
+      hideSuggestions();
+      break;
+    default:
+      return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+// Leaving the page
+
+// A tab closing (or reloading) with the composer open: its last edits go to the server in
+// one request that outlives the page. A draft never touched is thrown away, unless the page
+// is only being put aside (bfcache) and may come back.
+function handlePageHide(event) {
+  const current = composer;
+  if (!current || current.draft.state !== 'editing') return;
+  const path = `/api/drafts/${current.draft.id}`;
+  const options = { credentials: 'same-origin', keepalive: true };
+  if (current.fresh) {
+    if (!event.persisted) fetch(path, { ...options, method: 'DELETE' });
+    return;
+  }
+  const fields = current.dirty || current.saving ? draftFields(current) : null;
+  fetch(`${path}/close`, fields
+    ? { ...options, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields) }
+    : { ...options, method: 'POST' });
+}
+
+// Files still uploading, or a draft the server would not save, would be lost: the browser
+// asks before leaving.
+function warnBeforeUnload(event) {
+  if (composer && (composer.uploads > 0 || composer.error)) event.preventDefault();
+}
+
+// mailto: links
+
+// Asks the browser to open mailto: links here. It shows its own confirmation.
+function registerMailto() {
+  if (!navigator.registerProtocolHandler) {
+    dom.settingsStatus.textContent = 'This browser cannot open email links in a web page.';
+    return;
+  }
+  try {
+    navigator.registerProtocolHandler('mailto', `${location.origin}/?mailto=%s`);
+    dom.settingsStatus.textContent = 'Your browser asks you to confirm (it may be at the top of the window).';
+  } catch (error) {
+    dom.settingsStatus.textContent = `The browser refused: ${error.message}`;
+  }
+}
+
+function decodeMailtoPart(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+// The fields of a mailto: link (RFC 6068). A + is a plus there, not a space.
+function parseMailto(link) {
+  if (!/^mailto:/i.test(link)) return null;
+  const rest = link.slice('mailto:'.length);
+  const mark = rest.indexOf('?');
+  const path = mark === -1 ? rest : rest.slice(0, mark);
+  const query = mark === -1 ? '' : rest.slice(mark + 1);
+  const fields = { to: decodeMailtoPart(path), cc: '', bcc: '', subject: '', body: '' };
+  for (const pair of query.split('&')) {
+    const equals = pair.indexOf('=');
+    if (equals === -1) continue;
+    const name = pair.slice(0, equals).toLowerCase();
+    const text = decodeMailtoPart(pair.slice(equals + 1));
+    if (name === 'to' || name === 'cc' || name === 'bcc') {
+      fields[name] = [fields[name], text].filter(Boolean).join(', ');
+    } else if (name === 'subject' || name === 'body') {
+      fields[name] = text;
+    }
+  }
+  return fields;
+}
+
+// A mailto: link the browser opened this page with, taken off the address bar so a reload
+// does not start another message.
+function takeMailtoLink() {
+  const link = new URLSearchParams(location.search).get('mailto');
+  if (link === null) return null;
+  history.replaceState(null, '', location.pathname);
+  return parseMailto(link);
+}
+
 // Wiring
 
 function closeSwitcher() {
@@ -1233,8 +2332,13 @@ function runAction(name) {
     case 'edit-account': openAccountDialog(activeAccount()); break;
     case 'settings': openSettingsDialog(); break;
     case 'toggle-seen':
-      if (state.message) setSeen(state.message.id, !state.message.seen);
+      if (state.message) setFlag(state.message.id, 'seen', !state.message.seen);
       break;
+    case 'toggle-star':
+      if (state.message) setFlag(state.message.id, 'flagged', !state.message.flagged);
+      break;
+    case 'archive': archiveMessage(); break;
+    case 'delete': deleteMessage(); break;
     case 'trust-sender': trustSender(); break;
     case 'refresh': requestSync(); break;
     case 'show-images':
@@ -1247,23 +2351,230 @@ function runAction(name) {
       break;
     case 'show-folders': setPane('folders'); break;
     case 'show-list': setPane('list'); break;
+    case 'compose': startDraft('new'); break;
+    case 'reply': startDraft('reply'); break;
+    case 'reply-all': startDraft('reply_all'); break;
+    case 'forward': startDraft('forward'); break;
+    case 'send-draft': sendDraft(); break;
+    case 'attach-file': composer?.els.fileInput.click(); break;
+    case 'discard-draft': discardDraft(); break;
+    case 'close-composer': closeComposer(); break;
+    case 'save-draft': if (composer) saveDraft(composer); break;
+    case 'show-write': showTab('write'); break;
+    case 'show-preview': showTab('preview'); break;
+    case 'show-cc': showAddressRow('cc'); break;
+    case 'show-bcc': showAddressRow('bcc'); break;
+    case 'register-mailto': registerMailto(); break;
     default: break;
   }
 }
 
+// Single-key shortcuts, like other mail clients: c writes a new message, the others act on
+// the open one. Ignored while typing, while writing, or with a dialog open.
+function handleShortcut(event) {
+  if (event.ctrlKey || event.metaKey || event.altKey || !view || composer) return;
+  if (event.target instanceof Element
+    && event.target.closest('input, textarea, select, [contenteditable]')) return;
+  if (document.querySelector('dialog[open]')) return;
+  const actions = state.message
+    ? {
+      c: 'compose', e: 'archive', '#': 'delete', Delete: 'delete', s: 'toggle-star',
+      u: 'toggle-seen', r: 'reply', a: 'reply-all', f: 'forward',
+    }
+    : { c: 'compose' };
+  const action = actions[event.key];
+  if (!action) return;
+  event.preventDefault();
+  runAction(action);
+}
+
+// Drag and drop: a message row dropped on a folder moves there, as Move to... does.
+
+// The drag in progress ({ id, from }), since the drop's data cannot be read until the drop.
+let dragged = null;
+// The folder link highlighted under the pointer.
+let dropTarget = null;
+
+function markDropTarget(link) {
+  if (dropTarget === link) return;
+  dropTarget?.classList.remove('drop-target');
+  dropTarget = link;
+  dropTarget?.classList.add('drop-target');
+}
+
+// The folder link under the pointer that the dragged message can go to: any folder of the
+// sidebar but the one it is in.
+function dropFolder(event) {
+  if (dragged === null || !(event.target instanceof Element)) return null;
+  const link = event.target.closest('.folder-link[data-folder-id]');
+  return link && Number(link.dataset.folderId) !== dragged.from ? link : null;
+}
+
+// What follows the pointer: the subject in a small pill, rather than a picture of the
+// whole row. It must be on the page when the drag starts, and can go straight after.
+function dragLabel(message) {
+  const label = element('div', { class: 'drag-label' },
+    icon('mail'), element('span', {}, message.subject || '(no subject)'));
+  document.body.append(label);
+  setTimeout(() => label.remove(), 0);
+  return label;
+}
+
+function handleDragStart(event) {
+  const row = event.target instanceof Element ? event.target.closest('.message-row') : null;
+  if (!row) return;
+  const message = state.messages.find((listed) => listed.id === Number(row.dataset.messageId));
+  if (!message || state.folderId === null) {
+    event.preventDefault();
+    return;
+  }
+  dragged = { id: message.id, from: state.folderId };
+  // Drop the link's own data (its URL), so the row cannot be dropped as a link elsewhere.
+  event.dataTransfer.clearData();
+  event.dataTransfer.setData('application/x-rsmail-message', String(message.id));
+  event.dataTransfer.effectAllowed = 'move';
+  event.dataTransfer.setDragImage(dragLabel(message), 14, 14);
+  row.classList.add('dragging');
+}
+
+function handleDragOver(event) {
+  if (isFileDrag(event)) {
+    // A file dropped anywhere else would make the browser leave the page to open it, so
+    // the drop is refused outside the composer.
+    event.preventDefault();
+    const over = overComposer(event);
+    event.dataTransfer.dropEffect = over ? 'copy' : 'none';
+    composer?.els.root.classList.toggle('drop-files', over);
+    return;
+  }
+  const link = dropFolder(event);
+  markDropTarget(link);
+  if (!link) return;
+  // Allowing the drop is what makes the pointer show a move rather than "no".
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'move';
+}
+
+function handleDragLeave(event) {
+  if (dropTarget && !dropTarget.contains(event.relatedTarget)) markDropTarget(null);
+  if (composer && !composer.els.root.contains(event.relatedTarget)) {
+    composer.els.root.classList.remove('drop-files');
+  }
+}
+
+function endDrag() {
+  if (dragged) view?.list.querySelector(`.message-row[data-message-id="${dragged.id}"]`)?.classList.remove('dragging');
+  markDropTarget(null);
+  dragged = null;
+}
+
+function handleDrop(event) {
+  if (isFileDrag(event)) {
+    event.preventDefault();
+    composer?.els.root.classList.remove('drop-files');
+    if (overComposer(event)) uploadFiles(event.dataTransfer.files);
+    return;
+  }
+  const link = dropFolder(event);
+  if (!link) return;
+  event.preventDefault();
+  const { id, from } = dragged;
+  endDrag();
+  // The list may have changed folder under the drag (it cannot by a click, but to be sure).
+  if (state.folderId === from) relocateMessage(id, Number(link.dataset.folderId));
+}
+
 function handleClick(event) {
-  const target = event.target.closest('[data-action], [data-account-id], [data-folder-id], [data-message-id]');
+  const target = event.target.closest(
+    '[data-action], [data-account-id], [data-folder-id], [data-message-id], [data-section], [data-delete-id], [data-seen-id]',
+  );
   if (!target) {
     if (!dom.switcher.contains(event.target)) closeSwitcher();
     return;
   }
   event.preventDefault();
   closeSwitcher();
-  const { accountId, folderId, messageId, action } = target.dataset;
-  if (accountId) setActive(Number(accountId));
+  const { accountId, folderId, messageId, section, deleteId, seenId, action } = target.dataset;
+  if (section) downloadAttachment(section);
+  else if (deleteId) deleteById(Number(deleteId));
+  else if (seenId) toggleSeenById(Number(seenId));
+  else if (accountId) setActive(Number(accountId));
   else if (folderId) selectFolder(Number(folderId));
   else if (messageId) openMessage(Number(messageId));
   else runAction(action);
+}
+
+// Hovering the name types it out, r(eal)s(nappy)mail, a letter at a time with a typist's
+// uneven rhythm, and backspaces it when the pointer leaves. Mouse, pen or keyboard focus
+// only: a tap on a phone would leave it typed out.
+function setUpBrandTyping() {
+  const brand = document.querySelector('.brand');
+  if (!brand) return;
+  const letters = [...brand.querySelectorAll('.brand-fill > span')];
+  // The first letter of each hidden part after the first: a pause there, as the typist
+  // moves past the "s".
+  const jumps = new Set([...brand.querySelectorAll('.brand-fill')].slice(1)
+    .map((fill) => letters.indexOf(fill.firstElementChild)));
+  const caret = element('span', { class: 'brand-caret', 'aria-hidden': 'true' });
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let shown = 0;
+  let target = 0;
+  let timer = null;
+
+  // The caret sits after the last letter typed, or after the "r" when none are.
+  const placeCaret = () => {
+    if (shown > 0) letters[shown - 1].after(caret);
+    else letters[0].before(caret);
+  };
+  const typingDelay = () => 47 + Math.random() * 60 + (jumps.has(shown) ? 107 : 0);
+  const step = () => {
+    if (shown === target) {
+      // Done: blink a moment after typing, vanish after erasing.
+      caret.classList.add('idle');
+      timer = setTimeout(() => caret.remove(), target === 0 ? 0 : 600);
+      return;
+    }
+    const typing = shown < target;
+    if (typing) {
+      letters[shown].classList.add('typed');
+      shown += 1;
+    } else {
+      shown -= 1;
+      letters[shown].classList.remove('typed');
+    }
+    placeCaret();
+    timer = setTimeout(step, typing ? typingDelay() : 30);
+  };
+  const typeTo = (count) => {
+    clearTimeout(timer);
+    target = count;
+    if (count === 0 && shown === 0) {
+      caret.remove();
+      return;
+    }
+    if (still.matches) {
+      letters.forEach((letter, index) => letter.classList.toggle('typed', index < count));
+      shown = count;
+      caret.remove();
+      return;
+    }
+    caret.classList.remove('idle');
+    placeCaret();
+    timer = setTimeout(step, target > shown ? typingDelay() : 80);
+  };
+  const byPointer = (event) => event.pointerType === 'mouse' || event.pointerType === 'pen';
+  brand.addEventListener('pointerenter', (event) => {
+    if (byPointer(event)) typeTo(letters.length);
+  });
+  brand.addEventListener('pointerleave', (event) => {
+    if (byPointer(event) && !brand.matches(':focus-visible')) typeTo(0);
+  });
+  brand.addEventListener('focus', () => {
+    if (brand.matches(':focus-visible')) typeTo(letters.length);
+  });
+  brand.addEventListener('blur', () => {
+    if (!brand.matches(':hover')) typeTo(0);
+  });
 }
 
 // The server accepts changes and live updates only from RSMAIL_PUBLIC_URL. Opened at another
@@ -1315,8 +2626,16 @@ document.addEventListener('DOMContentLoaded', () => {
     desktopToggleLabel: document.getElementById('desktop-toggle-label'),
   };
   document.addEventListener('click', handleClick);
+  document.addEventListener('dragstart', handleDragStart);
+  // Entering a folder highlights it at once; dragover then repeats while the pointer stays.
+  document.addEventListener('dragenter', handleDragOver);
+  document.addEventListener('dragover', handleDragOver);
+  document.addEventListener('dragleave', handleDragLeave);
+  document.addEventListener('drop', handleDrop);
+  document.addEventListener('dragend', endDrag);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') closeSwitcher();
+    else handleShortcut(event);
   });
   document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
   document.getElementById('account-cancel').addEventListener('click', closeAccountDialog);
@@ -1328,8 +2647,14 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.desktopAllow.addEventListener('click', allowDesktop);
   dom.desktopToggle.addEventListener('change', toggleDesktop);
   document.getElementById('settings-cancel').addEventListener('click', () => dom.settingsDialog.close());
+  window.addEventListener('pagehide', handlePageHide);
+  window.addEventListener('beforeunload', warnBeforeUnload);
   checkOrigin();
+  setUpBrandTyping();
+  const mailto = takeMailtoLink();
   // Settings first: they decide the layout the mail view is built with.
-  loadSettings().then(loadAccounts);
+  loadSettings().then(loadAccounts).then(() => {
+    if (mailto) startDraft('new', mailto);
+  });
   connectLive();
 });
