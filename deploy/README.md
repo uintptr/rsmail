@@ -8,7 +8,9 @@ rsmail accepts connections only from nginx, so that header cannot be forged.
 
 `ghcr.io/uintptr/rsmail:latest` follows `main`, and `ghcr.io/uintptr/rsmail:sha-<commit>`
 pins one build. GitHub Actions (`.github/workflows/ci.yml`) builds and publishes it after
-formatting, clippy and the tests pass. It is built for linux/amd64 only.
+formatting, clippy and the tests pass. It is built for linux/amd64 and linux/arm64,
+each on a runner of that kind, under one tag: Docker pulls the one that matches the
+server.
 
 The image holds the binary and nothing else: no configuration, no secrets. They reach
 the container when it starts.
