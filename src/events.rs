@@ -11,7 +11,8 @@ use rouille::websocket::Websocket;
 use serde::Serialize;
 
 use crate::accounts::AccountStatus;
-use crate::db::{AccountId, UserId};
+use crate::db::{AccountId, FolderId, UserId};
+use crate::mailbox::Arrival;
 
 /// How often an idle WebSocket gets a ping, so proxies do not close it as idle.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -27,6 +28,39 @@ pub enum Event<'a> {
         account_id: AccountId,
         /// Its new status.
         status: &'a AccountStatus,
+    },
+    /// A sync pass of an account started.
+    SyncStarted {
+        /// The account.
+        account_id: AccountId,
+    },
+    /// A sync pass ended; the folder list may have changed.
+    SyncFinished {
+        /// The account.
+        account_id: AccountId,
+        /// Why the pass failed, if it did.
+        error: Option<&'a str>,
+    },
+    /// Stored messages or counts of a folder changed.
+    MailboxChanged {
+        /// The folder's account.
+        account_id: AccountId,
+        /// The folder.
+        folder_id: FolderId,
+    },
+    /// Unread mail arrived in an inbox; the browser may show a notification.
+    NewMail {
+        /// The account.
+        account_id: AccountId,
+        /// Its inbox.
+        folder_id: FolderId,
+        /// The new messages, newest first.
+        messages: &'a [Arrival],
+    },
+    /// A test push requested from the settings dialog was sent, or failed.
+    NtfyResult {
+        /// Why it failed, if it did.
+        error: Option<&'a str>,
     },
 }
 

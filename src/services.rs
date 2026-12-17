@@ -3,7 +3,8 @@
 use crate::crypto::SecretCipher;
 use crate::db::Pool;
 use crate::events::EventBus;
-use crate::mail::ConnectionProbe;
+use crate::mail::MailConnector;
+use crate::notify::Notifier;
 
 /// Everything request handlers and workers share. It is created once at startup and passed
 /// around in an `Arc` (a thread-safe shared pointer), never through globals.
@@ -14,6 +15,8 @@ pub struct Services {
     pub cipher: SecretCipher,
     /// Delivers live updates to browsers.
     pub events: EventBus,
-    /// Checks account logins. A trait object, so tests can use a fake.
-    pub probe: Box<dyn ConnectionProbe>,
+    /// Connects to mail servers. A trait object, so tests can use a fake.
+    pub connector: Box<dyn MailConnector>,
+    /// Queues pushes for the notifier thread.
+    pub notifier: Notifier,
 }

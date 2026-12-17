@@ -41,33 +41,40 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
                                                           |  hold WebSockets
                                                           v
           +-------------------- SQLite (WAL) --------------------+
-          ^                         ^                             |
-   sync worker (per account)   action worker (per account)   event bus
-   1 IMAP connection:          1 IMAP connection, opened      |-> WebSockets
-   initial sync, IDLE/poll     on demand: flags, move,        |-> ntfy notifier thread
-                               delete, attachments, SMTP send
+          ^                          ^                            |
+   watcher (per account)       worker (per account)          event bus --> WebSockets
+   1 IMAP connection:          1 IMAP connection, kept        |
+   IDLE on INBOX, or poll;     5 min after the last job:      +-> notifier thread --> ntfy
+   queues Sync jobs            sync passes, checks; later
+                               flags, move, send
 ```
 
 ### Threads
 
 - **Request threads** (rouille). Handlers return `Result<Response, AppError>`. They never
   talk to IMAP, SMTP or ntfy.
-- **Sync worker**, one per account, with its own IMAP connection:
-  1. Log in, read `CAPABILITY`, and `LIST` the folders using SPECIAL-USE flags.
-  2. Sync each folder, INBOX first and newest mail first, so recent mail is usable while
-     older mail is still filling in.
-  3. Stay in IDLE on INBOX and start IDLE again every 25 minutes. Each wake-up syncs INBOX
-     incrementally.
-  4. Every 5 minutes, leave IDLE and send `STATUS` to the other folders. Only folders that
-     changed get synced.
-  5. If the server lacks IDLE (some hosted providers), poll INBOX every 60 seconds instead.
-  6. If the connection breaks, reconnect with backoff (1 s up to 5 min).
-- **Action worker**, one per account. It opens a second IMAP connection when a job arrives
-  and closes it after 5 minutes without work. It processes the durable `jobs` table: set
-  flags, move (`UID MOVE` if the server has MOVE, otherwise COPY, STORE `\Deleted`,
-  `UID EXPUNGE`), delete (move to Trash), fetch an attachment, send, save a draft, and
-  test the connection.
-- **Notifier**. It reads new-mail events and posts to each user's ntfy topic with `ureq`.
+- **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
+  a time: connection checks and sync passes now; flags, move (`UID MOVE` if the server
+  has MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, attachment fetch,
+  send and drafts in later milestones. Its IMAP session is kept between jobs and closed
+  after 5 minutes without work. A kept session that fails is replaced once, at once. A
+  connection check (it follows every save) closes the session, which may use an old
+  password.
+- **Watcher**, one per account, with its own IMAP connection:
+  1. Log in, queue a sync (mail may have arrived while it was away).
+  2. IDLE on INBOX for up to 5 minutes. A change ends the IDLE at once; either way a Sync
+     job is queued and the worker woken. The 5-minute rhythm also syncs the other folders,
+     cheaply thanks to STATUS (below), and keeps NAT gateways from dropping the quiet
+     connection.
+  3. If the server lacks IDLE, log out and queue a sync every 2 minutes instead.
+  4. If the connection breaks, reconnect with backoff (5 s doubling to 5 min). A refused
+     login stops the watcher (retrying can get an account locked); saving the account
+     starts a new one.
+  5. Deleting the account drops the watcher's stop channel. A watcher blocked in IDLE
+     notices at the end of that IDLE.
+- **Notifier**. One thread receives new-mail notices over a channel and posts each to the
+  owner's ntfy topic with `ureq` (10 s timeout), so a slow ntfy server never holds up a
+  sync.
 
 Each account uses at most 2 IMAP connections, which keeps it under provider limits
 (Gmail allows 15 per account).
@@ -76,45 +83,83 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
 
 - Folders are tracked by `UIDVALIDITY`. If it changes, the local copy of that folder is
   dropped and synced again.
-- New messages: `UID FETCH <last_uid+1>:*` gets `FLAGS INTERNALDATE RFC822.SIZE
-  BODYSTRUCTURE` and the header. Then only the text parts are fetched, each with its own
-  MIME header (`BODY.PEEK[n.MIME]` + `BODY.PEEK[n]`). Joined together, these form a small
-  valid message that `mail-parser` decodes (transfer encoding and charset). Attachments
-  are never downloaded during sync.
-- Flag changes made on other devices: with CONDSTORE, `FETCH (FLAGS) (CHANGEDSINCE
-  <modseq>)`. Without it, all flags of the folder are fetched again on the 5-minute
-  cycle.
-- Deletions made elsewhere: compare `UID SEARCH ALL` with the local UIDs on the same cycle.
+- A sync pass (`sync.rs`) runs over every folder: INBOX first, then the others, with All
+  Mail, Junk and Trash last. Each folder records `synced_uid`: every message up to that
+  UID is stored.
+- New messages: `UID SEARCH UID <synced_uid+1>:*`, minus the UIDs already stored, newest
+  first. At most 2,000 per folder per pass, in batches of 100, so recent mail in every
+  folder appears before a long backfill ends; while a backlog remains the worker queues
+  another pass. Each batch fetches `UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE
+  BODY.PEEK[HEADER]`, then only the text parts (`BODY.PEEK[n]`, one command per part
+  layout). A MIME header rebuilt from BODYSTRUCTURE's type, charset and transfer encoding
+  lets `mail-parser` decode each part. Parts over 2 MiB and attachments are not
+  downloaded during sync.
+- A batch whose answer cannot be parsed is split until the bad message is isolated; that
+  message is skipped, so one malformed message cannot stall a folder.
+- Unchanged folders are skipped. Each pass first sends `STATUS (MESSAGES UIDNEXT
+  UIDVALIDITY UNSEEN [HIGHESTMODSEQ])`. If the answer equals the one stored before the
+  last complete sync, the folder is not opened. Without CONDSTORE, STATUS cannot reveal a
+  star or a reply mark, so such a folder is still checked every 15 minutes.
+- Flags changed and messages deleted elsewhere:
+  - With CONDSTORE (enabled with `ENABLE CONDSTORE` when offered), the pass fetches
+    `UID FETCH 1:<highest stored UID> (UID FLAGS) (CHANGEDSINCE <stored modseq>)` and
+    applies only those. CHANGEDSINCE does not report expunges, so when more messages are
+    stored than the folder can still hold (by EXAMINE's count), `UID SEARCH ALL` finds
+    which are gone. A full check every 6 hours catches the rare case the count hides.
+  - Without it, the pass fetches `UID FETCH 1:<highest stored UID> (UID FLAGS)` and
+    applies the differences; a stored UID missing from the answer was expunged.
+- New mail: unread messages stored in an inbox with a UID above the previous pass's
+  `synced_uid` are announced (not on the first sync, nor after a UIDVALIDITY reset). The
+  worker sends a `new_mail` live event to the owner's tabs and a notice to the notifier.
 - Gmail (`X-GM-EXT-1`): every label appears as a folder and All Mail holds everything,
-  so one message shows up in several folders. Message bodies are keyed by `X-GM-MSGID` and
-  stored once; folder membership is stored separately. Mail sent through Gmail's SMTP is
-  saved to Sent automatically, so rsmail does not APPEND it again.
+  so one message shows up in several folders. A message is stored once per account, keyed
+  by its Message-ID header (the `imap` crate does not expose `X-GM-MSGID`); folder
+  membership is stored separately, and a message already stored is linked, not downloaded
+  again. Mail sent through Gmail's SMTP is saved to Sent automatically, so rsmail does not
+  APPEND it again.
+- Folder roles come from SPECIAL-USE attributes; servers without them get roles from
+  common names ("Sent", "Spam", ...) at the top level or under INBOX. Folder names are
+  decoded from modified UTF-7 for display.
 - Local changes are optimistic. SQLite is updated and a live event is sent at once, then
-  the job runs. If the job fails, the change is reverted and the browser gets an error
-  event.
+  the job runs.
+- Writes. rsmail keeps every folder it opens read-only (EXAMINE), because the STATUS
+  check CLOSEs the open folder first, and CLOSE on a read-write folder expunges: it would
+  delete messages another client marked `\Deleted` but kept. A write (`SetSeen` for now)
+  SELECTs the folder, sends `UID STORE <uid> +FLAGS.SILENT (\Seen)` (or `-FLAGS`), and
+  EXAMINEs it again at once, which switches back without expunging. Marking a message
+  read changes every folder that holds it. A waiting job for the opposite state is
+  dropped when a new one is queued, so the latest click wins. If the write fails, the
+  folder's stored STATUS and flag-check time are cleared and a sync is queued: the full
+  flag check that follows puts the local copy back in line with the server.
 
 ### Data model (SQLite, WAL mode)
 
 ```
 users           (id, username UNIQUE)                         -- from Remote-User
-user_settings   (user_id, ntfy_url, ntfy_token_enc, ntfy_detail, theme)
+user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
+                 time_format, layout, min_font_px, mark_read_delay, body_format,
+                 remote_images, quote_levels)          -- one row, for all accounts
+trusted_senders (user_id, pattern)                     -- address or domain, lowercase
 accounts        (id, user_id, label, email, display_name, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
                  capabilities, last_error)
-folders         (id, account_id, name, delimiter, special_use, uidvalidity, uidnext,
-                 highest_modseq, total, unread)
-bodies          (id, account_id, gm_msgid NULL, message_id_hdr, subject, from_addr,
-                 to_addrs, cc_addrs, date, snippet, text_body, html_body_clean,
+folders         (id, account_id, name, display_name, depth, position, role,
+                 uid_validity, synced_uid, total, unread, highest_modseq,
+                 server_status, flags_checked_at)
+messages        (id, account_id, message_id, date, subject, from_name, from_addr,
+                 to_addrs, cc_addrs, snippet, text_body, html_body (cleaned),
                  has_attachments, size)
-folder_messages (folder_id, uid, body_id, flags)              -- PK (folder_id, uid)
-attachments     (body_id, part_id, filename, mime_type, size, cache_path NULL)
-bodies_fts      FTS5 over (subject, from_addr, to_addrs, text_body), external content
+folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
+attachments     (message_id, section, filename, mime_type, size)
+messages_fts    FTS5 over (subject, sender, recipients, body), contentless, kept in step
+                by triggers on messages
 jobs            (id, account_id, payload)    -- deleted once run; results go to their rows
 drafts          (id, account_id, payload_json, updated_at)
 ```
 
-- Message lists use keyset pagination on `(date, body_id)`, 100 rows per page, with an
-  index on `folder_messages(folder_id, ...)` joined to `bodies(date)`.
+- Message lists use keyset pagination on `(date, message_id)`, 100 rows per page, walking
+  the index `folder_messages(folder_id, date DESC, message_id DESC)`.
+- A message no folder holds any more is deleted with its attachments and index entry.
 - HTML is cleaned once, when the message is stored (`ammonia`), and served many times.
 - Downloaded attachments live in `/data/attachments/<sha256>` with a size cap. When the
   cap is reached, the least recently used files are pruned.
@@ -132,11 +177,23 @@ drafts          (id, account_id, payload_json, updated_at)
   `RSMAIL_SECRET_KEY` from `.env`. Each value gets a random nonce, and the row id is
   used as associated data, so a ciphertext copied to another row won't decrypt. In
   memory they are held in `secrecy` types and never logged.
-- **Showing mail.** Message HTML is served from its own endpoint into an
-  `<iframe sandbox>` (no scripts, no same-origin). A Content-Security-Policy header blocks
-  remote images by default (`img-src 'self' data:`). The "load images" button reloads the
-  frame with `img-src https:`. Inline `cid:` images are rewritten to rsmail's own
-  attachment URLs.
+- **Showing mail.** Message HTML is cleaned by `ammonia` when stored and served from its
+  own endpoint (`/api/messages/{id}/body`) into an `<iframe sandbox>` (no scripts, no
+  same-origin). The response's Content-Security-Policy repeats the sandbox, allows no
+  scripts or requests, and blocks remote images by default (`img-src data:`). The "Show
+  images" button reloads the frame with `img-src https: http: data:`; so does the
+  "Always load" setting, and a sender on the user's trusted list (an address, or a domain
+  and its subdomains). Inline `cid:` images are not shown yet; they need attachment
+  download (milestone 4).
+- **Preparing a body** (`display.rs`). Each time a body is served it is adjusted for the
+  reader, so a changed setting applies to stored mail at once. The stored HTML is the
+  cleaner's html5ever serialization, where a `<` outside a quoted value always starts a
+  tag, so a small scanner suffices. *Smallest text*: `font-size` and `font` declarations
+  in pixels, points or the `small` keywords, in `style` attributes and `<style>` blocks,
+  are raised to the minimum; `<font size>` and the page's base size get a CSS floor.
+  Sizes under 4 px are left alone, since templates use them to hide a preview snippet.
+  Relative sizes (`em`, `%`) are kept. *Quotes*: a `<blockquote>` deeper than the setting
+  is wrapped in `<details>` ("Quoted text"), which opens without script.
 - **ntfy privacy.** Each user picks what a push shows: the sender and subject, or only
   "N new messages in <account>".
 
@@ -150,19 +207,52 @@ Fonts and are chosen in the UI milestone.
   account switcher, modelled on SnappyMail. The button shows the active account's label.
   Its menu lists every account (a check on the active one, and an unread count on each,
   which SnappyMail can't show because it doesn't sync in the background), then
-  *Add account* and *Settings*, then *Log out* (`RSMAIL_LOGOUT_URL`, Authelia's logout).
+  *Add account*, *Account settings* and *Settings*. There is no *Log out* yet:
+  Authelia owns the session, so signing out happens on Authelia's portal.
   Switching accounts is instant because everything is local.
-- **Body.** Three panes: folders with unread counts, the message list, and the reader. On
-  narrow screens only one pane shows at a time.
+- **Body.** Three panes: folders with unread counts, the message list, and the reader. The
+  reader can also sit below the list, or be off (it replaces the list, with a Back
+  button). On narrow screens only one pane shows at a time, whatever the setting.
+- **Reader.** A *Mark read*/*Mark unread* button (`PUT /api/messages/{id}/seen`); an
+  open unread message is marked read after the configured delay. For HTML with blocked
+  images: *Show images* and *Always from this sender*
+  (`POST /api/settings/trusted-senders`). A plain-text body collapses quoted lines (`>`)
+  deeper than the setting, like HTML quotes.
+- **Settings** (account menu; `GET`/`PUT /api/settings`). One page for all accounts, saved
+  on the server so it follows the user to every browser:
+  - General: time format (browser, 12-hour, 24-hour), reading pane (right, below, off),
+    smallest text in messages.
+  - Reading: mark read after N seconds or never (default 1 s), HTML or plain text when a
+    message has both, quote levels shown before the rest collapses, remote images (ask
+    or always), and the trusted senders.
+  - Notifications: see below.
+  SnappyMail settings rsmail does not need: a check-mail interval (mail arrives through
+  IDLE), messages per page (the list scrolls), threads (not in v1), language (English
+  only) and the editor (Markdown only). Identity belongs to each account, with compose.
+- **Sync state.** Shown on the folder pane's refresh button, never as a line of text: it
+  spins while checking, turns red with a dot after a failure, and its tooltip gives the last
+  check time or the error. Status changes never move the page's content.
 - **Compose.** To/Cc/Bcc, Subject, and a Markdown textarea with `spellcheck="true"`. A
   preview is rendered by Rust (`POST /api/markdown`, debounced). Replies quote the
   original's text as a Markdown blockquote. Attachments are uploaded one at a time as raw
   bodies (`POST /api/uploads`, filename in a header), so no multipart parsing is needed.
   Drafts autosave locally and to the account's Drafts folder.
-- **Live updates.** `GET /api/live` is a WebSocket carrying JSON events: `account_status`
-  (milestone 1), later `new_mail`, `counts`, `message_changed`, `attachment_ready`,
-  `job_failed`, `sync_progress`. When the tab is hidden, `new_mail` also shows a browser
-  notification. A ping every 30 s keeps idle proxies from closing it.
+- **Live updates.** `GET /api/live` is a WebSocket carrying JSON events: `account_status`,
+  `sync_started`, `sync_finished` (with an error, if any), `mailbox_changed` (a folder's
+  messages or counts changed; the page reloads them, and the account menu's unread
+  counts, after a short pause), `new_mail` (account, inbox, and each new message's id,
+  sender and subject) and `ntfy_result` (the outcome of a test push). Later:
+  `message_changed`, `attachment_ready`, `job_failed`. A ping every 30 s keeps idle
+  proxies from closing it.
+- **Notifications.** The Settings page's Notifications section holds both kinds:
+  - Browser: permission is asked for on a click, and each device can turn it off
+    (localStorage). A tab shows `new_mail` only while rsmail is not in front. The
+    notification is tagged per account, so several open tabs replace rather than stack
+    theirs. Clicking it focuses the tab and opens the message.
+  - ntfy (`GET`/`PUT /api/settings`, `POST /api/settings/ntfy-test`): server URL, topic,
+    optional access token (encrypted, never sent back) and the detail level. A push
+    names the sender and subject of one message, lists up to five of several, or with
+    "count" says only how many arrived. Tapping it opens `RSMAIL_PUBLIC_URL`.
 - **Attachments.** Clicking one queues a fetch job (`202 Accepted`). The
   `attachment_ready` event then triggers the download from the local cache.
 
@@ -171,20 +261,37 @@ streamed bodies in 8 KB chunks, which would delay events. WebSocket frames are f
 as soon as they are sent. On nginx the proxy needs the usual `Upgrade` headers (Caddy and
 Traefik need no change). Each open tab holds one thread, which is fine at this scale.
 
-## Configuration (`.env`)
+## Configuration
 
-| Variable | Purpose |
-|---|---|
-| `RSMAIL_SECRET_KEY` | 32-byte key, base64. Encrypts mail passwords and ntfy tokens. |
-| `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. |
-| `RSMAIL_BIND` | Listen address, default `0.0.0.0:8080`. |
-| `RSMAIL_TRUSTED_PROXIES` | CIDRs allowed to send `Remote-User`, such as the proxy network. |
-| `RSMAIL_PUBLIC_URL` | External URL. Used for the Origin check and in ntfy click links. |
-| `RSMAIL_LOGOUT_URL` | Authelia logout URL. |
-| `RSMAIL_DEV_USER` | Debug builds only: user assumed when `Remote-User` is absent, for local trials. |
+Every setting is a command-line flag that falls back to an environment variable (from the
+container, or `.env` for local runs) and then to its default: flag, then variable, then
+default (clap with `derive` and `env`). A variable set to an empty value counts as unset,
+so an unset `${NAME}` in a compose file falls back to the default. `rsmail --help` lists
+everything, with the values the variables currently give.
 
-Per-user settings (ntfy URL, topic, token and detail level) are stored in the database and
-edited on the Settings page.
+| Flag | Variable | Purpose |
+|---|---|---|
+| (none) | `RSMAIL_SECRET_KEY` | 32-byte key, base64. Encrypts mail passwords and ntfy tokens. Deliberately not a flag: arguments show in `ps` and `docker inspect`. |
+| `-k, --key-file` | `RSMAIL_SECRET_KEY_FILE` | File holding the key in base64 (a Docker secret). Wins over `RSMAIL_SECRET_KEY`. |
+| `--db` | `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. |
+| `-a, --address` | `RSMAIL_ADDRESS` | Listen address, default `0.0.0.0`. |
+| `-p, --port` | `RSMAIL_PORT` | Listen port, default `8080`. |
+| `--trusted-proxies` | `RSMAIL_TRUSTED_PROXIES` | Required. Comma-separated addresses or CIDRs allowed to connect and send `Remote-User`, such as the proxy network. |
+| `--public-url` | `RSMAIL_PUBLIC_URL` | Required. External URL. Used for the Origin check and in ntfy click links. |
+| `--dev-user` | `RSMAIL_DEV_USER` | Debug builds only (hidden and ignored in release builds): user assumed when `Remote-User` is absent, for local trials. |
+
+So a container needs only the key (or key file), the trusted proxies and the public URL;
+the database path and the listening address have container defaults.
+
+Without a proxy in front (local trials), the browser's address must equal
+`RSMAIL_PUBLIC_URL` and its computer must be in `RSMAIL_TRUSTED_PROXIES`. The page shows a
+warning when it is opened at another address, the server logs refused Origins, and at
+startup it logs the address to open (and warns when a local public URL's port differs
+from the listening port). rsmail binds its port before it resumes jobs and starts
+watchers, so a second copy that cannot listen touches nothing.
+
+Per-user settings (display and reading preferences, trusted senders, and ntfy) are stored
+in the database and edited on the Settings page.
 
 ## Crates
 
@@ -193,13 +300,15 @@ edited on the Settings page.
 `aws-lc-rs` and `webpki-roots` (one TLS stack for IMAP and SMTP, with post-quantum key
 exchange), `mail-parser` (MIME), `lettre` with the sync SMTP transport, `ammonia` (HTML
 cleaning), `pulldown-cmark` (Markdown), `chacha20poly1305` (secrets), `secrecy`, `ureq`
-(ntfy), `ipnet` (proxy CIDRs), `serde`/`serde_json`, `thiserror`/`anyhow`, `tracing`,
+(ntfy), `ipnet` (proxy CIDRs), `clap` with `derive` and `env` (flags with variable
+fallbacks), `serde`/`serde_json`, `thiserror`/`anyhow`, `tracing`,
 `dotenvy`. The event bus uses std `mpsc` channels.
 
 `imap` is still a prerelease (`3.0.0-alpha.15`), and a prerelease must be pinned exactly,
 which is an exception to the no-patch-version rule. All IMAP use goes through our own
-`MailServer` trait. That keeps a later swap small and lets tests use an in-memory mock
-server.
+`MailStore` trait (opened by a `MailConnector`). That keeps a later swap small and lets
+tests use an in-memory fake server; the IMAP implementation itself is tested against a
+scripted session.
 
 ## Deployment
 
@@ -213,13 +322,19 @@ auth to every route.
 1. **Foundation (done).** Config, schema and migrations, forward auth with proxy and Origin
    checks, secret encryption, account create/edit/delete with a connection test, and the
    UI shell with the account switcher.
-2. **Read.** Initial sync of folders, headers and text bodies; the FTS index; the message
-   list; the reader with cleaned HTML and the image toggle.
-3. **Live.** IDLE and polling loops, unread counts, browser notifications, ntfy.
-4. **Actions.** Job queue, read/unread and flags, move, delete, attachment download.
+2. **Read (done).** Sync of folders, headers and text bodies; the FTS index; the message
+   list; the reader with cleaned HTML and the image toggle; a refresh button. Accounts
+   sync at startup, after they are saved, and on refresh.
+3. **Live (built, in testing).** Watcher threads (IDLE, or polling), STATUS skipping and
+   CONDSTORE, kept worker sessions, inbox unread counts in the account menu, browser
+   notifications, and ntfy pushes with a settings dialog and a test button.
+4. **Actions.** Settings for all accounts and read/unread (built, in testing); flags,
+   move, delete, attachment download.
 5. **Write.** Compose with Markdown preview, reply/forward, attachment upload, SMTP send,
-   Sent handling, drafts.
-6. **Ship.** Search UI, Dockerfile, a sample compose file with Authelia labels.
+   Sent handling, drafts. Registering rsmail as the browser's `mailto:` handler
+   (`navigator.registerProtocolHandler`), a button on the Settings page.
+6. **Ship.** Search UI, Dockerfile, a sample compose file with Authelia labels. Possibly a
+   *Log out* menu item that links to Authelia's logout page (an optional `--logout-url`).
 
 ## Risks
 
@@ -228,5 +343,8 @@ auth to every route.
 - **First sync.** A large mailbox takes a while to sync for the first time. Syncing newest
   first makes it usable early, and fetching only text keeps it well under Gmail's daily
   IMAP download cap.
-- **Provider quirks.** IDLE and CONDSTORE support vary (Hushmail is unverified), so every
-  extension is optional and has a fallback.
+- **Provider quirks.** IDLE and CONDSTORE support vary, so every extension is optional and
+  has a fallback. Hushmail has both (verified: two hours of IDLE without a drop, new mail
+  stored about a second after the server announced it). Other clients there mark a
+  message `\Deleted` before expunging it; rsmail keeps showing such a message until the
+  expunge (milestone 4 may hide it).

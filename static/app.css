@@ -32,6 +32,10 @@
   --rs-accent-soft: #fbe6da;
   --rs-ok: #2b8a3e;
   --rs-bad: #c92a2a;
+  --rs-sidebar: #efece5;
+  --rs-text: #23252b;
+  --rs-avatar-lightness: 88%;
+  --rs-avatar-ink: 30%;
 }
 
 :root[data-theme="dark"] {
@@ -57,6 +61,10 @@
   --rs-accent-soft: #3a2416;
   --rs-ok: #51cf66;
   --rs-bad: #ff8787;
+  --rs-sidebar: #16171c;
+  --rs-text: #e8e6e1;
+  --rs-avatar-lightness: 28%;
+  --rs-avatar-ink: 85%;
 }
 
 h1,
@@ -88,9 +96,13 @@ h3 {
   position: sticky;
   top: 0;
   z-index: 10;
+  /* Pico pads `body > header`; the mail view needs the height. */
+  padding-block: 0;
   background: var(--rs-topbar);
   border-bottom: 1px solid var(--pico-muted-border-color);
   backdrop-filter: blur(10px);
+  --pico-nav-element-spacing-vertical: 0.45rem;
+  --pico-form-element-spacing-vertical: 0.45rem;
 }
 
 .brand {
@@ -129,6 +141,16 @@ h3 {
   display: none;
 }
 
+/* Shown when the page is opened at another address than RSMAIL_PUBLIC_URL. */
+.origin-warning {
+  flex: none;
+  margin: 0;
+  padding: 0.6rem 1.25rem;
+  background: var(--rs-accent-soft);
+  color: var(--rs-bad);
+  font-size: 0.9rem;
+}
+
 /* Account switcher */
 
 .account-switcher > summary {
@@ -162,6 +184,18 @@ h3 {
 
 .account-item.active .icon {
   color: var(--pico-primary);
+}
+
+.account-unread {
+  min-width: 1.4rem;
+  padding: 0 0.4rem;
+  border-radius: 999px;
+  background: var(--rs-accent-soft);
+  color: var(--pico-primary);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.4rem;
+  text-align: center;
 }
 
 .account-switcher .menu-separator {
@@ -221,15 +255,34 @@ h3 {
   color: var(--rs-bad);
 }
 
-/* Page content */
+/* Page layout: the top bar, then the content filling the rest of the window. Panes
+   scroll on their own, so the page itself never does. */
 
-.account-card {
-  max-width: 40rem;
-  margin: 3rem auto;
+html,
+body {
+  height: 100%;
 }
 
-.account-card h1 {
-  margin-bottom: 0.25rem;
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  flex: none;
+}
+
+#content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* Pico pads `body > main` too. */
+  padding: 0;
+}
+
+.page-error {
+  max-width: 40rem;
+  margin: 3rem auto;
 }
 
 .muted {
@@ -254,15 +307,18 @@ h3 {
 
 /* Account dialog */
 
-#account-dialog {
+#account-dialog,
+#settings-dialog {
   --pico-form-element-spacing-vertical: 0.6rem;
 }
 
-#account-dialog article {
+#account-dialog article,
+#settings-dialog article {
   width: min(38rem, 100%);
 }
 
 .field-pair,
+.field-grid,
 .server-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -281,7 +337,8 @@ h3 {
 }
 
 @media (max-width: 576px) {
-  .field-pair {
+  .field-pair,
+  .field-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 0;
   }
@@ -291,13 +348,15 @@ h3 {
   color: var(--rs-bad);
 }
 
-#account-dialog footer {
+#account-dialog footer,
+#settings-dialog footer {
   display: flex;
   gap: 0.75rem;
   justify-content: flex-end;
 }
 
-#account-dialog footer button {
+#account-dialog footer button,
+#settings-dialog footer button {
   margin: 0;
 }
 
@@ -306,4 +365,553 @@ h3 {
   margin-right: auto;
   --pico-color: var(--rs-bad);
   --pico-border-color: var(--rs-bad);
+}
+
+/* Notification settings */
+
+#settings-dialog h3 {
+  margin: 1.25rem 0 0.6rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--pico-muted-border-color);
+  font-size: 1.05rem;
+}
+
+#settings-dialog form > h3:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+#settings-dialog h4 {
+  margin: 0.5rem 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+#settings-dialog h4 + p {
+  margin-bottom: 0.75rem;
+}
+
+#settings-dialog header p {
+  margin: 0.3rem 0 0;
+  font-size: 0.85rem;
+}
+
+#settings-dialog textarea {
+  margin-bottom: 0.25rem;
+  font-family: var(--pico-font-family-monospace);
+  font-size: 0.85rem;
+}
+
+#settings-dialog small {
+  display: block;
+  margin-bottom: 1rem;
+}
+
+#settings-dialog .desktop-controls {
+  margin-bottom: 1.25rem;
+}
+
+#settings-dialog .desktop-controls button {
+  width: auto;
+}
+
+#settings-status:empty {
+  display: none;
+}
+
+/* The test button is set apart on the left, like Delete in the account dialog. */
+#settings-dialog #ntfy-test {
+  margin-right: auto;
+}
+
+@media (max-width: 576px) {
+  #account-dialog footer,
+  #settings-dialog footer {
+    flex-wrap: wrap;
+  }
+}
+
+/* Mail view: folders, message list, reader */
+
+.mail {
+  display: grid;
+  grid-template-columns: 15rem minmax(20rem, 27rem) minmax(0, 1fr);
+  height: 100%;
+}
+
+.pane {
+  min-height: 0;
+  overflow-y: auto;
+  border-right: 1px solid var(--pico-muted-border-color);
+}
+
+.pane-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3.4rem;
+  padding: 0.5rem 0.75rem 0.5rem 1rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+  background: inherit;
+}
+
+.pane-head h2 {
+  flex: 1;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.05rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-head .icon-button {
+  margin: 0;
+}
+
+.narrow-only {
+  display: none;
+}
+
+/* Folders */
+
+.folders-pane {
+  background: var(--rs-sidebar);
+}
+
+/* Read by screen readers, never shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A failed sync: red, plus a dot so it does not rely on color alone. */
+.icon-button[data-state="failed"] {
+  position: relative;
+  color: var(--rs-bad);
+}
+
+.icon-button[data-state="failed"]::after {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--rs-bad);
+  content: "";
+}
+
+.spinning .icon {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning .icon {
+    animation: none;
+  }
+}
+
+.folder-list {
+  margin: 0;
+  padding: 0.5rem;
+}
+
+.folder-list li {
+  margin: 0;
+  list-style: none;
+}
+
+.folder-placeholder {
+  padding: 0.4rem 0.6rem;
+  font-size: 0.9rem;
+}
+
+.folder-link {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.38rem 0.6rem;
+  /* --depth is set per folder by app.js. */
+  padding-left: calc(0.6rem + var(--depth, 0) * 1rem);
+  border-radius: 0.5rem;
+  /* Not --pico-color: Pico sets that to the accent colour on every link. */
+  color: var(--rs-text);
+  font-size: 0.93rem;
+  text-decoration: none;
+}
+
+.folder-link:hover {
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--rs-text);
+}
+
+.folder-link .icon {
+  color: var(--pico-muted-color);
+}
+
+.folder-link[aria-current="true"] {
+  background: var(--rs-accent-soft);
+  color: var(--pico-primary);
+  font-weight: 600;
+}
+
+.folder-link[aria-current="true"] .icon {
+  color: var(--pico-primary);
+}
+
+.folder-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-count {
+  color: var(--pico-primary);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+/* Message list */
+
+.list-pane {
+  background: var(--pico-card-background-color);
+}
+
+.new-mail {
+  width: auto;
+  margin: 0;
+  padding: 0.2rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.list-placeholder {
+  padding: 2rem 1.25rem;
+  text-align: center;
+}
+
+.message-row {
+  position: relative;
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.7rem 1rem 0.7rem 1.4rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+  color: var(--rs-text);
+  font-size: 0.92rem;
+  text-decoration: none;
+}
+
+.message-row:hover {
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--rs-text);
+}
+
+.message-row.selected {
+  background: var(--rs-accent-soft);
+}
+
+.message-row.unread::before {
+  position: absolute;
+  top: 1.1rem;
+  left: 0.55rem;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--pico-primary);
+  content: "";
+}
+
+.message-row.unread .row-sender,
+.message-row.unread .row-subject {
+  font-weight: 650;
+}
+
+.row-top {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.row-top .icon {
+  align-self: center;
+  width: 0.95em;
+  height: 0.95em;
+  color: var(--pico-muted-color);
+}
+
+.row-flag .icon {
+  color: #e8a317;
+  fill: currentColor;
+}
+
+.row-sender,
+.row-subject,
+.row-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-sender {
+  flex: 1;
+}
+
+.row-date {
+  color: var(--pico-muted-color);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.row-snippet {
+  color: var(--pico-muted-color);
+  font-size: 0.85rem;
+}
+
+.list-sentinel {
+  height: 1px;
+}
+
+/* Reader */
+
+.reader-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: 0;
+}
+
+.reader-empty {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: 0.75rem;
+  padding: 2rem;
+}
+
+.reader-empty .icon {
+  width: 2.5rem;
+  height: 2.5rem;
+  stroke-width: 1.5;
+}
+
+.reader-head {
+  flex: none;
+  max-height: 45%;
+  overflow-y: auto;
+  padding: 1.1rem 1.5rem 1rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+}
+
+.reader-head h2 {
+  margin-bottom: 0.8rem;
+  font-size: 1.35rem;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.reader-meta {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.8rem;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+.reader-meta time {
+  max-width: 9rem;
+  font-size: 0.8rem;
+  text-align: right;
+}
+
+.reader-sender {
+  overflow-wrap: break-word;
+}
+
+.reader-recipients {
+  font-size: 0.82rem;
+}
+
+.avatar {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  place-items: center;
+  border-radius: 50%;
+  /* --hue is set per sender by app.js. */
+  background: hsl(var(--hue, 20) 55% var(--rs-avatar-lightness));
+  color: hsl(var(--hue, 20) 50% var(--rs-avatar-ink));
+  font-family: var(--rs-font-display);
+  font-weight: 700;
+}
+
+.reader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
+}
+
+.reader-actions .form-error {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.reader-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: auto;
+  margin: 0;
+  padding: 0.3rem 0.8rem;
+  font-size: 0.85rem;
+}
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.8rem 0 0;
+  padding: 0;
+}
+
+.attachments li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 999px;
+  font-size: 0.82rem;
+  list-style: none;
+}
+
+/* Mail HTML is designed for white paper, so it gets a white sheet in both themes. */
+.mail-frame {
+  flex: 1;
+  width: calc(100% - 1.5rem);
+  margin: 0.75rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 0.6rem;
+  background: #fff;
+}
+
+.text-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 1.25rem 1.5rem;
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.text-quote {
+  margin: 0.25rem 0;
+  color: var(--pico-muted-color);
+}
+
+.text-quote > summary {
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.folder-error {
+  padding: 0.75rem 1rem;
+  font-size: 0.85rem;
+  list-style: none;
+}
+
+.back-button {
+  gap: 0.4rem;
+  margin: 0 0 0.6rem -0.45rem;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 1200px) {
+  .mail {
+    grid-template-columns: 13rem minmax(18rem, 22rem) minmax(0, 1fr);
+  }
+}
+
+/* Reading pane below the list, or off (the reader replaces the list, with a Back button).
+   Wide screens only: narrow screens always show one pane at a time (below). */
+@media (min-width: 901px) {
+  .mail[data-layout="below"],
+  .mail[data-layout="off"] {
+    grid-template-columns: 15rem minmax(0, 1fr);
+  }
+
+  .mail[data-layout="below"] {
+    grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
+  }
+
+  .mail[data-layout="below"] > .folders-pane {
+    grid-row: 1 / 3;
+  }
+
+  .mail[data-layout="below"] > .list-pane {
+    border-right: 0;
+    border-bottom: 1px solid var(--pico-muted-border-color);
+  }
+
+  .mail[data-layout="below"] > .reader-pane {
+    grid-column: 2;
+  }
+
+  .mail[data-layout="off"] > .list-pane,
+  .mail[data-layout="off"] > .reader-pane {
+    grid-row: 1;
+    grid-column: 2;
+    border-right: 0;
+  }
+
+  .mail[data-layout="off"][data-view="reader"] > .list-pane,
+  .mail[data-layout="off"]:not([data-view="reader"]) > .reader-pane {
+    display: none;
+  }
+
+  .mail[data-layout="off"] .back-button {
+    display: inline-flex;
+  }
+}
+
+/* Narrow screens show one pane at a time; app.js switches between them. */
+@media (max-width: 900px) {
+  .mail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mail > .pane {
+    display: none;
+    border-right: 0;
+  }
+
+  .mail[data-view="folders"] > .folders-pane,
+  .mail[data-view="list"] > .list-pane {
+    display: block;
+  }
+
+  .mail[data-view="reader"] > .reader-pane {
+    display: flex;
+  }
+
+  .narrow-only {
+    display: inline-flex;
+  }
 }

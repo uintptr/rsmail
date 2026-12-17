@@ -6,16 +6,22 @@ description = "Self-hosted webmail with background sync"
 
 [dependencies]
 # Application-level error handling in main and worker threads.
+# Cleans message HTML before it is stored and shown.
+ammonia = "4.2"
 anyhow = "1.0"
 # Decodes RSMAIL_SECRET_KEY.
 base64 = "0.22"
 # Encrypts stored mail passwords (XChaCha20-Poly1305).
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+# Command-line flags, each falling back to an environment variable.
+clap = { version = "4.6", features = ["derive", "env"] }
 # Loads .env at startup.
 dotenvy = "0.15"
 # Blocking IMAP client. Prerelease, so it must be pinned exactly. TLS features are off:
 # rsmail hands it a rustls 0.23 stream so there is a single TLS stack, shared with lettre.
 imap = { version = "=3.0.0-alpha.15", default-features = false }
+# BODYSTRUCTURE and section types; imap uses them but does not re-export them.
+imap-proto = "0.16"
 # CIDR matching for RSMAIL_TRUSTED_PROXIES.
 ipnet = "2.12"
 # Blocking SMTP client with rustls (aws-lc-rs) and bundled root certificates.
@@ -25,6 +31,8 @@ lettre = { version = "0.11", default-features = false, features = [
     "aws-lc-rs",
     "webpki-roots",
 ] }
+# Decodes headers and text parts of fetched messages (charsets, transfer encodings).
+mail-parser = { version = "1.0", features = ["full_encoding"] }
 # Connection pool for request threads.
 r2d2 = "0.8"
 # Must match the rusqlite version below.
@@ -43,5 +51,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Blocking HTTP client for ntfy pushes, on the same rustls and aws-lc-rs as IMAP and SMTP.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Mozilla root certificates, so the runtime image needs no CA bundle.
 webpki-roots = "1.0"

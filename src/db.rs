@@ -9,14 +9,15 @@ use anyhow::Context;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Pool of SQLite connections shared by request threads and workers.
 pub type Pool = r2d2::Pool<SqliteConnectionManager>;
 
 /// Schema migrations, applied in order. `PRAGMA user_version` stores how many have run, so a
 /// released migration must never be edited: append a new one instead.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE users (
     id       INTEGER PRIMARY KEY,
     username TEXT NOT NULL UNIQUE
@@ -47,14 +48,148 @@ CREATE TABLE jobs (
     payload    TEXT NOT NULL
 ) STRICT;
 CREATE INDEX jobs_by_account ON jobs (account_id, id);
-"#];
+"#,
+    r#"
+-- IMAP folders as last seen on the server.
+CREATE TABLE folders (
+    id           INTEGER PRIMARY KEY,
+    account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- Name as the server spells it (modified UTF-7), used in IMAP commands.
+    name         TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    depth        INTEGER NOT NULL,
+    -- Display order: special folders first, then the others as a tree.
+    position     INTEGER NOT NULL,
+    -- inbox, drafts, sent, archive, all, flagged, junk or trash; NULL for other folders.
+    role         TEXT,
+    uid_validity INTEGER,
+    -- Every message with a UID up to this one has been stored.
+    synced_uid   INTEGER NOT NULL DEFAULT 0,
+    total        INTEGER NOT NULL DEFAULT 0,
+    unread       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, name)
+) STRICT;
+
+-- One row per distinct message of an account. A message in several folders (Gmail labels,
+-- copies) is stored once, matched by its Message-ID header.
+CREATE TABLE messages (
+    id              INTEGER PRIMARY KEY,
+    account_id      INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    message_id      TEXT,
+    date            INTEGER NOT NULL,
+    subject         TEXT NOT NULL,
+    from_name       TEXT NOT NULL,
+    from_addr       TEXT NOT NULL,
+    to_addrs        TEXT NOT NULL,
+    cc_addrs        TEXT NOT NULL,
+    snippet         TEXT NOT NULL,
+    text_body       TEXT,
+    -- Already cleaned by ammonia.
+    html_body       TEXT,
+    has_attachments INTEGER NOT NULL,
+    size            INTEGER NOT NULL
+) STRICT;
+CREATE INDEX messages_by_message_id ON messages (account_id, message_id);
+
+-- Which messages each folder holds, under which UID, with which flags.
+CREATE TABLE folder_messages (
+    folder_id  INTEGER NOT NULL REFERENCES folders (id) ON DELETE CASCADE,
+    uid        INTEGER NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    -- Copy of messages.date so the list index alone gives the sort order.
+    date       INTEGER NOT NULL,
+    -- Bit set: 1 seen, 2 flagged, 4 answered, 8 draft.
+    flags      INTEGER NOT NULL,
+    PRIMARY KEY (folder_id, uid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX folder_messages_by_date ON folder_messages (folder_id, date DESC, message_id DESC);
+CREATE INDEX folder_messages_by_message ON folder_messages (message_id);
+
+-- Attachment metadata; the content is downloaded on demand.
+CREATE TABLE attachments (
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    -- IMAP section of the part, e.g. "2" or "1.3", or "TEXT" for a single-part message.
+    section    TEXT NOT NULL,
+    filename   TEXT,
+    mime_type  TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    PRIMARY KEY (message_id, section)
+) STRICT, WITHOUT ROWID;
+
+-- Full-text index. Contentless: it stores only the index, not a second copy of the text.
+CREATE VIRTUAL TABLE messages_fts USING fts5 (
+    subject, sender, recipients, body,
+    content = '', contentless_delete = 1
+);
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, subject, sender, recipients, body)
+    VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr,
+            new.to_addrs || ' ' || new.cc_addrs, coalesce(new.text_body, ''));
+END;
+CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.id;
+END;
+"#,
+    r#"
+-- The server's HIGHESTMODSEQ after the last sync (CONDSTORE servers only): flags that
+-- changed since then can be fetched alone.
+ALTER TABLE folders ADD COLUMN highest_modseq INTEGER;
+-- The server's STATUS answer before the last complete sync. While STATUS still gives the
+-- same answer the folder is skipped.
+ALTER TABLE folders ADD COLUMN server_status TEXT;
+-- When every stored message's flags were last compared with the server (Unix seconds).
+-- Without CONDSTORE, STATUS cannot reveal a starred or answered message, so an
+-- unchanged folder is still rechecked now and then.
+ALTER TABLE folders ADD COLUMN flags_checked_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE user_settings (
+    user_id        INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    ntfy_url       TEXT,
+    ntfy_topic     TEXT,
+    -- Access token, encrypted like account passwords.
+    ntfy_token_enc BLOB,
+    -- 'full' shows sender and subject in the push; 'count' only how many arrived.
+    ntfy_detail    TEXT NOT NULL DEFAULT 'full' CHECK (ntfy_detail IN ('full', 'count'))
+) STRICT;
+"#,
+    r#"
+-- Display and reading preferences, shared by all of a user's accounts. A user without a
+-- row gets the same defaults from the code.
+-- Times: 'auto' follows the browser's locale.
+ALTER TABLE user_settings ADD COLUMN time_format TEXT NOT NULL DEFAULT 'auto'
+    CHECK (time_format IN ('auto', '12', '24'));
+-- Where the reader sits: beside the list, below it, or instead of it.
+ALTER TABLE user_settings ADD COLUMN layout TEXT NOT NULL DEFAULT 'right'
+    CHECK (layout IN ('right', 'below', 'off'));
+-- Smallest text size in message bodies, in CSS pixels; NULL keeps the sender's sizes.
+ALTER TABLE user_settings ADD COLUMN min_font_px INTEGER;
+-- Seconds a message stays open before it is marked read; NULL never marks it.
+ALTER TABLE user_settings ADD COLUMN mark_read_delay INTEGER DEFAULT 1;
+-- Which part to show when a message has both.
+ALTER TABLE user_settings ADD COLUMN body_format TEXT NOT NULL DEFAULT 'html'
+    CHECK (body_format IN ('html', 'text'));
+-- 'ask' blocks remote images until asked, except from trusted senders.
+ALTER TABLE user_settings ADD COLUMN remote_images TEXT NOT NULL DEFAULT 'ask'
+    CHECK (remote_images IN ('ask', 'always'));
+-- Quotes nested deeper than this are collapsed; NULL shows every level.
+ALTER TABLE user_settings ADD COLUMN quote_levels INTEGER;
+
+-- Senders whose remote images always load: an address, or a domain (which also covers
+-- its subdomains). Stored lowercase.
+CREATE TABLE trusted_senders (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    pattern TEXT NOT NULL,
+    PRIMARY KEY (user_id, pattern)
+) STRICT, WITHOUT ROWID;
+"#,
+];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
 /// `AccountId` is expected, which a bare `i64` would allow.
 macro_rules! row_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         // Serialized as the bare number, not as a one-field struct.
         #[serde(transparent)]
         pub struct $name(i64);
@@ -71,6 +206,14 @@ macro_rules! row_id {
         impl From<$name> for i64 {
             fn from(id: $name) -> i64 {
                 id.0
+            }
+        }
+
+        // Tests make ids out of thin air; production code only gets them from the database.
+        #[cfg(test)]
+        impl From<i64> for $name {
+            fn from(id: i64) -> Self {
+                Self(id)
             }
         }
 
@@ -96,6 +239,14 @@ row_id!(
 row_id!(
     /// Row id of a mail account.
     AccountId
+);
+row_id!(
+    /// Row id of a folder.
+    FolderId
+);
+row_id!(
+    /// Row id of a stored message (shared by every folder that holds it).
+    MessageId
 );
 
 /// Per-connection settings. Every pooled connection runs this when it is opened.

@@ -20,18 +20,38 @@ fn check_origin(request: &Request, config: &Config) -> Result<(), AppError> {
     }
     match request.header("Origin") {
         Some(origin) if origin.eq_ignore_ascii_case(&config.public_origin) => Ok(()),
-        _ => Err(AppError::Forbidden),
+        origin => {
+            // Usually the page was opened under another address than RSMAIL_PUBLIC_URL.
+            tracing::warn!(
+                ?origin,
+                expected = config.public_origin,
+                method = request.method(),
+                url = request.url(),
+                "refused: the request's Origin is not RSMAIL_PUBLIC_URL"
+            );
+            Err(AppError::Forbidden)
+        }
     }
 }
 
 /// The user name asserted by the proxy, or the debug-build `RSMAIL_DEV_USER`.
 fn username<'a>(request: &'a Request, config: &'a Config) -> Result<&'a str, AppError> {
-    request
+    let asserted = request
         .header("Remote-User")
         .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .or(config.dev_user.as_deref())
-        .ok_or(AppError::Unauthorized)
+        .filter(|name| !name.is_empty());
+    if let Some(name) = asserted.or(config.dev_user.as_deref()) {
+        return Ok(name);
+    }
+    // Authelia only answers the proxy's check; the proxy itself must copy Authelia's
+    // Remote-User onto the request it forwards. A proxy that skips that step sends every
+    // signed-in request here.
+    tracing::warn!(
+        method = request.method(),
+        url = request.url(),
+        "refused: no Remote-User header; the proxy must pass on Authelia's Remote-User"
+    );
+    Err(AppError::Unauthorized)
 }
 
 /// Returns the id of `username`, creating the user on first sight. The common case is a
@@ -64,6 +84,7 @@ pub fn check_proxy(request: &Request, config: &Config) -> Result<(), AppError> {
     if config.trusted_proxies.iter().any(|net| net.contains(&peer)) {
         Ok(())
     } else {
+        tracing::warn!(%peer, "refused: the peer is not in RSMAIL_TRUSTED_PROXIES");
         Err(AppError::Forbidden)
     }
 }

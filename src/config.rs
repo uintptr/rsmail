@@ -1,43 +1,176 @@
-//! Server settings, read once at startup from the environment (and `.env`).
+//! Server settings, read once at startup. Each one is a command-line flag that falls back to
+//! an environment variable (which `.env` may set) and then to a default, so a Docker setup
+//! can use either. The secret key is the exception: it comes from the environment or a
+//! file, never from a flag, so it cannot show in the process list.
 //!
 //! Only server-wide settings live here. Mail accounts are stored in the database and are
 //! added from the web UI.
 
 use std::env;
+use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use ipnet::IpNet;
-use secrecy::SecretBox;
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 use thiserror::Error;
 
 use crate::crypto::KEY_LEN;
 
 const SECRET_KEY: &str = "RSMAIL_SECRET_KEY";
-const DB_PATH: &str = "RSMAIL_DB_PATH";
-const BIND: &str = "RSMAIL_BIND";
-const TRUSTED_PROXIES: &str = "RSMAIL_TRUSTED_PROXIES";
-const PUBLIC_URL: &str = "RSMAIL_PUBLIC_URL";
-const LOGOUT_URL: &str = "RSMAIL_LOGOUT_URL";
-const DEV_USER: &str = "RSMAIL_DEV_USER";
 
-const DEFAULT_DB_PATH: &str = "/data/rsmail.db";
-const DEFAULT_BIND: &str = "0.0.0.0:8080";
+/// Printed after the options by `--help`.
+const KEY_HELP: &str = "\
+The secret key that encrypts stored mail passwords comes from RSMAIL_SECRET_KEY (32 bytes
+in base64, e.g. from `openssl rand -base64 32`) or from --key-file. It is not a flag, so
+it never shows in the process list.";
 
-/// A missing or malformed setting.
+/// Reads an address to listen on. IPv6 may be written in URL brackets: `[::]`.
+fn parse_address(value: &str) -> Result<IpAddr, String> {
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(value);
+    bare.parse()
+        .map_err(|_| format!("{value:?} is not an IP address (for example 0.0.0.0)"))
+}
+
+/// Reads one trusted proxy: a CIDR, or a bare address meaning a /32 or /128 network.
+fn parse_proxy(value: &str) -> Result<IpNet, String> {
+    let entry = value.trim();
+    entry
+        .parse::<IpNet>()
+        .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
+        .map_err(|_| format!("{entry:?} is not an IP address or CIDR"))
+}
+
+/// Reduces a URL to the origin a browser sends: lowercase `scheme://host[:port]`.
+fn parse_origin(raw: &str) -> Result<String, String> {
+    let (scheme, rest) = raw
+        .trim()
+        .split_once("://")
+        .ok_or("must start with http:// or https://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("must start with http:// or https://".to_owned());
+    }
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    if authority.is_empty() {
+        return Err("has no host".to_owned());
+    }
+    Ok(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+/// The command line. A flag that is absent falls back to the variable named in its `env`.
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "Self-hosted webmail that syncs in the background.",
+    after_help = KEY_HELP
+)]
+pub struct Args {
+    /// File holding the secret key in base64, e.g. a Docker secret. Replaces
+    /// RSMAIL_SECRET_KEY.
+    #[arg(short = 'k', long, env = "RSMAIL_SECRET_KEY_FILE", value_name = "PATH")]
+    key_file: Option<PathBuf>,
+
+    /// SQLite database file.
+    #[arg(
+        long = "db",
+        env = "RSMAIL_DB_PATH",
+        value_name = "PATH",
+        default_value = "/data/rsmail.db"
+    )]
+    db_path: PathBuf,
+
+    /// Address to listen on; 0.0.0.0 means every interface.
+    #[arg(
+        short = 'a',
+        long,
+        env = "RSMAIL_ADDRESS",
+        value_name = "IP",
+        default_value = "0.0.0.0",
+        value_parser = parse_address
+    )]
+    address: IpAddr,
+
+    /// Port to listen on.
+    #[arg(
+        short = 'p',
+        long,
+        env = "RSMAIL_PORT",
+        default_value_t = 8080,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    port: u16,
+
+    /// Addresses or networks (comma-separated) allowed to connect and to name the user in
+    /// Remote-User: the reverse proxy.
+    #[arg(
+        long,
+        env = "RSMAIL_TRUSTED_PROXIES",
+        value_name = "LIST",
+        value_delimiter = ',',
+        required = true,
+        value_parser = parse_proxy
+    )]
+    trusted_proxies: Vec<IpNet>,
+
+    /// The URL the browser uses, e.g. https://mail.example.com. Requests that change
+    /// something must come from it.
+    #[arg(long = "public-url", env = "RSMAIL_PUBLIC_URL", value_name = "URL", value_parser = parse_origin)]
+    public_origin: String,
+
+    /// Debug builds only: the user assumed when a request has no Remote-User header.
+    #[arg(long, env = "RSMAIL_DEV_USER", value_name = "NAME", hide = !cfg!(debug_assertions))]
+    dev_user: Option<String>,
+}
+
+impl Args {
+    /// Parses the process's command line like `Args::parse`, except that a variable set to
+    /// an empty value counts as unset: `NAME=` in .env, or `${NAME}` of an unset variable
+    /// in a compose file, falls back to the default instead of failing.
+    ///
+    /// Prints `--help`, `--version` or a usage error and exits when appropriate.
+    pub fn from_command_line() -> Self {
+        let command = Self::command().mut_args(|arg| {
+            let empty = arg
+                .get_env()
+                .and_then(env::var_os)
+                .is_some_and(|value| value.is_empty());
+            // `None` removes the flag's variable, so clap does not see the empty value.
+            if empty {
+                arg.env(None::<&'static str>)
+            } else {
+                arg
+            }
+        });
+        // `from_arg_matches` fails only if the matches do not fit the struct; `exit`
+        // prints the error like any other usage error.
+        Self::from_arg_matches(&command.get_matches()).unwrap_or_else(|error| error.exit())
+    }
+}
+
+/// A secret key that cannot be used.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
-    /// A required variable is unset or empty.
-    #[error("{0} is not set")]
-    Missing(&'static str),
-    /// A variable is set but cannot be used.
-    #[error("{name} is invalid: {reason}")]
-    Invalid {
-        /// Name of the environment variable.
-        name: &'static str,
-        /// What is wrong with its value.
+    /// Neither the variable nor a key file is set.
+    #[error("set {SECRET_KEY}, or give a key file with --key-file")]
+    MissingKey,
+    /// The variable does not hold a valid key.
+    #[error("{SECRET_KEY} is invalid: {0}")]
+    InvalidKey(String),
+    /// The key file cannot be read or holds no valid key.
+    #[error("key file {path}: {reason}")]
+    KeyFile {
+        /// The file, as given.
+        path: String,
+        /// What is wrong with it.
         reason: String,
     },
 }
@@ -56,115 +189,78 @@ pub struct Config {
     /// `scheme://host[:port]` the browser uses. Requests that change state must carry it
     /// as their `Origin`.
     pub public_origin: String,
-    /// Where "Log out" sends the browser (Authelia's logout page).
-    pub logout_url: String,
     /// Debug builds only: user name assumed when a request has no `Remote-User` header.
     pub dev_user: Option<String>,
 }
 
-fn invalid<R>(name: &'static str, reason: R) -> ConfigError
-where
-    R: ToString,
-{
-    ConfigError::Invalid {
-        name,
-        reason: reason.to_string(),
-    }
-}
-
-fn parse_secret_key(raw: &str) -> Result<SecretBox<[u8; KEY_LEN]>, ConfigError> {
+/// Decodes a base64 key. The reason for a failure never quotes the key itself.
+fn decode_key(raw: &str) -> Result<SecretBox<[u8; KEY_LEN]>, String> {
     let bytes = STANDARD
         .decode(raw.trim())
-        .map_err(|error| invalid(SECRET_KEY, error))?;
-    let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
-        invalid(
-            SECRET_KEY,
-            format!("must decode to {KEY_LEN} bytes, got {}", bytes.len()),
-        )
-    })?;
+        .map_err(|error| error.to_string())?;
+    let key: [u8; KEY_LEN] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("must decode to {KEY_LEN} bytes, got {}", bytes.len()))?;
     Ok(SecretBox::new(Box::new(key)))
 }
 
-/// Parses a comma-separated list of CIDRs or bare addresses (a bare address is a /32 or
-/// /128 network).
-fn parse_proxies(raw: &str) -> Result<Vec<IpNet>, ConfigError> {
-    let proxies = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            entry
-                .parse::<IpNet>()
-                .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
-                .map_err(|_| invalid(TRUSTED_PROXIES, format!("{entry:?} is not an IP or CIDR")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if proxies.is_empty() {
-        return Err(invalid(TRUSTED_PROXIES, "list at least one address"));
-    }
-    Ok(proxies)
-}
-
-/// Reduces a URL to the origin a browser sends: lowercase `scheme://host[:port]`.
-fn parse_origin(raw: &str) -> Result<String, ConfigError> {
-    let (scheme, rest) = raw
-        .trim()
-        .split_once("://")
-        .ok_or_else(|| invalid(PUBLIC_URL, "must start with http:// or https://"))?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(invalid(PUBLIC_URL, "must start with http:// or https://"));
-    }
-    let authority = rest
-        .split_once('/')
-        .map_or(rest, |(authority, _)| authority);
-    if authority.is_empty() {
-        return Err(invalid(PUBLIC_URL, "has no host"));
-    }
-    Ok(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+/// Reads the key from a file holding it in base64, like the variable. Surrounding
+/// whitespace is ignored.
+fn read_key_file(path: &Path) -> Result<SecretBox<[u8; KEY_LEN]>, ConfigError> {
+    let failed = |reason: String| ConfigError::KeyFile {
+        path: path.display().to_string(),
+        reason,
+    };
+    // A `SecretString` wipes the file's text from memory when it is dropped.
+    let raw =
+        SecretString::from(fs::read_to_string(path).map_err(|error| failed(error.to_string()))?);
+    decode_key(raw.expose_secret()).map_err(failed)
 }
 
 impl Config {
-    /// Builds the configuration from a variable lookup. Tests use this to supply variables
-    /// without touching the process environment.
-    fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        // Empty values count as unset, so `NAME=` in .env falls back to the default.
-        let get = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
-        let required = |name: &'static str| get(name).ok_or(ConfigError::Missing(name));
-
-        let bind = get(BIND).unwrap_or_else(|| DEFAULT_BIND.to_owned());
+    /// Builds the configuration from parsed flags and the key variable's value. Tests use
+    /// this to supply the key without touching the process environment.
+    fn build(args: Args, key_variable: Option<SecretString>) -> Result<Self, ConfigError> {
+        // A key file wins over the variable, like flags win over variables.
+        let secret_key = match &args.key_file {
+            Some(path) => read_key_file(path)?,
+            None => {
+                let raw = key_variable
+                    .filter(|key| !key.expose_secret().trim().is_empty())
+                    .ok_or(ConfigError::MissingKey)?;
+                decode_key(raw.expose_secret()).map_err(ConfigError::InvalidKey)?
+            }
+        };
         Ok(Self {
-            secret_key: parse_secret_key(&required(SECRET_KEY)?)?,
-            db_path: PathBuf::from(get(DB_PATH).unwrap_or_else(|| DEFAULT_DB_PATH.to_owned())),
-            bind: bind.trim().parse().map_err(|error| invalid(BIND, error))?,
-            trusted_proxies: parse_proxies(&required(TRUSTED_PROXIES)?)?,
-            public_origin: parse_origin(&required(PUBLIC_URL)?)?,
-            logout_url: required(LOGOUT_URL)?.trim().to_owned(),
-            // `cfg!` is a compile-time constant: release builds never read this variable.
+            secret_key,
+            db_path: args.db_path,
+            bind: SocketAddr::new(args.address, args.port),
+            trusted_proxies: args.trusted_proxies,
+            public_origin: args.public_origin,
+            // `cfg!` is a compile-time constant: release builds never use this setting.
             dev_user: if cfg!(debug_assertions) {
-                get(DEV_USER).map(|user| user.trim().to_owned())
+                args.dev_user
+                    .map(|user| user.trim().to_owned())
+                    .filter(|user| !user.is_empty())
             } else {
                 None
             },
         })
     }
 
-    /// Reads the configuration from the process environment.
+    /// Completes the parsed flags with the secret key.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// The parsed settings, with defaults for `RSMAIL_DB_PATH` (`/data/rsmail.db`) and
-    /// `RSMAIL_BIND` (`0.0.0.0:8080`).
+    /// * `args` - The command line, already completed from the environment by clap
     ///
     /// # Errors
     ///
-    /// Returns `ConfigError::Missing` for an unset required variable and
-    /// `ConfigError::Invalid` for a value that cannot be parsed.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| env::var(name).ok())
+    /// Returns `ConfigError` if the key is missing, unreadable or not 32 bytes of base64.
+    pub fn from_args(args: Args) -> Result<Self, ConfigError> {
+        let key_variable = env::var(SECRET_KEY).ok().map(SecretString::from);
+        Self::build(args, key_variable)
     }
 }
 
@@ -177,80 +273,89 @@ pub fn test_config() -> Config {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("valid CIDR")],
         public_origin: "https://mail.example.com".to_owned(),
-        logout_url: "https://auth.example.com/logout?rd=a&b".to_owned(),
         dev_user: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use secrecy::ExposeSecret;
-
     use super::*;
 
+    /// 0, 1, ..., 31 in base64.
     const KEY_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-    fn config_with(overrides: &[(&str, &str)]) -> Result<Config, ConfigError> {
-        let mut vars: HashMap<String, String> = [
-            (SECRET_KEY, KEY_B64),
-            (TRUSTED_PROXIES, "172.18.0.0/16"),
-            (PUBLIC_URL, "https://mail.example.com"),
-            (LOGOUT_URL, "https://auth.example.com/logout"),
-        ]
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
-        for (name, value) in overrides {
-            vars.insert((*name).to_owned(), (*value).to_owned());
-        }
-        Config::from_lookup(|name| vars.get(name).cloned())
+    /// Parses a command line that has the required flags, plus `extra`. The required flags
+    /// are given explicitly, so variables in the test's environment cannot interfere.
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut line = vec![
+            "rsmail",
+            "--trusted-proxies",
+            "172.18.0.0/16",
+            "--public-url",
+            "https://mail.example.com",
+        ];
+        line.extend_from_slice(extra);
+        Args::try_parse_from(line)
+    }
+
+    fn config(extra: &[&str], key: Option<&str>) -> Result<Config, ConfigError> {
+        let args = parse(extra).expect("valid command line");
+        Config::build(args, key.map(|key| SecretString::from(key.to_owned())))
+    }
+
+    /// Writes `content` to a file of its own in the temporary directory.
+    fn temp_file(name: &str, content: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("rsmail-test-{}-{name}", std::process::id()));
+        fs::write(&path, content).expect("temporary file written");
+        path
     }
 
     #[test]
-    fn minimal_environment_uses_defaults() {
-        let config = config_with(&[]).expect("valid config");
-
-        assert_eq!(config.secret_key.expose_secret()[31], 31);
-        assert_eq!(config.db_path, PathBuf::from(DEFAULT_DB_PATH));
-        assert_eq!(config.bind.to_string(), DEFAULT_BIND);
-        assert_eq!(config.public_origin, "https://mail.example.com");
-        assert_eq!(config.dev_user, None);
+    fn the_flags_are_well_formed() {
+        // clap's own consistency check of the definitions (duplicate flags and the like).
+        Args::command().debug_assert();
     }
 
     #[test]
-    fn missing_required_variable_is_reported_by_name() {
-        let error = config_with(&[(SECRET_KEY, "  ")]).expect_err("empty key");
+    fn flags_take_values_and_fill_in_defaults() {
+        let defaults = config(&[], Some(KEY_B64)).expect("valid");
+        let custom = config(
+            &["-a", "[::]", "--port=9000", "--db", "x.db"],
+            Some(KEY_B64),
+        )
+        .expect("valid");
 
-        assert_eq!(error, ConfigError::Missing(SECRET_KEY));
+        assert_eq!(defaults.secret_key.expose_secret()[31], 31);
+        assert_eq!(defaults.db_path, PathBuf::from("/data/rsmail.db"));
+        assert_eq!(defaults.bind.to_string(), "0.0.0.0:8080");
+        assert_eq!(defaults.public_origin, "https://mail.example.com");
+        assert_eq!(custom.bind.to_string(), "[::]:9000");
+        assert_eq!(custom.db_path, PathBuf::from("x.db"));
     }
 
     #[test]
-    fn secret_key_must_be_32_bytes() {
-        let error = config_with(&[(SECRET_KEY, "c2hvcnQ=")]).expect_err("short key");
-
-        assert!(matches!(
-            error,
-            ConfigError::Invalid {
-                name: SECRET_KEY,
-                ..
-            }
-        ));
+    fn bad_values_are_refused_by_the_parser() {
+        assert!(parse(&["-p", "0"]).is_err());
+        assert!(parse(&["--address", "localhost"]).is_err());
+        assert!(parse(&["--trusted-proxies", "proxy"]).is_err());
+        assert!(parse(&["--trusted-proxies", " , "]).is_err());
+        assert!(parse(&["--public-url", "mail.example.com"]).is_err());
+        assert!(Args::try_parse_from(["rsmail", "--public-url", "https://x.example"]).is_err());
     }
 
     #[test]
     fn proxies_accept_cidrs_and_bare_addresses() {
-        let config = config_with(&[(TRUSTED_PROXIES, "10.0.0.0/8, 127.0.0.1,::1")]).expect("valid");
+        let args = Args::try_parse_from([
+            "rsmail",
+            "--trusted-proxies",
+            "10.0.0.0/8, 127.0.0.1,::1",
+            "--public-url",
+            "https://mail.example.com",
+        ])
+        .expect("valid command line");
 
-        let proxies: Vec<String> = config
-            .trusted_proxies
-            .iter()
-            .map(IpNet::to_string)
-            .collect();
+        let proxies: Vec<String> = args.trusted_proxies.iter().map(IpNet::to_string).collect();
         assert_eq!(proxies, ["10.0.0.0/8", "127.0.0.1/32", "::1/128"]);
-        assert!(config_with(&[(TRUSTED_PROXIES, "proxy")]).is_err());
-        assert!(config_with(&[(TRUSTED_PROXIES, " , ")]).is_err());
     }
 
     #[test]
@@ -265,8 +370,56 @@ mod tests {
     }
 
     #[test]
+    fn the_key_variable_must_be_set_and_32_bytes() {
+        assert_eq!(
+            config(&[], Some("  ")).expect_err("empty key"),
+            ConfigError::MissingKey
+        );
+        assert!(matches!(
+            config(&[], Some("c2hvcnQ=")),
+            Err(ConfigError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn a_key_file_replaces_the_variable() {
+        let path = temp_file("good", &format!("{KEY_B64}\n"));
+        let flag = path.to_string_lossy().into_owned();
+        let reversed = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA=";
+
+        let over_variable = config(&["--key-file", &flag], Some(reversed));
+        let file_only = config(&["-k", &flag], None);
+        fs::remove_file(&path).expect("temporary file removed");
+
+        assert_eq!(
+            over_variable.expect("valid").secret_key.expose_secret()[31],
+            31
+        );
+        assert_eq!(file_only.expect("valid").secret_key.expose_secret()[0], 0);
+    }
+
+    #[test]
+    fn a_bad_key_file_is_reported_without_its_content() {
+        let short = temp_file("short", "c2hvcnQ=");
+        let short_flag = short.to_string_lossy().into_owned();
+        let missing = env::temp_dir().join("rsmail-test-no-such-key");
+        let missing_flag = missing.to_string_lossy().into_owned();
+
+        let bad = config(&["-k", &short_flag], None);
+        let absent = config(&["-k", &missing_flag], None);
+        fs::remove_file(&short).expect("temporary file removed");
+
+        let bad = bad.expect_err("short key");
+        assert!(matches!(bad, ConfigError::KeyFile { .. }), "{bad}");
+        assert!(!bad.to_string().contains("c2hvcnQ"), "{bad}");
+        assert!(
+            matches!(absent, Err(ConfigError::KeyFile { ref path, .. }) if path.contains("no-such-key"))
+        );
+    }
+
+    #[test]
     fn dev_user_is_read_in_debug_builds() {
-        let config = config_with(&[(DEV_USER, " joe ")]).expect("valid");
+        let config = config(&["--dev-user", " joe "], Some(KEY_B64)).expect("valid");
 
         let expected = cfg!(debug_assertions).then(|| "joe".to_owned());
         assert_eq!(config.dev_user, expected);

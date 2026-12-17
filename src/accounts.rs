@@ -14,7 +14,9 @@ use crate::db::{AccountId, UserId};
 macro_rules! view_columns {
     () => {
         "id, label, email, display_name, login, imap_host, imap_port, smtp_host, smtp_port, \
-         checked_at, last_error"
+         checked_at, last_error, \
+         (SELECT coalesce(sum(unread), 0) FROM folders \
+          WHERE folders.account_id = accounts.id AND folders.role = 'inbox')"
     };
 }
 
@@ -144,6 +146,8 @@ pub struct AccountView {
     smtp_host: String,
     smtp_port: u16,
     status: AccountStatus,
+    /// Unread messages in the inbox, for the account switcher.
+    unread: u32,
 }
 
 impl AccountView {
@@ -171,6 +175,7 @@ fn view_from_row(row: &Row<'_>) -> rusqlite::Result<AccountView> {
         smtp_host: row.get(7)?,
         smtp_port: row.get(8)?,
         status: AccountStatus::from_columns(row.get(9)?, row.get(10)?),
+        unread: row.get(11)?,
     })
 }
 
@@ -351,6 +356,42 @@ pub fn delete(conn: &Connection, user: UserId, id: AccountId) -> Result<(), Acco
         return Err(AccountError::NotFound);
     }
     Ok(())
+}
+
+/// Whether `user` has the account `id`.
+///
+/// # Errors
+///
+/// Returns the database error if the query fails.
+pub fn owns(conn: &Connection, user: UserId, id: AccountId) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM accounts WHERE id = ?1 AND user_id = ?2")?
+        .exists(params![id, user])
+}
+
+/// The name an account has in the switcher.
+///
+/// # Returns
+///
+/// `None` if the account does not exist.
+///
+/// # Errors
+///
+/// Returns the database error if the query fails.
+pub fn label(conn: &Connection, id: AccountId) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT label FROM accounts WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()
+}
+
+/// The owner of an account, or `None` if it was deleted.
+///
+/// # Errors
+///
+/// Returns the database error if the query fails.
+pub fn owner(conn: &Connection, id: AccountId) -> rusqlite::Result<Option<UserId>> {
+    conn.prepare_cached("SELECT user_id FROM accounts WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()
 }
 
 /// Loads an account's login details and decrypts its password, for a worker.

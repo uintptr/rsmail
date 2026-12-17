@@ -1,0 +1,389 @@
+//! Prepares a stored HTML body for one reader: raises text the sender made too small, and
+//! collapses deeply nested quotes. This runs each time a body is served, so a changed
+//! setting applies to mail that is already stored.
+//!
+//! The input is the cleaner's output, serialized by html5ever. In it, text has `<` and `&`
+//! escaped, and every attribute value is in double quotes with `"` escaped. So a `<` outside
+//! a quoted value always starts a tag, and a small scanner is enough to find tags, `style`
+//! attributes and `<style>` blocks.
+
+use std::borrow::Cow;
+use std::fmt::Write;
+use std::ops::Range;
+
+/// Opens a collapsed quote. `<details>` needs no script, so it works in the sandboxed frame.
+const QUOTE_OPEN: &str = "<details class=\"rs-quote\"><summary>Quoted text</summary>";
+const QUOTE_CLOSE: &str = "</details>";
+/// Pixel sizes of the CSS size keywords small enough to matter.
+const SMALL_KEYWORDS: [(&str, f64); 3] = [("xx-small", 9.0), ("x-small", 10.0), ("small", 13.0)];
+/// Pixels per point.
+const PX_PER_PT: f64 = 4.0 / 3.0;
+/// Text smaller than this is not meant to be read: templates use 0 or 1 pixel text to hide
+/// a preview snippet. It is left alone.
+const HIDDEN_BELOW_PX: f64 = 4.0;
+/// The page's own base text size (see the mail page style in `web`).
+const BASE_PX: u32 = 15;
+
+/// How to prepare a body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Smallest text size, in pixels; `None` keeps the sender's sizes.
+    pub min_font_px: Option<u32>,
+    /// Quote levels left open; deeper ones are collapsed. `None` leaves all open.
+    pub quote_levels: Option<u32>,
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_'
+}
+
+/// The length of the tag at the start of `rest` (which starts with `<`), up to and
+/// including its `>`. A `>` inside a quoted attribute value does not end it.
+fn tag_len(rest: &str) -> usize {
+    let mut quoted = false;
+    for (index, byte) in rest.bytes().enumerate().skip(1) {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'>' if !quoted => return index + 1,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+/// A tag's element name, and whether it is an end tag.
+fn tag_name(tag: &str) -> (&str, bool) {
+    let inner = &tag[1..];
+    let (inner, closing) = match inner.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (inner, false),
+    };
+    let end = inner
+        .find(|c: char| !is_name_char(c))
+        .unwrap_or(inner.len());
+    (&inner[..end], closing)
+}
+
+/// Where the first case-insensitive match of the ASCII `needle` starts in `haystack`.
+fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// A font size in pixels, and how many bytes of `word` spell it (a unit-less `0`, `em`,
+/// `%` and other relative sizes give `None`).
+fn size_px(word: &str) -> Option<(f64, usize)> {
+    // `9px!important` is still 9px.
+    let core = word.split('!').next().unwrap_or(word);
+    if let Some((keyword, px)) = SMALL_KEYWORDS.iter().find(|(keyword, _)| core == *keyword) {
+        return Some((*px, keyword.len()));
+    }
+    let digits = core
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(core.len());
+    let number: f64 = core.get(..digits)?.parse().ok()?;
+    match &core[digits..] {
+        "px" => Some((number, digits + 2)),
+        "pt" => Some((number * PX_PER_PT, digits + 2)),
+        _ => None,
+    }
+}
+
+/// The span of the size in a `font-size` value, or in a `font` shorthand value, when it is
+/// below `min` pixels (and not so small that it hides text).
+fn small_size(lower: &str, value: Range<usize>, shorthand: bool, min: u32) -> Option<Range<usize>> {
+    let text = &lower[value.clone()];
+    for word in text
+        .split(char::is_whitespace)
+        .filter(|word| !word.is_empty())
+    {
+        // Where `word` starts within `lower`: both are slices of one string, so the
+        // difference of their addresses is the offset.
+        let start = value.start + (word.as_ptr() as usize - text.as_ptr() as usize);
+        // In the shorthand, `12px/1.5` is the size, then the line height.
+        let size = word.split('/').next().unwrap_or(word);
+        if let Some((px, len)) = size_px(size) {
+            let small = (HIDDEN_BELOW_PX..f64::from(min)).contains(&px);
+            return small.then_some(start..start + len);
+        }
+        if !shorthand {
+            return None;
+        }
+    }
+    None
+}
+
+/// Raises the `font-size` and `font` declarations of a style sheet or `style` attribute
+/// that are below `min` pixels.
+fn raise_in_css(css: &str, min: u32) -> Cow<'_, str> {
+    // ASCII lowercasing keeps every byte offset, so spans found in `lower` apply to `css`.
+    let lower = css.to_ascii_lowercase();
+    let mut edits = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("font") {
+        let at = from + found;
+        from = at + 4;
+        // Part of a longer name, such as `x-font`?
+        if lower[..at].chars().next_back().is_some_and(is_name_char) {
+            continue;
+        }
+        let (shorthand, name_end) = if lower[at..].starts_with("font-size") {
+            (false, at + 9)
+        } else {
+            (true, at + 4)
+        };
+        // `font-family`, `font-weight` and the like.
+        if shorthand && lower[name_end..].chars().next().is_some_and(is_name_char) {
+            continue;
+        }
+        let Some(value) = lower[name_end..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let value_start = lower.len() - value.len();
+        let value_end = value
+            .find([';', '}'])
+            .map_or(lower.len(), |end| value_start + end);
+        if let Some(span) = small_size(&lower, value_start..value_end, shorthand, min) {
+            edits.push(span);
+        }
+        from = value_end;
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(css);
+    }
+    let mut raised = String::with_capacity(css.len() + 4 * edits.len());
+    let mut copied = 0;
+    for span in edits {
+        raised.push_str(&css[copied..span.start]);
+        // Writing to a `String` cannot fail.
+        let _ = write!(raised, "{min}px");
+        copied = span.end;
+    }
+    raised.push_str(&css[copied..]);
+    Cow::Owned(raised)
+}
+
+/// Raises small sizes in a tag's `style` attribute.
+fn raise_in_tag(tag: &str, min: u32) -> Cow<'_, str> {
+    const STYLE: &str = "style=\"";
+    let mut quoted = false;
+    for (index, byte) in tag.bytes().enumerate() {
+        if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted
+            && byte.is_ascii_whitespace()
+            && tag
+                .get(index + 1..index + 1 + STYLE.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(STYLE))
+        {
+            let start = index + 1 + STYLE.len();
+            let end = tag[start..].find('"').map_or(tag.len(), |end| start + end);
+            return match raise_in_css(&tag[start..end], min) {
+                Cow::Owned(css) => Cow::Owned(format!("{}{css}{}", &tag[..start], &tag[end..])),
+                Cow::Borrowed(_) => Cow::Borrowed(tag),
+            };
+        }
+    }
+    Cow::Borrowed(tag)
+}
+
+fn push_raised<'a>(
+    out: &mut String,
+    text: &'a str,
+    min: Option<u32>,
+    raise: fn(&'a str, u32) -> Cow<'a, str>,
+) {
+    match min {
+        Some(min) => out.push_str(&raise(text, min)),
+        None => out.push_str(text),
+    }
+}
+
+/// Prepares a stored HTML body for display.
+///
+/// # Arguments
+///
+/// * `html` - The body as stored (already cleaned)
+/// * `options` - The reader's text size and quote settings
+///
+/// # Returns
+///
+/// The body to put in the page.
+pub fn prepare(html: &str, options: Options) -> String {
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut rest = html;
+    let mut depth = 0;
+    // Whether a quote was collapsed: its end closes the `<details>` too.
+    let mut collapsed_at = None;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let (tag, after) = rest[start..].split_at(tag_len(&rest[start..]));
+        rest = after;
+        let (name, closing) = tag_name(tag);
+        let quote = name.eq_ignore_ascii_case("blockquote");
+        if quote && !closing {
+            depth += 1;
+            if collapsed_at.is_none() && options.quote_levels.is_some_and(|levels| depth > levels) {
+                out.push_str(QUOTE_OPEN);
+                collapsed_at = Some(depth);
+            }
+        }
+        push_raised(&mut out, tag, options.min_font_px, raise_in_tag);
+        if quote && closing {
+            if collapsed_at == Some(depth) {
+                out.push_str(QUOTE_CLOSE);
+                collapsed_at = None;
+            }
+            depth = depth.saturating_sub(1);
+        }
+        if !closing && name.eq_ignore_ascii_case("style") {
+            let end = find_ignore_case(rest, "</style").unwrap_or(rest.len());
+            let (css, after) = rest.split_at(end);
+            push_raised(&mut out, css, options.min_font_px, raise_in_css);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    if collapsed_at.is_some() {
+        out.push_str(QUOTE_CLOSE);
+    }
+    out
+}
+
+/// Extra page style for these options: the look of collapsed quotes, and a floor under the
+/// page's own base size and under `<font size>`, which styles cannot reach.
+pub fn page_style(options: Options) -> String {
+    let mut style = String::from(
+        ".rs-quote>summary{margin:8px 0;color:#5f6368;font-size:.85em;cursor:pointer}",
+    );
+    if let Some(min) = options.min_font_px {
+        // Writing to a `String` cannot fail.
+        if min > BASE_PX {
+            let _ = write!(style, "html{{font-size:{min}px}}");
+        }
+        // `<font size=1>` is x-small (10px), `size=2` small (13px); the minus sizes are
+        // relative steps down.
+        if f64::from(min) > SMALL_KEYWORDS[1].1 {
+            let _ = write!(
+                style,
+                "font[size=\"1\"],font[size=\"-2\"]{{font-size:{min}px}}"
+            );
+        }
+        if f64::from(min) > SMALL_KEYWORDS[2].1 {
+            let _ = write!(
+                style,
+                "font[size=\"2\"],font[size=\"-1\"]{{font-size:{min}px}}"
+            );
+        }
+    }
+    style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raise(html: &str, min: u32) -> String {
+        prepare(
+            html,
+            Options {
+                min_font_px: Some(min),
+                quote_levels: None,
+            },
+        )
+    }
+
+    fn collapse(html: &str, levels: u32) -> String {
+        prepare(
+            html,
+            Options {
+                min_font_px: None,
+                quote_levels: Some(levels),
+            },
+        )
+    }
+
+    #[test]
+    fn small_sizes_in_styles_are_raised() {
+        let html = concat!(
+            r#"<style>.a{font-size:9px}.b{FONT: italic 8pt/1.2 Arial}.c{font-size:20px}</style>"#,
+            r#"<p style="color:red; font-size: x-small !important">tiny</p>"#,
+            r#"<p style="font-family:Arial;font-size:10px;font-weight:bold">t</p>"#
+        );
+
+        assert_eq!(
+            raise(html, 14),
+            concat!(
+                r#"<style>.a{font-size:14px}.b{FONT: italic 14px/1.2 Arial}.c{font-size:20px}</style>"#,
+                r#"<p style="color:red; font-size: 14px !important">tiny</p>"#,
+                r#"<p style="font-family:Arial;font-size:14px;font-weight:bold">t</p>"#
+            )
+        );
+    }
+
+    #[test]
+    fn hidden_relative_and_large_sizes_are_kept() {
+        let html = concat!(
+            r#"<div style="font-size:0px;max-height:0">preview</div>"#,
+            r#"<p style="font-size:1px">x</p><p style="font-size:0.7em">y</p>"#,
+            r#"<p style="font-size:16px">z</p><p style="font-family:Courier">w</p>"#
+        );
+
+        assert_eq!(raise(html, 14), html);
+    }
+
+    #[test]
+    fn only_styles_are_touched_not_text_or_other_attributes() {
+        let html = concat!(
+            r#"<p title="font-size:9px" style="color:red">CSS tip: font-size:9px</p>"#,
+            r#"<img alt="a > b style=&quot;font-size:9px&quot;" style="font-size:9px">"#
+        );
+
+        assert_eq!(
+            raise(html, 12),
+            concat!(
+                r#"<p title="font-size:9px" style="color:red">CSS tip: font-size:9px</p>"#,
+                r#"<img alt="a > b style=&quot;font-size:9px&quot;" style="font-size:12px">"#
+            )
+        );
+    }
+
+    #[test]
+    fn quotes_deeper_than_the_setting_are_collapsed() {
+        let html = "<p>reply</p><blockquote>one<blockquote>two<blockquote>three</blockquote>\
+                    </blockquote></blockquote><blockquote>again</blockquote>";
+
+        assert_eq!(
+            collapse(html, 1),
+            format!(
+                "<p>reply</p><blockquote>one{QUOTE_OPEN}<blockquote>two<blockquote>three\
+                 </blockquote></blockquote>{QUOTE_CLOSE}</blockquote><blockquote>again</blockquote>"
+            )
+        );
+        assert_eq!(
+            collapse("<blockquote>a</blockquote>x<blockquote>b", 0),
+            format!(
+                "{QUOTE_OPEN}<blockquote>a</blockquote>{QUOTE_CLOSE}x{QUOTE_OPEN}<blockquote>b{QUOTE_CLOSE}"
+            )
+        );
+        assert_eq!(prepare(html, Options::default()), html);
+    }
+
+    #[test]
+    fn page_style_floors_the_base_and_font_tags() {
+        let small = page_style(Options {
+            min_font_px: Some(12),
+            quote_levels: None,
+        });
+        let large = page_style(Options {
+            min_font_px: Some(16),
+            quote_levels: None,
+        });
+
+        assert!(small.contains(r#"font[size="1"]"#) && !small.contains(r#"font[size="2"]"#));
+        assert!(!small.contains("html{"));
+        assert!(large.contains("html{font-size:16px}") && large.contains(r#"font[size="2"]"#));
+    }
+}

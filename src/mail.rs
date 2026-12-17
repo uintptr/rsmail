@@ -1,11 +1,11 @@
-//! Talking to mail servers. For now this is only the connection check run when an
-//! account is added or edited.
+//! Connecting to mail servers: TLS, IMAP login, and the SMTP login check.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
+use imap::extensions::idle::SetReadTimeout;
 use lettre::SmtpTransport;
 use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
 use rustls::pki_types::ServerName;
@@ -14,18 +14,50 @@ use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use crate::accounts::Credentials;
+use crate::remote::{ImapStore, MailStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// The SMTP port that uses TLS from the first byte. Every other port uses STARTTLS.
 const SMTPS_PORT: u16 = 465;
 
 /// A TLS connection to an IMAP server.
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+///
+/// A wrapper rather than a type alias so it can implement the `imap` crate's
+/// `SetReadTimeout` trait, which IDLE needs: Rust only allows implementing a trait for a type
+/// when either one is defined in this crate (the "orphan rule").
+pub struct TlsStream(StreamOwned<ClientConnection, TcpStream>);
 
-/// Why a connection check failed. The message is shown to the user.
+impl Read for TlsStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl SetReadTimeout for TlsStream {
+    /// IDLE sets its own timeout while waiting and passes `None` afterwards, which would
+    /// mean "block forever"; that restores the normal I/O timeout instead.
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
+        self.0
+            .sock
+            .set_read_timeout(Some(timeout.unwrap_or(IO_TIMEOUT)))
+            .map_err(imap::Error::Io)
+    }
+}
+
+/// A failure talking to a mail server. The message is shown to the user.
 #[derive(Debug, Error)]
-pub enum ProbeError {
+pub enum MailError {
     /// DNS lookup or TCP connect failed.
     #[error("cannot reach IMAP server {host}:{port}: {source}")]
     Unreachable {
@@ -42,9 +74,21 @@ pub enum ProbeError {
     /// The TLS session could not be set up.
     #[error("IMAP TLS: {0}")]
     Tls(#[from] rustls::Error),
-    /// The IMAP server refused the login or the protocol failed.
+    /// The IMAP server refused the user name or password. Retrying will not help, and
+    /// too many attempts can get an account locked.
+    #[error("IMAP login refused: {0}")]
+    LoginRefused(String),
+    /// An IMAP command failed.
     #[error("IMAP: {0}")]
     Imap(#[from] imap::Error),
+    /// The server refused to open a folder, e.g. because it was deleted meanwhile.
+    #[error("cannot open folder {folder}: {reason}")]
+    FolderUnavailable {
+        /// The folder's name on the server.
+        folder: String,
+        /// The server's answer.
+        reason: String,
+    },
     /// The SMTP server refused the login or could not be reached.
     #[error("SMTP: {0}")]
     Smtp(#[from] lettre::transport::smtp::Error),
@@ -53,15 +97,22 @@ pub enum ProbeError {
     SmtpNoResponse,
 }
 
-/// Checks that rsmail can log in to an account's servers. Workers depend on this trait, not
-/// on [`LiveProbe`], so tests can substitute a fake.
-pub trait ConnectionProbe: Send + Sync {
-    /// Logs in to IMAP, then SMTP.
+/// Opens connections to an account's servers. Workers depend on this trait, not on
+/// [`LiveConnector`], so tests can substitute an in-memory server.
+pub trait MailConnector: Send + Sync {
+    /// Logs in to IMAP, then SMTP, and disconnects.
     ///
     /// # Errors
     ///
     /// Returns the first failure.
-    fn check(&self, credentials: &Credentials) -> Result<(), ProbeError>;
+    fn check(&self, credentials: &Credentials) -> Result<(), MailError>;
+
+    /// Logs in to IMAP and returns the session for syncing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection or login failure.
+    fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError>;
 }
 
 /// How an SMTP connection is secured.
@@ -99,24 +150,24 @@ fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the name has no addresses")))
 }
 
-fn connect_tls(tls: &Arc<ClientConfig>, host: &str, port: u16) -> Result<TlsStream, ProbeError> {
+fn connect_tls(tls: &Arc<ClientConfig>, host: &str, port: u16) -> Result<TlsStream, MailError> {
     let server_name = ServerName::try_from(host.to_owned())
-        .map_err(|_| ProbeError::ServerName(host.to_owned()))?;
-    let tcp = connect_tcp(host, port).map_err(|source| ProbeError::Unreachable {
+        .map_err(|_| MailError::ServerName(host.to_owned()))?;
+    let tcp = connect_tcp(host, port).map_err(|source| MailError::Unreachable {
         host: host.to_owned(),
         port,
         source,
     })?;
     let session = ClientConnection::new(Arc::clone(tls), server_name)?;
-    Ok(StreamOwned::new(session, tcp))
+    Ok(TlsStream(StreamOwned::new(session, tcp)))
 }
 
-/// Checks accounts against the real servers.
-pub struct LiveProbe {
+/// Connects to the real servers.
+pub struct LiveConnector {
     tls: Arc<ClientConfig>,
 }
 
-impl LiveProbe {
+impl LiveConnector {
     /// Builds the TLS settings used for IMAP: the aws-lc-rs crypto provider (the same one
     /// lettre uses) and the bundled Mozilla root certificates.
     ///
@@ -134,20 +185,21 @@ impl LiveProbe {
         Ok(Self { tls: Arc::new(tls) })
     }
 
-    fn check_imap(&self, credentials: &Credentials) -> Result<(), ProbeError> {
+    fn login(&self, credentials: &Credentials) -> Result<imap::Session<TlsStream>, MailError> {
         let stream = connect_tls(&self.tls, &credentials.imap_host, credentials.imap_port)?;
         let mut client = imap::Client::new(stream);
         // The TLS handshake runs here, on the first read.
         client.read_greeting()?;
         // On failure `login` also hands back the client (for a retry); it is not needed.
-        let mut session = client
+        client
             .login(&credentials.login, credentials.password.expose_secret())
-            .map_err(|(error, _client)| error)?;
-        session.logout()?;
-        Ok(())
+            .map_err(|(error, _client)| match error {
+                imap::Error::No(no) => MailError::LoginRefused(no.to_string()),
+                other => other.into(),
+            })
     }
 
-    fn check_smtp(credentials: &Credentials) -> Result<(), ProbeError> {
+    fn check_smtp(credentials: &Credentials) -> Result<(), MailError> {
         let builder = match smtp_security(credentials.smtp_port) {
             SmtpSecurity::ImplicitTls => SmtpTransport::relay(&credentials.smtp_host)?,
             SmtpSecurity::StartTls => SmtpTransport::starttls_relay(&credentials.smtp_host)?,
@@ -164,15 +216,19 @@ impl LiveProbe {
         if transport.test_connection()? {
             Ok(())
         } else {
-            Err(ProbeError::SmtpNoResponse)
+            Err(MailError::SmtpNoResponse)
         }
     }
 }
 
-impl ConnectionProbe for LiveProbe {
-    fn check(&self, credentials: &Credentials) -> Result<(), ProbeError> {
-        self.check_imap(credentials)?;
+impl MailConnector for LiveConnector {
+    fn check(&self, credentials: &Credentials) -> Result<(), MailError> {
+        self.login(credentials)?.logout()?;
         Self::check_smtp(credentials)
+    }
+
+    fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError> {
+        Ok(Box::new(ImapStore::start(self.login(credentials)?)?))
     }
 }
 
@@ -197,8 +253,8 @@ mod tests {
         }
     }
 
-    fn probe() -> LiveProbe {
-        LiveProbe::new().expect("TLS settings build")
+    fn connector() -> LiveConnector {
+        LiveConnector::new().expect("TLS settings build")
     }
 
     #[test]
@@ -215,11 +271,11 @@ mod tests {
             .expect("free port")
             .port();
 
-        let error = probe()
+        let error = connector()
             .check(&credentials(port))
             .expect_err("nothing listens");
 
-        assert!(matches!(error, ProbeError::Unreachable { .. }), "{error}");
+        assert!(matches!(error, MailError::Unreachable { .. }), "{error}");
     }
 
     #[test]
@@ -232,9 +288,12 @@ mod tests {
             }
         });
 
-        let error = probe().check(&credentials(port)).expect_err("not TLS");
+        let error = connector()
+            .open_store(&credentials(port))
+            .err()
+            .expect("not TLS");
 
-        assert!(matches!(error, ProbeError::Imap(_)), "{error}");
+        assert!(matches!(error, MailError::Imap(_)), "{error}");
         server.join().expect("server thread finishes");
     }
 }

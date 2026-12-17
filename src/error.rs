@@ -6,6 +6,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::accounts::AccountError;
+use crate::settings::SettingsError;
 
 /// Why a request failed. Every handler returns `Result<Response, AppError>`, and this one
 /// conversion turns the error into a status code and a JSON body.
@@ -43,6 +44,16 @@ impl From<r2d2::Error> for AppError {
 impl From<JsonError> for AppError {
     fn from(error: JsonError) -> Self {
         Self::BadRequest(format!("invalid request body: {error}"))
+    }
+}
+
+impl From<SettingsError> for AppError {
+    fn from(error: SettingsError) -> Self {
+        match error {
+            SettingsError::Invalid(message) => Self::BadRequest(message.to_owned()),
+            SettingsError::Database(error) => error.into(),
+            SettingsError::Crypto(error) => Self::Internal(error.into()),
+        }
     }
 }
 

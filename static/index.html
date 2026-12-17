@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <!-- RSMAIL_PUBLIC_URL: the page warns when it is opened at another address. -->
+  <meta name="rsmail-origin" content="{{PUBLIC_ORIGIN}}">
   <title>rsmail</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23c2410c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='20' height='16' x='2' y='4' rx='2'/%3E%3Cpath d='m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600..800&family=Inter:opsz,wght@14..32,400..600&display=swap">
@@ -20,9 +23,24 @@
     <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></symbol>
-    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></symbol>
+    <symbol id="i-junk" viewBox="0 0 24 24"><path d="M12 16h.01"/><path d="M12 8v4"/><path d="M15.31 2a2 2 0 0 1 1.42.59l4.68 4.68a2 2 0 0 1 .59 1.42v6.62a2 2 0 0 1-.59 1.42l-4.68 4.68a2 2 0 0 1-1.42.59H8.69a2 2 0 0 1-1.42-.59l-4.68-4.68A2 2 0 0 1 2 15.31V8.69a2 2 0 0 1 .59-1.42l4.68-4.68A2 2 0 0 1 8.69 2z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h9"/><path d="M17 6h3"/><circle cx="15" cy="6" r="2"/><path d="M4 12h3"/><path d="M11 12h9"/><circle cx="9" cy="12" r="2"/><path d="M4 18h11"/><path d="M19 18h1"/><circle cx="17" cy="18" r="2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
   </svg>
 
   <header class="topbar">
@@ -44,8 +62,7 @@
               <li class="menu-separator" role="separator" id="accounts-end"></li>
               <li><a href="#" data-action="add-account"><svg class="icon"><use href="#i-plus"/></svg>Add account</a></li>
               <li id="edit-account-item"><a href="#" data-action="edit-account"><svg class="icon"><use href="#i-settings"/></svg>Account settings</a></li>
-              <li class="menu-separator" role="separator"></li>
-              <li><a href="{{LOGOUT_URL}}"><svg class="icon"><use href="#i-power"/></svg>Log out</a></li>
+              <li><a href="#" data-action="settings"><svg class="icon"><use href="#i-sliders"/></svg>Settings</a></li>
             </ul>
           </details>
         </li>
@@ -53,7 +70,9 @@
     </nav>
   </header>
 
-  <main class="container" id="content" aria-live="polite"></main>
+  <p class="origin-warning" id="origin-warning" role="alert" hidden></p>
+
+  <main id="content"></main>
 
   <dialog id="account-dialog" aria-labelledby="account-dialog-title">
     <article>
@@ -104,6 +123,130 @@
         <button type="button" class="secondary outline" id="account-delete" hidden>Delete</button>
         <button type="button" class="secondary" id="account-cancel">Cancel</button>
         <button type="submit" form="account-form" id="account-save">Save</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-dialog-title">
+    <article>
+      <header>
+        <h2 id="settings-dialog-title">Settings</h2>
+        <p class="muted">For all your accounts. Saved on the server, so they follow you to every browser.</p>
+      </header>
+      <form id="settings-form">
+        <h3>General</h3>
+        <div class="field-grid">
+          <label>Time format
+            <select name="time_format">
+              <option value="auto">Like this browser</option>
+              <option value="12">12-hour (6:14 PM)</option>
+              <option value="24">24-hour (18:14)</option>
+            </select>
+          </label>
+          <label>Reading pane
+            <select name="layout">
+              <option value="right">Right of the list</option>
+              <option value="below">Below the list</option>
+              <option value="off">Off (full width)</option>
+            </select>
+          </label>
+          <label>Smallest text in messages
+            <select name="min_font_px">
+              <option value="">As the sender set it</option>
+              <option value="12">12 px</option>
+              <option value="13">13 px</option>
+              <option value="14">14 px</option>
+              <option value="15">15 px</option>
+              <option value="16">16 px</option>
+              <option value="18">18 px</option>
+            </select>
+          </label>
+        </div>
+
+        <h3>Reading</h3>
+        <div class="field-grid">
+          <label>Mark messages read
+            <select name="mark_read_delay">
+              <option value="0">As soon as they open</option>
+              <option value="1">After 1 second</option>
+              <option value="2">After 2 seconds</option>
+              <option value="3">After 3 seconds</option>
+              <option value="5">After 5 seconds</option>
+              <option value="10">After 10 seconds</option>
+              <option value="never">Never (mark them myself)</option>
+            </select>
+          </label>
+          <label>When a message has both
+            <select name="body_format">
+              <option value="html">Formatted (HTML)</option>
+              <option value="text">Plain text</option>
+            </select>
+          </label>
+          <label>Quoted text in replies
+            <select name="quote_levels">
+              <option value="">Show it all</option>
+              <option value="0">Collapse it all</option>
+              <option value="1">Show 1 level</option>
+              <option value="2">Show 2 levels</option>
+              <option value="3">Show 3 levels</option>
+            </select>
+          </label>
+          <label>Remote images
+            <select name="remote_images">
+              <option value="ask">Ask first</option>
+              <option value="always">Always load</option>
+            </select>
+          </label>
+        </div>
+        <label>Always load images from these senders
+          <textarea name="trusted_senders" rows="3" placeholder="ann@example.com&#10;example.org" autocomplete="off" spellcheck="false"></textarea>
+          <small>Remote images can tell the sender when you read a message, so rsmail asks first. One sender per line: an address, or a domain (which includes its subdomains). The reader's "Always from this sender" button adds to this list.</small>
+        </label>
+
+        <h3>Notifications</h3>
+        <h4>On this device</h4>
+        <p class="muted" id="desktop-state"></p>
+        <div class="desktop-controls">
+          <button type="button" class="secondary outline" id="desktop-allow" hidden>Allow notifications</button>
+          <label id="desktop-toggle-label" hidden>
+            <input type="checkbox" role="switch" id="desktop-toggle">
+            Show new mail while rsmail is in the background
+          </label>
+        </div>
+
+        <h4>On your phone, with ntfy</h4>
+        <p class="muted">rsmail pushes new mail to an <a href="https://ntfy.sh" target="_blank" rel="noopener noreferrer">ntfy</a> topic, even when no browser is open. Subscribe to the same topic in the ntfy app.</p>
+        <div class="field-pair">
+          <label>ntfy server
+            <input name="ntfy_url" type="url" placeholder="https://ntfy.sh" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Topic
+            <input name="ntfy_topic" pattern="[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <small>On a public server anyone who knows the topic can read it: choose a long, unguessable name, or use your own server with an access token. Leave the server empty to turn pushes off.</small>
+        <div class="field-pair">
+          <label>Access token
+            <input name="ntfy_token" type="password" autocomplete="new-password" placeholder="Optional">
+          </label>
+          <label>A push shows
+            <select name="ntfy_detail">
+              <option value="full">Sender and subject</option>
+              <option value="count">Only how many arrived</option>
+            </select>
+          </label>
+        </div>
+        <label id="forget-token-label" hidden>
+          <input type="checkbox" name="forget_token">
+          Forget the saved token
+        </label>
+        <p class="form-error" id="settings-error" role="alert" hidden></p>
+        <p class="muted" id="settings-status" role="status"></p>
+      </form>
+      <footer>
+        <button type="button" class="secondary outline" id="ntfy-test">Save and send a test</button>
+        <button type="button" class="secondary" id="settings-cancel">Close</button>
+        <button type="submit" form="settings-form" id="settings-save">Save</button>
       </footer>
     </article>
   </dialog>
