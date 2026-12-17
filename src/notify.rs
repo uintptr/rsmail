@@ -2,9 +2,9 @@
 //! unreachable ntfy server never holds up a sync.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -18,6 +18,19 @@ use crate::settings::{self, Detail, NtfyTarget, SettingsError};
 
 /// Longest time one push may take, connection included.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The waits before each new try of a push that failed for a reason that may pass (ntfy
+/// down, slow, overloaded or rate-limiting): short at first, then further apart. After the
+/// last, the push is dropped: one about mail that came in a quarter of an hour ago is more
+/// noise than news.
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(10 * 60),
+];
+/// Most pushes waiting for another try; a failure past this is dropped. Syncs send at most
+/// one push per account and pass, so only a long ntfy outage gets near it.
+const MAX_WAITING: usize = 100;
 /// Messages named one by one in a push about several; the rest are counted.
 const LISTED: usize = 5;
 /// Longest sender or subject in a push, in characters. ntfy caps a message at 4 KiB.
@@ -87,6 +100,27 @@ enum PushError {
     Pool(#[from] r2d2::Error),
     #[error("encoding the push: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl PushError {
+    /// Whether a later try may succeed. ntfy unreachable, slow, overloaded (5xx) or
+    /// rate-limiting (429) may pass. A refused topic or token (another 4xx), a malformed
+    /// address, or a token that no longer decrypts fails the same way every time.
+    fn may_pass(&self) -> bool {
+        match self {
+            Self::Http(ureq::Error::StatusCode(status)) => *status == 429 || *status >= 500,
+            Self::Http(
+                ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::Protocol(_)
+                | ureq::Error::BodyStalled,
+            )
+            | Self::Pool(_) => true,
+            Self::Http(_) | Self::NotSetUp | Self::Settings(_) | Self::Json(_) => false,
+        }
+    }
 }
 
 /// The JSON body ntfy accepts at its root URL.
@@ -178,18 +212,27 @@ fn post(agent: &ureq::Agent, target: &NtfyTarget, push: &Push<'_>) -> Result<(),
     Ok(())
 }
 
+/// What became of a push that did not fail.
+#[derive(Debug, PartialEq, Eq)]
+enum Delivered {
+    /// ntfy took it. The server is kept for the log; the topic is not logged, since
+    /// anyone who knows it can read the pushes.
+    Sent { server: String },
+    /// The user has not set up ntfy, so there was nothing to send.
+    NotSetUp,
+}
+
 fn deliver(
     services: &Services,
     agent: &ureq::Agent,
     public_origin: &str,
     notice: &Notice,
-) -> Result<(), PushError> {
+) -> Result<Delivered, PushError> {
     let target = settings::ntfy_target(&*services.pool.get()?, &services.cipher, notice.user())?;
     let Some(target) = target else {
         return match notice {
             Notice::Test { .. } => Err(PushError::NotSetUp),
-            // Pushes are off for this user.
-            Notice::NewMail { .. } => Ok(()),
+            Notice::NewMail { .. } => Ok(Delivered::NotSetUp),
         };
     };
     let (title, message) = compose(notice, target.detail);
@@ -199,28 +242,143 @@ fn deliver(
         message,
         click: public_origin,
     };
-    post(agent, &target, &push)
+    post(agent, &target, &push)?;
+    Ok(Delivered::Sent { server: target.url })
 }
 
-fn run(services: &Services, public_origin: &str, notices: &Receiver<Notice>) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(PUSH_TIMEOUT))
-        .build()
-        .into();
-    // `iter` ends when every sender is gone, i.e. never while the server runs.
-    for notice in notices {
-        let outcome = deliver(services, &agent, public_origin, &notice);
-        if let Notice::Test { user } = notice {
+/// A push waiting for another try.
+struct Retry {
+    notice: Notice,
+    /// How many tries failed so far.
+    failures: usize,
+    /// When to try again.
+    due: Instant,
+}
+
+/// The notifier thread's state: what it sends with, and the pushes waiting for another try.
+struct Pusher<'a> {
+    services: &'a Services,
+    agent: ureq::Agent,
+    public_origin: &'a str,
+    /// The waits between tries: `RETRY_DELAYS`, or short ones in tests.
+    delays: &'a [Duration],
+    waiting: Vec<Retry>,
+}
+
+impl Pusher<'_> {
+    /// When the next waiting push is due; `None` without one.
+    fn next_due(&self) -> Option<Instant> {
+        self.waiting.iter().map(|retry| retry.due).min()
+    }
+
+    /// Tries a push that failed `failures` times before. A test push reports to the
+    /// settings dialog and is never tried again: the user is waiting for the answer. A
+    /// new-mail push that fails for a reason that may pass waits for its next try.
+    fn attempt(&mut self, notice: Notice, failures: usize) {
+        let outcome = deliver(self.services, &self.agent, self.public_origin, &notice);
+        let user = notice.user();
+        let messages = match &notice {
+            Notice::NewMail { arrivals, .. } => arrivals.len(),
+            Notice::Test { .. } => 0,
+        };
+        if let Notice::Test { .. } = notice {
+            match &outcome {
+                Ok(Delivered::Sent { server }) => {
+                    tracing::info!(?user, %server, "test push sent");
+                }
+                Ok(Delivered::NotSetUp) => {}
+                Err(error) => tracing::warn!(?user, "test push failed: {error}"),
+            }
             let error = outcome.as_ref().err().map(ToString::to_string);
-            services.events.publish(
+            self.services.events.publish(
                 user,
                 &Event::NtfyResult {
                     error: error.as_deref(),
                 },
             );
-        } else if let Err(error) = outcome {
-            tracing::warn!(user = ?notice.user(), "push failed: {error}");
+            return;
         }
+        match outcome {
+            Ok(Delivered::NotSetUp) => {
+                tracing::info!(
+                    ?user,
+                    messages,
+                    "no push for new mail: ntfy is not set up for this user"
+                );
+            }
+            Ok(Delivered::Sent { server }) => {
+                tracing::info!(?user, messages, %server, failures, "push sent for new mail");
+                // ntfy answers again: the user's other waiting pushes go now rather than
+                // at their own time.
+                let now = Instant::now();
+                for retry in &mut self.waiting {
+                    if retry.notice.user() == user {
+                        retry.due = now;
+                    }
+                }
+            }
+            Err(error) if !error.may_pass() => {
+                tracing::warn!(?user, "push failed, not retried: {error}");
+            }
+            Err(error) => match self.delays.get(failures) {
+                Some(delay) if self.waiting.len() < MAX_WAITING => {
+                    tracing::warn!(?user, "push failed, trying again in {delay:?}: {error}");
+                    self.waiting.push(Retry {
+                        notice,
+                        failures: failures + 1,
+                        due: Instant::now() + *delay,
+                    });
+                }
+                Some(_) => {
+                    tracing::warn!(?user, "push failed with too many waiting, dropped: {error}");
+                }
+                None => {
+                    let tries = failures + 1;
+                    tracing::warn!(?user, tries, "push failed every try, dropped: {error}");
+                }
+            },
+        }
+    }
+
+    /// Tries again every waiting push that is due.
+    fn retry_due(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<Retry>, Vec<Retry>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|retry| retry.due <= now);
+        self.waiting = later;
+        for retry in due {
+            self.attempt(retry.notice, retry.failures);
+        }
+    }
+}
+
+/// The notifier thread: sends each notice as it comes, and in between, the pushes whose
+/// next try is due.
+fn run(services: &Services, public_origin: &str, notices: &Receiver<Notice>, delays: &[Duration]) {
+    let mut pusher = Pusher {
+        services,
+        agent: ureq::Agent::config_builder()
+            .timeout_global(Some(PUSH_TIMEOUT))
+            .build()
+            .into(),
+        public_origin,
+        delays,
+        waiting: Vec::new(),
+    };
+    loop {
+        // A new notice, or a timeout once the next waiting push is due.
+        let received = match pusher.next_due() {
+            None => notices.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => notices.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        match received {
+            Ok(notice) => pusher.attempt(notice, 0),
+            Err(RecvTimeoutError::Timeout) => {}
+            // Every sender is gone, which happens only when the server stops.
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        pusher.retry_due();
     }
 }
 
@@ -242,7 +400,7 @@ pub fn spawn(
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name("notifier".to_owned())
-        .spawn(move || run(&services, &public_origin, &notices))?;
+        .spawn(move || run(&services, &public_origin, &notices, &RETRY_DELAYS))?;
     Ok(())
 }
 
@@ -252,9 +410,11 @@ mod tests {
     use std::net::TcpListener;
 
     use secrecy::SecretString;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::db::MessageId;
+    use crate::jobs::tests::services;
 
     fn arrival(id: i64, from: &str, subject: &str) -> Arrival {
         Arrival {
@@ -321,28 +481,211 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("request arrives");
             let mut reader = BufReader::new(stream);
-            let mut head = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).expect("header line");
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().expect("length");
-                }
-                if line == "\r\n" {
-                    break;
-                }
-                head.push_str(&line);
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).expect("body");
+            let request = read_request(&mut reader);
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .expect("response sent");
-            (head, String::from_utf8(body).expect("UTF-8 body"))
+            request
         });
         (url, server)
+    }
+
+    /// Reads one HTTP request: its head (request line and headers) and its body.
+    fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> (String, String) {
+        let mut head = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header line");
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().expect("length");
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).expect("body");
+        (head, String::from_utf8(body).expect("UTF-8 body"))
+    }
+
+    /// Answers one request per status of `statuses`, in order, each on its own connection.
+    ///
+    /// # Returns
+    ///
+    /// The server's URL, and each push's JSON as it is answered.
+    fn scripted_server(statuses: Vec<u16>) -> (String, Receiver<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let url = format!("http://{}", listener.local_addr().expect("bound address"));
+        let (pushes, received) = mpsc::channel();
+        thread::spawn(move || {
+            for status in statuses {
+                let (stream, _) = listener.accept().expect("request arrives");
+                let mut reader = BufReader::new(stream);
+                let (_, body) = read_request(&mut reader);
+                // `close`, so that the client opens a new connection for its next request.
+                let answer = format!(
+                    "HTTP/1.1 {status} Scripted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                reader
+                    .get_mut()
+                    .write_all(answer.as_bytes())
+                    .expect("response sent");
+                let push: Value = serde_json::from_str(&body).expect("JSON body");
+                // The test may be done listening; that is fine.
+                pushes.send(push).ok();
+            }
+        });
+        (url, received)
+    }
+
+    /// Services whose first user pushes to `url`, topic `mail`.
+    fn services_pushing_to(url: &str) -> Arc<Services> {
+        let services = services();
+        let conn = services.pool.get().expect("connection");
+        let user: UserId = conn
+            .query_row(
+                "INSERT INTO users (username) VALUES ('joe') RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .expect("user");
+        let input: settings::SettingsInput =
+            serde_json::from_value(json!({"ntfy_url": url, "ntfy_topic": "mail"}))
+                .expect("settings form");
+        settings::save(&conn, &services.cipher, user, &input).expect("saved");
+        drop(conn);
+        services
+    }
+
+    /// Runs the notifier thread with `delays` between tries.
+    fn start(
+        services: Arc<Services>,
+        delays: Vec<Duration>,
+    ) -> (Sender<Notice>, thread::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel();
+        let notifier = thread::spawn(move || run(&services, "", &receiver, &delays));
+        (sender, notifier)
+    }
+
+    /// The next push the server answered; fails the test after 5 s without one.
+    fn next(pushes: &Receiver<Value>) -> Value {
+        pushes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a push arrives")
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn test_push() -> Notice {
+        Notice::Test {
+            user: UserId::from(1),
+        }
+    }
+
+    #[test]
+    fn a_user_without_ntfy_gets_no_push_and_the_test_push_says_why() {
+        let services = services();
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .execute("INSERT INTO users (username) VALUES ('joe')", [])
+            .expect("user");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(PUSH_TIMEOUT))
+            .build()
+            .into();
+
+        let new_mail = deliver(
+            &services,
+            &agent,
+            "",
+            &new_mail(vec![arrival(1, "Ann", "")]),
+        );
+        let test = deliver(&services, &agent, "", &test_push());
+
+        assert_eq!(new_mail.expect("not an error"), Delivered::NotSetUp);
+        assert!(matches!(test, Err(PushError::NotSetUp)));
+    }
+
+    #[test]
+    fn only_failures_that_may_pass_are_tried_again() {
+        let http = PushError::Http;
+
+        assert!(http(ureq::Error::StatusCode(503)).may_pass());
+        assert!(http(ureq::Error::StatusCode(429)).may_pass());
+        assert!(http(ureq::Error::ConnectionFailed).may_pass());
+        assert!(http(ureq::Error::HostNotFound).may_pass());
+        assert!(!http(ureq::Error::StatusCode(401)).may_pass());
+        assert!(!http(ureq::Error::StatusCode(404)).may_pass());
+        assert!(!http(ureq::Error::BadUri("x".to_owned())).may_pass());
+        assert!(!PushError::NotSetUp.may_pass());
+    }
+
+    #[test]
+    fn a_push_that_keeps_failing_is_tried_again_then_dropped() {
+        let (url, pushes) = scripted_server(vec![503, 503, 503, 200]);
+        let (sender, notifier) = start(services_pushing_to(&url), vec![ms(10), ms(20)]);
+
+        sender
+            .send(new_mail(vec![arrival(1, "Ann", "Lunch?")]))
+            .expect("queued");
+        let tries: Vec<Value> = (0..3).map(|_| next(&pushes)).collect();
+        // Long enough for a fourth try, if there were one, to come before the test push.
+        thread::sleep(ms(100));
+        sender.send(test_push()).expect("queued");
+        let after = next(&pushes);
+        drop(sender);
+        notifier.join().expect("notifier stops");
+
+        assert!(tries.iter().all(|push| *push == tries[0]), "{tries:?}");
+        assert_eq!(after["title"], "rsmail");
+    }
+
+    #[test]
+    fn a_refused_push_is_not_tried_again() {
+        let (url, pushes) = scripted_server(vec![404, 200]);
+        let (sender, notifier) = start(services_pushing_to(&url), vec![ms(10)]);
+
+        sender
+            .send(new_mail(vec![arrival(1, "Ann", "Lunch?")]))
+            .expect("queued");
+        let refused = next(&pushes);
+        thread::sleep(ms(100));
+        sender.send(test_push()).expect("queued");
+        let after = next(&pushes);
+        drop(sender);
+        notifier.join().expect("notifier stops");
+
+        assert_ne!(refused["title"], "rsmail");
+        assert_eq!(after["title"], "rsmail");
+    }
+
+    #[test]
+    fn waiting_pushes_go_as_soon_as_ntfy_answers_again() {
+        let (url, pushes) = scripted_server(vec![503, 200, 200]);
+        // The first retry is a minute off: only a success can bring it forward in time.
+        let (sender, notifier) = start(services_pushing_to(&url), vec![Duration::from_secs(60)]);
+
+        sender
+            .send(new_mail(vec![arrival(1, "Ann", "Lunch?")]))
+            .expect("queued");
+        let failed = next(&pushes);
+        sender
+            .send(new_mail(vec![arrival(2, "Bob", "Dinner?")]))
+            .expect("queued");
+        let delivered = next(&pushes);
+        let retried = next(&pushes);
+        drop(sender);
+        notifier.join().expect("notifier stops");
+
+        assert_ne!(delivered, failed);
+        assert_eq!(retried, failed);
     }
 
     #[test]

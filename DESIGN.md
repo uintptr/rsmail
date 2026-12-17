@@ -78,6 +78,20 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
 - **Notifier**. One thread receives new-mail notices over a channel and posts each to the
   owner's ntfy topic with `ureq` (10 s timeout), so a slow ntfy server never holds up a
   sync.
+  - A push that fails for a reason that may pass is tried again after 5 s, 30 s, 2 min
+    and 10 min, then dropped: news of mail from a quarter of an hour ago is mostly noise.
+    Reasons that may pass: ntfy unreachable or timing out, a connection cut short, a 5xx,
+    or 429 (rate limit). Anything else, such as a refused topic or token (another 4xx),
+    fails the same way every time, so it is logged and dropped at once.
+  - When a push to a user succeeds, that user's waiting pushes go at once instead of at
+    their own time: ntfy is back.
+  - The waiting pushes live in memory (at most 100), so a restart forgets them. A test
+    push from the settings dialog is never retried: its error shows in the dialog.
+  - Every push logs one line at info or warn: sent (with the ntfy server, never the topic,
+    which is all it takes to read the pushes), not set up for the user, failed and tried
+    again in N, or dropped. A sync that stores new inbox mail logs how many messages
+    came, how many are news, and how many were already read on arrival (no push for
+    those); after a first sync, that it is not news. No sender or subject is logged.
 
 Each account uses at most 2 IMAP connections, which keeps it under provider limits
 (Gmail allows 15 per account).

@@ -549,7 +549,10 @@ fn sync_folder(
     let backlog = new.len() > PASS_LIMIT;
     new.truncate(PASS_LIMIT);
     // Only mail that arrived since an earlier pass is news; the first sync is not.
-    let announce = folder.role == Some(Role::Inbox) && folder.synced_uid > 0 && !renumbered;
+    let inbox = folder.role == Some(Role::Inbox);
+    let announce = inbox && folder.synced_uid > 0 && !renumbered;
+    // For the log: what became of the inbox's new mail.
+    let (mut news, mut already_read) = (0, 0);
     for batch in new.chunks(BATCH) {
         let linked = store_batch(pool, store, account, folder.id, batch)?;
         mailbox::recount(&*pool.get()?, folder.id)?;
@@ -558,12 +561,36 @@ fn sync_folder(
         let arrived: Vec<MessageId> = linked
             .iter()
             .filter(|(uid, _, flags)| {
-                announce && *uid > folder.synced_uid && !flags.contains(Flags::SEEN)
+                let fresh = announce && *uid > folder.synced_uid;
+                if fresh && flags.contains(Flags::SEEN) {
+                    already_read += 1;
+                }
+                fresh && !flags.contains(Flags::SEEN)
             })
             .map(|(_, message, _)| *message)
             .collect();
+        news += arrived.len();
         if !arrived.is_empty() {
             on_event(SyncEvent::NewMail(folder.id, arrived));
+        }
+    }
+    if inbox && !new.is_empty() {
+        if announce {
+            // Already read on arrival (e.g. sent from this address to itself, by some
+            // servers) is not news; older mail filled in by a long backfill neither.
+            tracing::info!(
+                ?account,
+                stored = new.len(),
+                news,
+                already_read,
+                "new messages in the inbox"
+            );
+        } else {
+            tracing::info!(
+                ?account,
+                stored = new.len(),
+                "inbox filled in; a first sync is not news"
+            );
         }
     }
 
