@@ -42,6 +42,8 @@ a SQLite database, the attachment cache and an encryption key.
   compact list, or one with previews; light and dark themes; and a phone layout with one
   pane at a time.
 
+![Searching all folders as you type: two of the three matches are inside PDF attachments](docs/images/search.png)
+
 ![Replying in Markdown, in the dark theme](docs/images/compose-dark.png)
 
 ![On a phone: the message list and the folders](docs/images/phone.png)
