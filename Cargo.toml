@@ -1,6 +1,6 @@
 [package]
 name = "rsmail"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 description = "Self-hosted webmail with background sync"
 # Linked from the page's status bar.
