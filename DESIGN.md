@@ -250,8 +250,13 @@ and is rebuilt from it at the next start.
   letter or a digit; words of 40 bytes or more (base64 and the like) are left out.
 - **Version.** `search/rsmail-index-version` names the index's layout. When the code
   expects another (`INDEX_VERSION` changed), startup deletes the index, makes an empty
-  one and queues every message; the indexer fills it while the app runs. A directory
-  that holds neither an index nor that file is never deleted: startup fails instead.
+  one and queues every message; the indexer fills it while the app runs. The file is
+  written only once every message is queued, so a start stopped before that makes the
+  index again. A directory that holds neither an index nor that file is never deleted:
+  startup fails instead.
+- **Stopping.** rsmail can be stopped at any time, indexing or not. Each batch of the
+  index is one tantivy commit, and its messages leave the queue only after it, so the
+  next start goes on from where it stopped. An index that will not open is rebuilt.
 - **Matching.** Every word must match, in any field. The last word, while it has no space
   after it, also matches as the start of a longer word, so results come as the user
   types. When nothing matches as typed, words of 4 letters or more also match words one
@@ -366,7 +371,8 @@ Fonts and are chosen in the UI milestone.
   button). On narrow screens only one pane shows at a time, whatever the setting.
 - **Message list.** Each row shows the sender, time, subject and snippet, a paperclip
   when there are files, and two icons under the time: an envelope that marks the message
-  read or unread (open when unread, closed when read, as on the reader's button), and a
+  read or unread (closed while unread, open once read: it shows the message's state, as
+  on the reader's button), and a
   trash that deletes it as the reader's *Delete* does (Trash, or for good after a
   confirmation). With a mouse the icons show on the row under the pointer, in room the
   row always keeps; touch screens always show them. An action the server refuses leaves
@@ -446,8 +452,9 @@ Fonts and are chosen in the UI milestone.
 - **Search work.** While the server catches up on the search index (a backlog that lasts
   over a second, as after a start that rebuilds it) or reads attachments over more than
   one batch, a small orange braille spinner turns in the status bar's left corner; its
-  tooltip says what it is ("Indexing 12,345 messages for search"). Its place is kept
-  while it is empty. With reduced motion it stands still. New mail's few messages and
+  tooltip says what it is ("Indexing 12,345 messages for search"). While it turns it
+  pushes the text right by its width and a space; idle, it takes no room. With reduced
+  motion it stands still. New mail's few messages and
   attachments are done before they would show.
 - **Resizable panes.** On wide screens a splitter sits on each pane border: folders |
   list, and list | reader (which also holds the composer). With the reader below the list,

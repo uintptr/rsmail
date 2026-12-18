@@ -128,6 +128,7 @@ fn main() -> anyhow::Result<()> {
     });
     if opened == Opened::Empty {
         let queued = search::queue_all(&*services.pool.get()?).context("queueing messages")?;
+        search::mark_queued(&config.search_dir)?;
         tracing::info!(messages = queued, "building the search index");
     }
     search::spawn_indexer(Arc::clone(&services))?;

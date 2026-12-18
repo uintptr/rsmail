@@ -761,9 +761,11 @@ function renderSpinner() {
   const text = searchWorkText();
   spinner.title = text;
   if (text) {
+    spinner.removeAttribute('aria-hidden');
     spinner.setAttribute('role', 'img');
     spinner.setAttribute('aria-label', text);
   } else {
+    spinner.setAttribute('aria-hidden', 'true');
     spinner.removeAttribute('role');
     spinner.removeAttribute('aria-label');
   }
@@ -875,7 +877,7 @@ function messageRow(message) {
     element('span', { class: 'row-bottom' },
       element('span', { class: 'row-snippet' }, ...(marks ? marked(marks.snippet) : [message.snippet])),
       element('span', { class: 'row-actions' },
-        rowAction('seen', 'data-seen-id', message, message.seen ? 'mail' : 'mail-open',
+        rowAction('seen', 'data-seen-id', message, message.seen ? 'mail-open' : 'mail',
           message.seen ? 'Mark unread' : 'Mark read'),
         rowAction('delete', 'data-delete-id', message, 'trash',
           deletesForGood(folderId) ? 'Delete forever' : 'Delete'))));
@@ -1092,10 +1094,11 @@ function toolButton(action, iconName, label, tooltip, extraClass = '') {
   }, icon(iconName), element('span', { class: 'tool-label' }, label));
 }
 
-// The icon shows what a click does: an open envelope to mark read, a closed one to mark unread.
+// The icon shows the message's state, as mail apps' lists do: a closed envelope while it is
+// unread, an open one once read. A click turns it over; the label says which way.
 function seenButton(message) {
   const label = message.seen ? 'Mark unread' : 'Mark read';
-  return toolButton('toggle-seen', message.seen ? 'mail' : 'mail-open', label, `${label} (u)`, 'seen-toggle');
+  return toolButton('toggle-seen', message.seen ? 'mail-open' : 'mail', label, `${label} (u)`, 'seen-toggle');
 }
 
 function starButton(message) {

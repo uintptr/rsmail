@@ -215,9 +215,7 @@ impl SearchIndex {
         }
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let index = Index::create_in_dir(dir, schema().0)?;
-        // Written last: an index whose creation was cut short has no version, so the next
-        // start makes it again.
-        fs::write(&version, INDEX_VERSION)?;
+        // No version file yet: [`mark_queued`] writes it once every message is queued.
         Ok((Self::new(index)?, Opened::Empty))
     }
 
@@ -749,7 +747,8 @@ pub fn index_pending(services: &Services, writer: &mut IndexWriter) -> anyhow::R
     Ok(queued.len())
 }
 
-/// Queues every stored message, to fill an empty index.
+/// Queues every stored message, to fill an empty index. What was queued before is
+/// replaced, so each message is queued once.
 ///
 /// # Returns
 ///
@@ -757,12 +756,33 @@ pub fn index_pending(services: &Services, writer: &mut IndexWriter) -> anyhow::R
 ///
 /// # Errors
 ///
-/// Returns the database error.
+/// Returns the database error; nothing changes then.
 pub fn queue_all(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute(
+    // `unchecked_transaction` works on a shared `&Connection`; it is safe here because
+    // nothing else uses this connection meanwhile. Dropped without `commit`, it rolls back.
+    let transaction = conn.unchecked_transaction()?;
+    transaction.execute("DELETE FROM search_queue", [])?;
+    let queued = transaction.execute(
         "INSERT INTO search_queue (message_id) SELECT id FROM messages",
         [],
-    )
+    )?;
+    transaction.commit()?;
+    Ok(queued)
+}
+
+/// Marks the new index in `dir` as this version's, once every message is queued for it
+/// ([`queue_all`]). Until then the next start makes it again: a start stopped between
+/// making the index and queueing would otherwise leave one that misses mail for good.
+///
+/// # Errors
+///
+/// Fails if the version file cannot be written.
+pub fn mark_queued<P>(dir: P) -> anyhow::Result<()>
+where
+    P: AsRef<Path>,
+{
+    let version = dir.as_ref().join(VERSION_FILE);
+    fs::write(&version, INDEX_VERSION).with_context(|| format!("writing {}", version.display()))
 }
 
 /// Tells each user how many of their messages wait for the index, and users told before
@@ -1038,6 +1058,19 @@ mod tests {
     }
 
     #[test]
+    fn queueing_every_message_queues_each_once() {
+        let mailbox = mailbox();
+        mailbox.add(mailbox.inbox, &message("One", "", NOW));
+        mailbox.add(mailbox.inbox, &message("Two", "", NOW));
+        let before = mailbox.queued();
+
+        let queued = queue_all(&mailbox.services.pool.get().expect("connection")).expect("queued");
+
+        assert_eq!(before, 4, "each stored, then linked");
+        assert_eq!((queued, mailbox.queued()), (2, 2));
+    }
+
+    #[test]
     fn words_are_lowercased_folded_and_capped() {
         let typed = SearchText::parse("Café  RÉSUMÉ maya@Example.net");
         let done = SearchText::parse("invoice ");
@@ -1275,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_of_another_version_is_rebuilt_and_other_files_are_left_alone() {
+    fn an_unqueued_index_or_one_of_another_version_is_rebuilt_and_other_files_are_left_alone() {
         let parent = tempfile::tempdir().expect("temporary directory");
         let dir = parent.path().join("search");
         let foreign = parent.path().join("notes");
@@ -1283,12 +1316,16 @@ mod tests {
         fs::write(foreign.join("todo.txt"), "keep").expect("written");
 
         let (_, created) = SearchIndex::open(&dir).expect("created");
+        // Stopped before its messages were queued.
+        let (_, remade) = SearchIndex::open(&dir).expect("made again");
+        mark_queued(&dir).expect("marked");
         let (_, reopened) = SearchIndex::open(&dir).expect("reopened");
         fs::write(dir.join(VERSION_FILE), "0").expect("written");
         let (_, rebuilt) = SearchIndex::open(&dir).expect("rebuilt");
         let refused = SearchIndex::open(&foreign);
 
         assert_eq!(created, Opened::Empty);
+        assert_eq!(remade, Opened::Empty);
         assert_eq!(reopened, Opened::Existing);
         assert_eq!(rebuilt, Opened::Empty);
         assert!(refused.is_err());
