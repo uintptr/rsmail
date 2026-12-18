@@ -155,6 +155,11 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
   membership is stored separately, and a message already stored is linked, not downloaded
   again. Mail sent through Gmail's SMTP is saved to Sent automatically, so rsmail does not
   APPEND it again.
+- Quota: after each successful pass, a server with QUOTA is asked `GETQUOTAROOT INBOX`.
+  The first root with a STORAGE limit (counted in KiB) is stored on the account in
+  bytes; a server without QUOTA, without a storage limit, or answering NO stores none. A
+  `quota_changed` event goes out only when the stored quota changed. A failure here is
+  logged and the sync still counts as done.
 - Folder roles come from SPECIAL-USE attributes; servers without them get roles from
   common names ("Sent", "Spam", ...) at the top level or under INBOX. Folder names are
   decoded from modified UTF-7 for display.
@@ -201,7 +206,8 @@ user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
 trusted_senders (user_id, pattern)                     -- address or domain, lowercase
 accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
-                 capabilities, last_error)
+                 capabilities, last_error,
+                 quota_used, quota_limit)    -- bytes, from QUOTA; NULL without one
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
                  server_status, flags_checked_at)
@@ -460,6 +466,12 @@ Fonts and are chosen in the UI milestone.
   version (Cargo.toml's, put in the page by the server) on the right, followed by the
   GitHub mark, a link to the source (Cargo.toml's `repository`). Its text changes,
   nothing moves. Status changes never move the page's content.
+- **Quota.** When the mail server reports a storage limit, the bottom of the folder pane
+  shows how much of it the active account uses: "6.3 GB of 15 GB" and the percentage
+  over a thin bar (1024-based units, like attachment sizes). The bar is grey; from 80% it
+  and the percentage turn orange, and from 95% red, with "Almost full" (or "Full") in
+  place of the percentage. It is pinned to the pane's bottom, so the folders never move
+  for it and a long folder list scrolls under it; without a quota nothing shows.
 - **Search work.** While the server catches up on the search index (a backlog that lasts
   over a second, as after a start that rebuilds it) or reads attachments over more than
   one batch, a small orange braille spinner turns in the status bar's left corner; its
@@ -526,7 +538,8 @@ Fonts and are chosen in the UI milestone.
   (a draft was sent, or the reason it was not), `indexing` (how many of the user's
   messages wait for the search index, every 2 s while a backlog lasts, then 0) and
   `reading_attachments` (an account's attachments left to read, before each batch, then
-  0). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
+  0) and `quota_changed` (an account's quota after a sync, when it changed; `null` when
+  the server stopped reporting one). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
 - **Notifications.** The Settings page's Notifications section holds both kinds:
   - Browser: permission is asked for on a click, and each device can turn it off
     (localStorage). A tab shows `new_mail` only while rsmail is not in front. The

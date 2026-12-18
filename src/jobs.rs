@@ -483,8 +483,29 @@ impl<'a> Worker<'a> {
         // On failure the session is dropped (`?` returns before it is kept): it may be
         // broken.
         let backlog = outcome?;
+        // A quota that cannot be read costs only its update: the sync went fine, and the
+        // next pass asks again.
+        if let Err(error) = self.update_quota(store.as_mut(), owner) {
+            tracing::warn!(account = ?self.account, "cannot read the quota: {error:#}");
+        }
         self.session = Some(store);
         Ok(backlog)
+    }
+
+    /// Asks the server how full the mailbox is, and tells the owner's tabs when that
+    /// changed.
+    fn update_quota(&self, store: &mut dyn MailStore, owner: UserId) -> anyhow::Result<()> {
+        let quota = store.quota()?;
+        if accounts::record_quota(&*self.services.pool.get()?, self.account, quota)? {
+            self.services.events.publish(
+                owner,
+                &Event::QuotaChanged {
+                    account_id: self.account,
+                    quota,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Runs a sync pass, queueing another while a backlog remains. Failures are reported
@@ -1749,7 +1770,7 @@ pub(crate) mod tests {
     use crate::mail::MailConnector;
     use crate::notify::Notifier;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
-    use crate::remote::{Flags, Role};
+    use crate::remote::{Flags, Quota, Role};
     use crate::search::SearchIndex;
 
     /// Accepts the password "right" and refuses anything else, without any network. Each
@@ -2048,6 +2069,48 @@ pub(crate) mod tests {
             "{events:?}"
         );
         workers.stop(account);
+    }
+
+    #[test]
+    fn the_quota_is_read_after_each_sync_and_announced_when_it_changes() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        let tab = services.events.subscribe(user);
+        let set_quota = |used: u64| {
+            test.server.lock().expect("server lock").quota = Some(Quota {
+                used,
+                limit: 1 << 30,
+            });
+        };
+        let sync = || {
+            queue(services, account, &[Job::Sync]);
+            drain(services, account).expect("sync");
+            received(&tab)
+                .into_iter()
+                .filter(|event| event.contains("quota_changed"))
+                .collect::<Vec<_>>()
+        };
+
+        set_quota(1 << 20);
+        let first = sync();
+        let unchanged = sync();
+        set_quota(2 << 20);
+        let grown = sync();
+        test.server.lock().expect("server lock").quota = None;
+        let dropped = sync();
+
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains(r#""quota":{"used":1048576,"limit":1073741824}"#));
+        assert!(unchanged.is_empty(), "{unchanged:?}");
+        assert_eq!(grown.len(), 1, "{grown:?}");
+        assert!(grown[0].contains(r#""used":2097152"#));
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains(r#""quota":null"#));
+        let conn = services.pool.get().expect("connection");
+        let listed = accounts::list(&conn, user).expect("listed");
+        let shown = serde_json::to_value(&listed[0]).expect("serializes");
+        assert_eq!(shown["quota"], json!(null));
     }
 
     #[test]

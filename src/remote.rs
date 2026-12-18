@@ -14,6 +14,7 @@ use imap_proto::types::{
     MessageSection, NameAttribute, SectionPath,
 };
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::mail::{MailError, TlsStream};
@@ -227,6 +228,38 @@ pub struct FolderStatus {
     /// Grows with every change in the folder, flags included. Only on servers with
     /// CONDSTORE.
     pub highest_modseq: Option<u64>,
+}
+
+/// How much of its storage allowance a mailbox uses, as its server reports it (QUOTA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Quota {
+    /// Bytes in use.
+    pub used: u64,
+    /// Bytes allowed; never 0.
+    pub limit: u64,
+}
+
+impl Quota {
+    /// Reads the STORAGE resource out of a GETQUOTAROOT answer. Its numbers count units of
+    /// 1024 bytes.
+    ///
+    /// # Returns
+    ///
+    /// The first quota root's storage, or `None` when no root limits storage (a limit of
+    /// 0 would mean nothing can be stored, which no real mailbox has).
+    fn from_quota_root(response: &imap::types::QuotaRootResponse) -> Option<Self> {
+        response
+            .quotas()
+            .iter()
+            .flat_map(|quota| &quota.resources)
+            .find(|resource| {
+                resource.name == imap::types::QuotaResourceName::Storage && resource.limit > 0
+            })
+            .map(|storage| Self {
+                used: storage.usage.saturating_mul(1024),
+                limit: storage.limit.saturating_mul(1024),
+            })
+    }
 }
 
 /// How a wait for changes ended.
@@ -469,6 +502,18 @@ pub trait MailStore {
     /// Returns the IMAP failure, also when the connection drops while waiting.
     fn wait_for_change(&mut self, folder: &str, timeout: Duration) -> Result<Change, MailError>;
 
+    /// How much of its storage allowance the mailbox uses: the quota of the inbox.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the server has no QUOTA extension, sets no storage limit, or will not
+    /// say.
+    ///
+    /// # Errors
+    ///
+    /// Returns other IMAP failures, such as a dropped connection.
+    fn quota(&mut self) -> Result<Option<Quota>, MailError>;
+
     /// Ends the session politely.
     ///
     /// # Errors
@@ -665,6 +710,8 @@ where
     moves: bool,
     /// The server has UIDPLUS, so UID EXPUNGE can remove chosen messages only.
     uidplus: bool,
+    /// The server has QUOTA, so it can tell how full the mailbox is.
+    quota: bool,
     /// The folder opened by the last EXAMINE.
     selected: Option<String>,
 }
@@ -685,7 +732,9 @@ where
         let condstore = capabilities.has_str("CONDSTORE") && capabilities.has_str("ENABLE");
         let moves = capabilities.has_str("MOVE");
         let uidplus = capabilities.has_str("UIDPLUS");
-        tracing::debug!(idle, condstore, moves, uidplus, "IMAP capabilities");
+        // RFC 9208 servers list QUOTA=RES-STORAGE and the like as well; every one lists QUOTA.
+        let quota = capabilities.has_str("QUOTA");
+        tracing::debug!(idle, condstore, moves, uidplus, quota, "IMAP capabilities");
         drop(capabilities);
         if condstore {
             session.run_command_and_check_ok("ENABLE CONDSTORE")?;
@@ -696,6 +745,7 @@ where
             condstore,
             moves,
             uidplus,
+            quota,
             selected: None,
         };
         store.discard_unsolicited();
@@ -1014,6 +1064,20 @@ where
         }
     }
 
+    fn quota(&mut self) -> Result<Option<Quota>, MailError> {
+        if !self.quota {
+            return Ok(None);
+        }
+        let quota = match self.session.get_quota_root("INBOX") {
+            Ok(response) => Quota::from_quota_root(&response),
+            // The server will not tell, e.g. because no quota applies to the inbox.
+            Err(imap::Error::No(_) | imap::Error::Bad(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.discard_unsolicited();
+        Ok(quota)
+    }
+
     fn logout(&mut self) -> Result<(), MailError> {
         Ok(self.session.logout()?)
     }
@@ -1209,6 +1273,8 @@ pub(crate) mod fake {
         pub refuse_writes: bool,
         pub condstore: bool,
         pub idle: Vec<Change>,
+        /// What the server reports as the mailbox's quota.
+        pub quota: Option<Quota>,
         open: Option<usize>,
     }
 
@@ -1454,6 +1520,10 @@ pub(crate) mod fake {
             Ok(self.idle.remove(0))
         }
 
+        fn quota(&mut self) -> Result<Option<Quota>, MailError> {
+            Ok(self.quota)
+        }
+
         fn logout(&mut self) -> Result<(), MailError> {
             Ok(())
         }
@@ -1542,6 +1612,10 @@ pub(crate) mod fake {
             timeout: Duration,
         ) -> Result<Change, MailError> {
             self.server().wait_for_change(folder, timeout)
+        }
+
+        fn quota(&mut self) -> Result<Option<Quota>, MailError> {
+            self.server().quota()
         }
 
         fn logout(&mut self) -> Result<(), MailError> {
@@ -1734,6 +1808,55 @@ mod tests {
             matches!(error, MailError::FolderUnavailable { .. }),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_quota_is_the_storage_of_the_inbox_quota_root_in_bytes() {
+        let (mut store, sent) = scripted_store(
+            "a1 OK LOGIN completed\r\n* CAPABILITY IMAP4rev1 QUOTA\r\na2 OK Done\r\n",
+            concat!(
+                "* QUOTAROOT INBOX \"User quota\"\r\n",
+                "* QUOTA \"User quota\" (MESSAGE 410 100000 STORAGE 6606028 15728640)\r\n",
+                "a3 OK Getquotaroot completed\r\n",
+            ),
+        );
+
+        let quota = store.quota().expect("quota");
+
+        assert_eq!(
+            quota,
+            Some(Quota {
+                used: 6_606_028 * 1024,
+                limit: 15 * 1024 * 1024 * 1024,
+            })
+        );
+        let commands = sent_commands(&sent);
+        assert!(commands.contains("a3 GETQUOTAROOT"), "{commands}");
+        assert!(commands.contains("INBOX"), "{commands}");
+    }
+
+    #[test]
+    fn no_quota_is_reported_unless_the_server_limits_storage() {
+        // Without the QUOTA capability nothing is asked.
+        let (mut store, sent) = scripted_store(
+            "a1 OK LOGIN completed\r\n* CAPABILITY IMAP4rev1\r\na2 OK Done\r\n",
+            "",
+        );
+        assert_eq!(store.quota().expect("no quota"), None);
+        assert!(!sent_commands(&sent).contains("QUOTA"));
+
+        // A refusal, then a quota that only counts messages.
+        let (mut store, _) = scripted_store(
+            "a1 OK LOGIN completed\r\n* CAPABILITY IMAP4rev1 QUOTA\r\na2 OK Done\r\n",
+            concat!(
+                "a3 NO Quota root does not exist\r\n",
+                "* QUOTAROOT INBOX \"User quota\"\r\n",
+                "* QUOTA \"User quota\" (MESSAGE 410 100000)\r\n",
+                "a4 OK Getquotaroot completed\r\n",
+            ),
+        );
+        assert_eq!(store.quota().expect("refused"), None);
+        assert_eq!(store.quota().expect("messages only"), None);
     }
 
     #[test]

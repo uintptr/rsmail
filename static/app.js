@@ -193,6 +193,20 @@ function formatBytes(size) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// A mailbox size, in the same 1024-based units as formatBytes: one decimal below 100 of
+// the unit ("6.3 GB", "15 GB"), none from there ("146 MB").
+function formatStorage(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit > 0 && value < 100 ? 1 : 0;
+  return `${value.toLocaleString([], { maximumFractionDigits: digits })} ${units[unit]}`;
+}
+
 // The size of a received attachment, which the server counts in base64, about 4/3 of the
 // file itself.
 function formatSize(bytes) {
@@ -268,6 +282,7 @@ function render() {
   } else {
     view.title.textContent = active.label;
     renderStatus();
+    renderQuota();
   }
 }
 
@@ -328,8 +343,18 @@ function buildMailView(account) {
   // hidden live region only lets screen readers hear about problems.
   const status = element('p', { class: 'visually-hidden', role: 'status' });
   const folderList = element('ul', { class: 'folder-list' });
+  // How full the mailbox is; filled by renderQuota, hidden until the server reports a quota.
+  const quotaWords = element('span', {});
+  const quotaShare = element('span', { class: 'quota-share' });
+  const quotaFill = element('div', { class: 'quota-fill' });
+  const quotaBar = element('div', {
+    class: 'quota-bar', role: 'meter', 'aria-label': 'Mail storage',
+    'aria-valuemin': '0', 'aria-valuemax': '100',
+  }, quotaFill);
+  const quota = element('div', { class: 'quota', hidden: '' },
+    element('div', { class: 'quota-words' }, quotaWords, quotaShare), quotaBar);
   const foldersPane = element('div', { class: 'pane folders-pane', role: 'navigation', 'aria-label': 'Folders' },
-    element('div', { class: 'pane-head' }, title, refresh), status, folderList);
+    element('div', { class: 'pane-head' }, title, refresh), status, folderList, quota);
 
   const listTitle = element('h2', {});
   // Only in Trash and Junk, disabled while empty. Right after the title, so the buttons
@@ -408,6 +433,7 @@ function buildMailView(account) {
 
   return {
     accountId: account.id, root, title, refresh, status, folderList, foldersPane,
+    quota, quotaWords, quotaShare, quotaBar, quotaFill,
     listPane, listTitle, emptyFolder, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
     resizeObserver, searchInput, searchScope,
   };
@@ -435,6 +461,7 @@ function openMailView(account) {
   dom.content.replaceChildren(view.root);
   applyPaneSizes();
   renderStatus();
+  renderQuota();
   renderFolders();
   renderMessages();
   renderReader();
@@ -796,6 +823,40 @@ function forgetSearchWork() {
   searchWork.indexing = 0;
   searchWork.reading.clear();
   renderSpinner();
+}
+
+// The active account's quota, under its folders. The bar is grey until QUOTA_HIGH percent,
+// then orange; from QUOTA_FULL it is red and the words say so.
+const QUOTA_HIGH = 80;
+const QUOTA_FULL = 95;
+
+function renderQuota() {
+  if (!view) return;
+  const quota = activeAccount()?.quota;
+  view.quota.hidden = !quota;
+  if (!quota) return;
+  const fraction = quota.used / quota.limit;
+  const share = Math.round(fraction * 100);
+  const words = `${formatStorage(quota.used)} of ${formatStorage(quota.limit)}`;
+  let level = '';
+  let shareText = `${share}%`;
+  if (share >= 100) {
+    level = 'full';
+    shareText = 'Full';
+  } else if (share >= QUOTA_FULL) {
+    level = 'full';
+    shareText = 'Almost full';
+  } else if (share >= QUOTA_HIGH) {
+    level = 'high';
+  }
+  view.quota.dataset.level = level;
+  view.quota.title = `Mail storage on the server: ${words} (${share}%)`;
+  view.quotaWords.textContent = words;
+  view.quotaShare.textContent = shareText;
+  // The exact share, so a little use still shows as a sliver.
+  view.quotaFill.style.width = `${Math.min(fraction * 100, 100)}%`;
+  view.quotaBar.setAttribute('aria-valuenow', String(Math.min(share, 100)));
+  view.quotaBar.setAttribute('aria-valuetext', `${words}, ${shareText}`);
 }
 
 function renderFolders() {
@@ -2202,6 +2263,12 @@ function handleLiveMessage(message) {
       else searchWork.reading.delete(event.account_id);
       renderSpinner();
       break;
+    case 'quota_changed': {
+      const account = state.accounts.find((candidate) => candidate.id === event.account_id);
+      if (account) account.quota = event.quota;
+      if (isActive) renderQuota();
+      break;
+    }
     default:
       break;
   }

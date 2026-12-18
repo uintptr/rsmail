@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::crypto::{CryptoError, SecretCipher};
 use crate::db::{AccountId, UserId};
+use crate::remote::Quota;
 
 /// Columns read into an [`AccountView`], in the order `view_from_row` expects. A macro rather
 /// than a `const` so `concat!` can build each SQL string at compile time.
@@ -16,7 +17,8 @@ macro_rules! view_columns {
         "id, label, email, display_name, login, imap_host, imap_port, smtp_host, smtp_port, \
          checked_at, last_error, \
          (SELECT coalesce(sum(unread), 0) FROM folders \
-          WHERE folders.account_id = accounts.id AND folders.role = 'inbox'), signature"
+          WHERE folders.account_id = accounts.id AND folders.role = 'inbox'), signature, \
+         quota_used, quota_limit"
     };
 }
 
@@ -156,6 +158,8 @@ pub struct AccountView {
     unread: u32,
     /// Added to new messages and replies, in Markdown.
     signature: String,
+    /// How full the mailbox is, when its server says.
+    quota: Option<Quota>,
 }
 
 impl AccountView {
@@ -185,7 +189,16 @@ fn view_from_row(row: &Row<'_>) -> rusqlite::Result<AccountView> {
         status: AccountStatus::from_columns(row.get(9)?, row.get(10)?),
         unread: row.get(11)?,
         signature: row.get(12)?,
+        quota: quota_from_columns(row.get(13)?, row.get(14)?),
     })
+}
+
+/// A stored quota. The `?` on an `Option` returns `None` from the function, like `?` on a
+/// `Result` returns the error: no quota unless both columns hold sensible numbers.
+fn quota_from_columns(used: Option<i64>, limit: Option<i64>) -> Option<Quota> {
+    let used = u64::try_from(used?).ok()?;
+    let limit = u64::try_from(limit?).ok().filter(|limit| *limit > 0)?;
+    Some(Quota { used, limit })
 }
 
 /// What a worker needs to log in to an account's servers.
@@ -478,6 +491,34 @@ pub fn record_check(
     }))
 }
 
+/// Saves an account's quota as its server last reported it, `None` for no storage limit.
+///
+/// # Returns
+///
+/// Whether it differs from the one stored before; `false` for a deleted account.
+///
+/// # Errors
+///
+/// Returns the database error if the update fails.
+pub fn record_quota(
+    conn: &Connection,
+    id: AccountId,
+    quota: Option<Quota>,
+) -> rusqlite::Result<bool> {
+    // SQLite integers are signed. Past i64::MAX bytes (8 EiB) every mailbox is the same.
+    let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+    let used = quota.map(|quota| column(quota.used));
+    let limit = quota.map(|quota| column(quota.limit));
+    // `IS NOT` compares NULLs as values, where `!=` would give NULL (not true).
+    let changed = conn
+        .prepare_cached(
+            "UPDATE accounts SET quota_used = ?2, quota_limit = ?3 \
+             WHERE id = ?1 AND (quota_used IS NOT ?2 OR quota_limit IS NOT ?3)",
+        )?
+        .execute(params![id, used, limit])?;
+    Ok(changed > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::SecretBox;
@@ -649,6 +690,42 @@ mod tests {
         );
         assert_eq!(passed, Some((owner, AccountStatus::Connected)));
         assert_eq!(gone, None);
+    }
+
+    #[test]
+    fn a_quota_is_kept_and_reported_only_when_it_changes() {
+        let conn = test_connection();
+        let owner = user(&conn, "joe");
+        let id = create(&conn, &cipher(), owner, &input(json!({})))
+            .expect("created")
+            .id();
+        let quota = Quota {
+            used: 6_000_000_000,
+            limit: 16_000_000_000,
+        };
+        let listed = |conn: &Connection| {
+            let accounts = list(conn, owner).expect("listed");
+            serde_json::to_value(&accounts[0]).expect("serializes")["quota"].clone()
+        };
+
+        let unknown = listed(&conn);
+        let first = record_quota(&conn, id, Some(quota)).expect("recorded");
+        let again = record_quota(&conn, id, Some(quota)).expect("recorded");
+        let shown = listed(&conn);
+        let dropped = record_quota(&conn, id, None).expect("recorded");
+        let gone_again = record_quota(&conn, id, None).expect("recorded");
+        let hidden = listed(&conn);
+
+        assert_eq!(unknown, json!(null));
+        assert!(first);
+        assert!(!again);
+        assert_eq!(
+            shown,
+            json!({"used": 6_000_000_000_u64, "limit": 16_000_000_000_u64})
+        );
+        assert!(dropped);
+        assert!(!gone_again);
+        assert_eq!(hidden, json!(null));
     }
 
     #[test]

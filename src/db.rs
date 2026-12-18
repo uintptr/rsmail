@@ -333,6 +333,12 @@ CREATE TRIGGER search_attachment_text AFTER UPDATE OF text ON attachments
     INSERT INTO search_queue (message_id) VALUES (new.message_id);
 END;
 "#,
+    r#"
+-- How full the mailbox is, in bytes, as its IMAP server last reported it (QUOTA). Both
+-- NULL when the server reports no storage limit, or has not been asked yet.
+ALTER TABLE accounts ADD COLUMN quota_used INTEGER;
+ALTER TABLE accounts ADD COLUMN quota_limit INTEGER;
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

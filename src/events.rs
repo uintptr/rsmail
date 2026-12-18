@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::accounts::AccountStatus;
 use crate::db::{AccountId, DraftId, FolderId, MessageId, UserId};
 use crate::mailbox::Arrival;
+use crate::remote::Quota;
 
 /// How often an idle WebSocket gets a ping, so proxies do not close it as idle.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -114,6 +115,13 @@ pub enum Event<'a> {
         account_id: AccountId,
         /// How many attachments are left to read, the coming batch included.
         left: usize,
+    },
+    /// The mail server reported a different quota for an account after a sync.
+    QuotaChanged {
+        /// The account.
+        account_id: AccountId,
+        /// How full its mailbox is; `None` when the server reports no storage limit.
+        quota: Option<Quota>,
     },
 }
 
