@@ -21,11 +21,12 @@ use crate::compose::{self, Built, Outgoing, OutgoingFile};
 use crate::db::{AccountId, DraftId, FolderId, MessageId, UserId};
 use crate::drafts::{self, Copied, Pending};
 use crate::events::Event;
+use crate::extract::{self, ToRead};
 use crate::mail::MailError;
-use crate::mailbox::{self, MessageFlag};
+use crate::mailbox::{self, MessageFlag, Place};
 use crate::mime;
 use crate::notify::Notice;
-use crate::remote::{Change, Flags, MailStore, Section};
+use crate::remote::{Change, Flags, MailStore, Section, Summary};
 use crate::services::Services;
 use crate::sync::{self, SyncError, SyncEvent};
 
@@ -41,6 +42,10 @@ const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
 const GMAIL_IMAP: &str = "imap.gmail.com";
 /// Most messages in one `SetFlags` job.
 const FLAG_BATCH: usize = 500;
+
+/// A message's structure, and sections of it as fetched (`None` where the server sent
+/// nothing).
+type Fetched = (Summary, Vec<(Section, Option<Vec<u8>>)>);
 
 /// Work for an account's worker. Stored as JSON, tagged by `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +137,9 @@ pub enum Job {
         /// The copy's Message-ID, without angle brackets.
         message_id: String,
     },
+    /// Read the text of a batch of attachments for search (extract.rs), then queue the
+    /// next batch.
+    ReadAttachments,
 }
 
 /// Queues `job` for `account`, unless the same job is already waiting. Call
@@ -469,6 +477,10 @@ impl<'a> Worker<'a> {
         );
         match outcome {
             Ok(true) => enqueue(&*self.services.pool.get()?, account, Job::Sync),
+            // Synced: new mail may bring attachments to read.
+            Ok(false) if !self.services.readable.is_empty() => {
+                enqueue(&*self.services.pool.get()?, account, Job::ReadAttachments)
+            }
             Ok(false) => Ok(()),
             Err(error) => {
                 tracing::warn!(?account, "sync failed: {error:#}");
@@ -646,30 +658,18 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Downloads parts of a message into the cache, skipping those already there.
-    fn download_parts(&mut self, message: MessageId, sections: &[String]) -> anyhow::Result<()> {
-        let (place, missing) = {
-            let conn = self.services.pool.get()?;
-            let missing: Vec<String> = sections
-                .iter()
-                .filter(|section| {
-                    let key = cache::stored_key(&conn, message, section).ok().flatten();
-                    !key.is_some_and(|key| self.services.cache.has(&key))
-                })
-                .cloned()
-                .collect();
-            (mailbox::places(&conn, message)?.into_iter().next(), missing)
-        };
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let place = place.context("the message is no longer on the server")?;
-        let wanted: Vec<Section> = missing
-            .iter()
-            .map(|section| section.parse())
-            .collect::<Result<_, _>>()?;
-        // The structure first: it gives each part's encoding and size. Parts too large to
-        // hold in memory are not fetched.
+    /// Fetches sections of the message at `place`, with its structure, which gives each
+    /// part's encoding and size. Parts too large to hold in memory are not fetched.
+    ///
+    /// # Returns
+    ///
+    /// The structure, and each section fetched with its content (`None` where the server
+    /// sent nothing); `None` if the message or the account is gone.
+    fn fetch_sections(
+        &mut self,
+        place: &Place,
+        wanted: &[Section],
+    ) -> anyhow::Result<Option<Fetched>> {
         let fetched = self.on_server(|store| {
             store.examine(&place.name)?;
             let Some(summary) = store.summaries(&[place.uid])?.pop() else {
@@ -695,7 +695,33 @@ impl<'a> Worker<'a> {
                 fits.into_iter().zip(contents).collect::<Vec<_>>(),
             )))
         })?;
-        let Some((summary, contents)) = fetched.flatten() else {
+        // `flatten` turns "no account" and "no message" into one `None`.
+        Ok(fetched.flatten())
+    }
+
+    /// Downloads parts of a message into the cache, skipping those already there.
+    fn download_parts(&mut self, message: MessageId, sections: &[String]) -> anyhow::Result<()> {
+        let (place, missing) = {
+            let conn = self.services.pool.get()?;
+            let missing: Vec<String> = sections
+                .iter()
+                .filter(|section| {
+                    let key = cache::stored_key(&conn, message, section).ok().flatten();
+                    !key.is_some_and(|key| self.services.cache.has(&key))
+                })
+                .cloned()
+                .collect();
+            (mailbox::places(&conn, message)?.into_iter().next(), missing)
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let place = place.context("the message is no longer on the server")?;
+        let wanted: Vec<Section> = missing
+            .iter()
+            .map(|section| section.parse())
+            .collect::<Result<_, _>>()?;
+        let Some((summary, contents)) = self.fetch_sections(&place, &wanted)? else {
             anyhow::bail!("the message is no longer on the server");
         };
         let conn = self.services.pool.get()?;
@@ -723,6 +749,115 @@ impl<'a> Worker<'a> {
         }
         if cache::evict(&conn, self.services.cache.limit())? > 0 {
             self.services.cache.sweep(&conn)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the text of one message's attachments, in `group`.
+    ///
+    /// # Returns
+    ///
+    /// Each attachment's text, `None` where it has none or could not be read.
+    fn read_texts(&mut self, group: &[ToRead]) -> anyhow::Result<Vec<Option<String>>> {
+        let Some(first) = group.first() else {
+            return Ok(Vec::new());
+        };
+        let place = mailbox::places(&*self.services.pool.get()?, first.message)?
+            .into_iter()
+            .next();
+        let wanted: Vec<Section> = group
+            .iter()
+            .map(|item| item.section.parse())
+            .collect::<Result<_, _>>()?;
+        let fetched = match place {
+            Some(place) => self.fetch_sections(&place, &wanted)?,
+            None => None,
+        };
+        Ok(wanted
+            .iter()
+            .zip(group)
+            .map(|(section, item)| {
+                let (summary, contents) = fetched.as_ref()?;
+                let part = summary.parts.iter().find(|part| part.section == *section)?;
+                let (_, content) = contents.iter().find(|(fetched, _)| fetched == section)?;
+                extract::text_of(item.format, part, content.as_deref()?)
+            })
+            .collect())
+    }
+
+    /// Reads the text of a batch of attachments for search, newest mail first, within the
+    /// account's daily allowance. The next batch is queued behind the jobs that came in
+    /// meanwhile, or, once the allowance is spent, for when it grows again.
+    fn read_attachments(&mut self) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let now = sync::unix_now();
+        let (batch, spent, first) = {
+            let conn = self.services.pool.get()?;
+            let (spent, first) = extract::spent(&conn, self.account, now)?;
+            let batch =
+                extract::to_read(&conn, self.account, &self.services.readable, extract::BATCH)?;
+            (batch, spent, first)
+        };
+        // As many as the allowance has room for, in order.
+        let mut left = extract::DAILY_BYTES.saturating_sub(spent);
+        let mut fitting = Vec::new();
+        for item in &batch {
+            if item.size > left {
+                break;
+            }
+            left -= item.size;
+            fitting.push(item.clone());
+        }
+        if fitting.is_empty() {
+            if !batch.is_empty() {
+                // It grows again a day after the first download it counts.
+                let at = first.unwrap_or(now) + extract::DAY;
+                enqueue_at(
+                    &*self.services.pool.get()?,
+                    self.account,
+                    Job::ReadAttachments,
+                    at,
+                )?;
+            }
+            return Ok(());
+        }
+        let mut read = 0;
+        let mut with_text = 0;
+        // The batch is sorted by message: one download per message.
+        for group in fitting.chunk_by(|a, b| a.message == b.message) {
+            if started.elapsed() > extract::BATCH_TIME {
+                break;
+            }
+            let texts = self.read_texts(group);
+            let conn = self.services.pool.get()?;
+            // A message the server will not give is marked read too, so it cannot hold
+            // up the ones after it; the error stops the batch until the next sync.
+            let failed = texts.as_ref().err().map(|error| format!("{error:#}"));
+            let texts = texts.unwrap_or_default();
+            for (index, item) in group.iter().enumerate() {
+                let text = texts.get(index).cloned().flatten();
+                with_text += usize::from(text.is_some());
+                extract::save(
+                    &conn,
+                    item.message,
+                    &item.section,
+                    text.as_deref(),
+                    sync::unix_now(),
+                )?;
+            }
+            read += group.len();
+            if let Some(error) = failed {
+                anyhow::bail!("reading attachments: {error}");
+            }
+        }
+        tracing::debug!(account = ?self.account, read, with_text, "read attachments for search");
+        // A full batch, or one cut short, leaves more to read.
+        if read < batch.len() || batch.len() == extract::BATCH {
+            enqueue(
+                &*self.services.pool.get()?,
+                self.account,
+                Job::ReadAttachments,
+            )?;
         }
         Ok(())
     }
@@ -1063,6 +1198,7 @@ impl<'a> Worker<'a> {
             Job::Send { draft } => self.send(draft),
             Job::SaveDraft { draft } => self.save_draft(draft),
             Job::DeleteDraftCopy { message_id } => self.delete_draft_copy(&message_id),
+            Job::ReadAttachments => self.read_attachments(),
         }
     }
 
@@ -1488,10 +1624,12 @@ pub(crate) mod tests {
     use crate::crypto::SecretCipher;
     use crate::db::{UserId, test_pool};
     use crate::events::EventBus;
+    use crate::extract::{Readable, TextKind};
     use crate::mail::MailConnector;
     use crate::notify::Notifier;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
     use crate::remote::{Flags, Role};
+    use crate::search::SearchIndex;
 
     /// Accepts the password "right" and refuses anything else, without any network. Each
     /// session works on a copy of `server`, which starts with one message in the inbox.
@@ -1573,6 +1711,8 @@ pub(crate) mod tests {
             }),
             notifier,
             cache: PartCache::temporary(1024 * 1024),
+            search: SearchIndex::in_memory(),
+            readable: Readable::new(&[TextKind::Pdf, TextKind::Text]),
         });
         TestServices {
             services,
@@ -2648,5 +2788,147 @@ pub(crate) mod tests {
         drop(conn);
         drain(services, account).expect("deleted");
         assert!(folder_messages(&test, "Drafts").is_empty());
+    }
+
+    /// The text read from `message`'s attachments: section, text.
+    fn attachment_texts(services: &Services, message: MessageId) -> Vec<(String, Option<String>)> {
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .prepare("SELECT section, text FROM attachments WHERE message_id = ?1 ORDER BY section")
+            .expect("query")
+            .query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("texts")
+    }
+
+    #[test]
+    fn the_text_of_attachments_is_read_after_a_sync_and_found_by_search() {
+        use base64::Engine as _;
+
+        let test = test_services();
+        let services = &test.services;
+        let mut message = FakeMessage::with_image_and_pdf(1, "logo@x");
+        // A real PDF for part 3, and a calendar invitation sent as "a file".
+        let pdf = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("../tests/fixtures/survey.pdf"));
+        message.parts[2].1 = pdf.into_bytes();
+        let invite = message.parts[2].0.clone();
+        message.parts.push((
+            crate::remote::Part {
+                section: Section::Part(vec![4]),
+                mime_type: "application/octet-stream".to_owned(),
+                encoding: "7bit".to_owned(),
+                filename: Some("invite.ics".to_owned()),
+                ..invite
+            },
+            b"BEGIN:VEVENT\r\nSUMMARY:Harbour offsite\r\nEND:VEVENT\r\n".to_vec(),
+        ));
+        test.server.lock().expect("server lock").folders[0].messages = vec![message];
+        let (_, account) = account_with_password(services, "right");
+
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("synced, then read");
+        crate::search::index_now(services);
+
+        let message = first_message(services);
+        let texts = attachment_texts(services, message);
+        let inbox: FolderId = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row("SELECT id FROM folders WHERE role = 'inbox'", [], |row| {
+                row.get(0)
+            })
+            .expect("the inbox");
+        let found = services
+            .search
+            .search(
+                &crate::search::SearchText::parse("harbour elevation "),
+                &[inbox],
+                0,
+                sync::unix_now(),
+            )
+            .expect("searched");
+        assert_eq!(texts[0], ("2".to_owned(), None), "an image has no text");
+        assert!(
+            texts[1]
+                .1
+                .as_deref()
+                .is_some_and(|text| text.contains("elevation survey")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts[2],
+            ("4".to_owned(), Some("Harbour offsite".to_owned()))
+        );
+        assert_eq!(found.newest, [i64::from(message)]);
+        assert!(pending(services).is_empty(), "nothing left to read");
+
+        let conn = services.pool.get().expect("connection");
+        conn.execute(
+            "UPDATE attachments SET text = NULL, text_read_at = NULL",
+            [],
+        )
+        .expect("reset");
+        let waiting = extract::to_read(&conn, account, &services.readable, 10).expect("read");
+        conn.execute("UPDATE folders SET role = 'junk' WHERE role = 'inbox'", [])
+            .expect("moved");
+        let in_junk = extract::to_read(&conn, account, &services.readable, 10).expect("read");
+        assert_eq!(
+            waiting.len(),
+            2,
+            "the PDF and the invitation, not the image"
+        );
+        assert!(in_junk.is_empty(), "mail only in Junk waits");
+    }
+
+    #[test]
+    fn a_spent_allowance_waits_a_day_from_its_first_download() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account, message) = synced_with_attachments(&test);
+        let now = sync::unix_now();
+        let conn = services.pool.get().expect("connection");
+        // The PDF read after the sync took the whole day's allowance an hour ago, and a
+        // text file has come since.
+        conn.execute(
+            "UPDATE attachments SET size = ?1, text_read_at = ?2 WHERE section = '3'",
+            params![
+                i64::try_from(extract::DAILY_BYTES).expect("fits"),
+                now - 3600
+            ],
+        )
+        .expect("spent");
+        conn.execute(
+            "INSERT INTO attachments (message_id, section, filename, mime_type, size) \
+             VALUES (?1, '4', 'notes.txt', 'text/plain', 10)",
+            [message],
+        )
+        .expect("added");
+        drop(conn);
+
+        queue(services, account, &[Job::ReadAttachments]);
+        drain(services, account).expect("ran");
+
+        let notes = attachment_texts(services, message)[2].clone();
+        let conn = services.pool.get().expect("connection");
+        let waiting: Vec<(String, i64)> = conn
+            .prepare("SELECT payload, run_at FROM jobs")
+            .expect("query")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("jobs");
+        assert_eq!(
+            waiting,
+            [(
+                r#"{"kind":"read_attachments"}"#.to_owned(),
+                now - 3600 + extract::DAY
+            )]
+        );
+        assert_eq!(notes, ("4".to_owned(), None), "not read yet");
     }
 }

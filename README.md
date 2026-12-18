@@ -17,6 +17,11 @@ a SQLite database, the attachment cache and an encryption key.
 
 - **Fast.** Every view is served from the local copy. Opening a folder or a message
   never waits on IMAP.
+- **Search as you type**, across all folders or just the open one, from an index the
+  server keeps up to date in the background. Subjects, senders, recipients, bodies,
+  attachment names and the text inside PDFs and other attachments are searched, the
+  best matches come first, matched words are marked, and a small typo still finds the
+  message.
 - **Mail arrives on its own.** The server syncs all accounts all the time, with IMAP IDLE
   where the server supports it. New mail shows up in open tabs at once, and can raise a
   browser notification or a push through [ntfy](https://ntfy.sh) (tapping it opens
@@ -90,6 +95,7 @@ from `.env`. The ones that matter most:
 | `RSMAIL_TRUSTED_PROXIES` | Addresses allowed to connect and name the user. The compose file sets `gateway`, the Docker host. |
 | `RSMAIL_SECRET_KEY_FILE` | The key that encrypts mail passwords (the compose file passes `secret_key` as a Docker secret). |
 | `RSMAIL_CACHE_MB` | Disk space for downloaded attachments, default 1024 MiB. |
+| `RSMAIL_ATTACHMENT_TEXT` | Attachments whose text is downloaded in the background and searched: `pdf`, `text` (plain text, CSV, HTML, invitations, attached emails), `office`, `opendocument`, comma-separated, or `none`. Default `pdf,text`. |
 
 The full list is in [DESIGN.md](DESIGN.md#configuration), and `rsmail --help` prints it
 too. Everything else (layout, notifications, trusted senders and so on) is set per user
@@ -126,7 +132,9 @@ Then open http://localhost:8080.
 One process and one SQLite file (WAL mode). Request threads only read the database and
 queue jobs; background threads do all the network work: a watcher per account waits for
 new mail with IDLE, and a worker per account syncs, downloads attachments, sends mail
-and applies flags and moves. A WebSocket carries live updates to the open tabs.
+and applies flags and moves. An indexer thread keeps a [tantivy](https://github.com/quickwit-oss/tantivy)
+search index next to the database in step with it. A WebSocket carries live updates to
+the open tabs.
 
 The code is synchronous Rust (`rouille`, `rusqlite`, `imap`, `lettre`, `ureq`), and the
 page is plain JavaScript with [Pico CSS](https://picocss.com), with no build step; the

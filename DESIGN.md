@@ -26,7 +26,7 @@ Code rules are in `CLAUDE_RUST.md`: synchronous code only, `rouille`, `rusqlite`
 | Compose | Markdown, sent as `multipart/alternative` (plain text plus HTML made by `pulldown-cmark`). |
 | Spell check | The browser's built-in spell checker on the compose textarea. |
 | New-mail alerts | Live update in the open tab, browser notifications, and ntfy push. |
-| Local copy | All headers and all message text. Attachments are downloaded when opened. |
+| Local copy | All headers and all message text. Attachments are downloaded when opened; for search, the text inside PDF and text attachments is read in the background (its own daily allowance), and only the text is kept. |
 | Account UI | One account at a time, with a SnappyMail-style switcher. No unified inbox in v1. |
 | Not in v1 | Unified inbox, conversation threads, send-as aliases, address autocomplete, OAuth2. |
 
@@ -52,14 +52,24 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
 ### Threads
 
 - **Request threads** (rouille). Handlers return `Result<Response, AppError>`. They never
-  talk to IMAP, SMTP or ntfy.
+  talk to IMAP, SMTP or ntfy. rouille's handlers and types run in rsmail's own short
+  request loop (`server.rs`) instead of rouille's server, for one reason: the listening
+  socket is made with Nagle's algorithm off (`TCP_NODELAY`, which accepted connections
+  inherit). tiny_http, under rouille, writes a response in pieces of 1 KiB; with Nagle on,
+  each piece waits for the client to acknowledge the previous one, which a client delays
+  by up to 40 ms on a kept connection. Direct connections and proxies that keep
+  connections to rsmail open (Caddy, Traefik, cloudflared) lost those 40 ms on every
+  response over 1 KiB. The loop reads a request body whole (at most one upload, 25 MiB)
+  before the handler runs, since rouille's request type can only be built that way; a
+  WebSocket upgrade has no body to read.
 - **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
   a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
   MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, downloads of
   attachments and inline images (`FetchParts`), a message's whole header block
   (`FetchHeaders`), re-reading old messages (`Refresh`),
-  sending (`Send`), and copying drafts to the Drafts folder (`SaveDraft`,
-  `DeleteDraftCopy`). A job can wait for a time (`jobs.run_at`): the worker sleeps until
+  sending (`Send`), copying drafts to the Drafts folder (`SaveDraft`,
+  `DeleteDraftCopy`), and reading the text inside attachments for search
+  (`ReadAttachments`, below). A job can wait for a time (`jobs.run_at`): the worker sleeps until
   the first one is due. Its IMAP session is kept between jobs and closed after 5 minutes
   without work. A kept session that fails is replaced once, at once. A
   connection check (it follows every save) closes the session, which may use an old
@@ -93,6 +103,14 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
     again in N, or dropped. A sync that stores new inbox mail logs how many messages
     came, how many are news, and how many were already read on arrival (no push for
     those); after a first sync, that it is not news. No sender or subject is logged.
+
+- **Search indexer**. One thread keeps the search index (below) in step with SQLite.
+  Triggers add a row to `search_queue` whenever a message's searched text changes, it
+  moves between folders, gains an attachment or is deleted. Every 250 ms the thread
+  takes up to 2000 queued rows, writes their entries again (or deletes them), commits,
+  and deletes the rows it handled: a crash in between only means doing them again. A
+  failure is retried after 30 s. Flag changes queue nothing, since the index holds no
+  flags.
 
 Each account uses at most 2 IMAP connections, which keeps it under provider limits
 (Gmail allows 15 per account).
@@ -191,9 +209,9 @@ messages        (id, account_id, message_id, date, subject, from_name, from_addr
                  headers)        -- the whole header block, once the user asked for it
 folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
 attachments     (message_id, section, filename, mime_type, size, content_id, inline,
-                 cache_key, cache_size, used_at)     -- cache_*: the downloaded copy
-messages_fts    FTS5 over (subject, sender, recipients, body), contentless, kept in step
-                by triggers on messages
+                 cache_key, cache_size, used_at,     -- cache_*: the downloaded copy
+                 text, text_read_at)                 -- the text read for search
+search_queue    (seq, message_id)     -- messages whose search entry must be rewritten
 jobs            (id, account_id, payload, run_at) -- deleted once run; results go to their rows
 drafts          (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, body (Markdown),
                  answering, in_reply_to, refs, saved_id, version, saved_version,
@@ -216,6 +234,77 @@ draft_files     (id, draft_id, filename, mime_type, size, cache_key,
   those with HTML and attachments, whose `cid:` images the cleaner had removed). Opening
   one reads it again from the server (`Refresh` job) and replaces its bodies and parts.
 - The schema version is tracked with `PRAGMA user_version`, and migrations run at startup.
+
+### Search index
+
+Search uses a [tantivy](https://github.com/quickwit-oss/tantivy) index in `search/` next to
+the database. SQLite stays the only source of truth: the index can be deleted at any time
+and is rebuilt from it at the next start.
+
+- **What it holds.** One entry per message: its row id, every folder holding it, its date,
+  and six searched fields, each worth more or less in the ranking: subject and sender
+  (3), attachment names (2), recipients (1.5), body (1, its first MiB), and the text
+  inside its attachments (1, the first MiB, below). It stores no text,
+  only the words' postings, so it stays small: 72 MB for 200,000 messages (546 MB of
+  text), built in 12 s. Words are lowercased, without accents, split on anything not a
+  letter or a digit; words of 40 bytes or more (base64 and the like) are left out.
+- **Version.** `search/rsmail-index-version` names the index's layout. When the code
+  expects another (`INDEX_VERSION` changed), startup deletes the index, makes an empty
+  one and queues every message; the indexer fills it while the app runs. A directory
+  that holds neither an index nor that file is never deleted: startup fails instead.
+- **Matching.** Every word must match, in any field. The last word, while it has no space
+  after it, also matches as the start of a longer word, so results come as the user
+  types. When nothing matches as typed, words of 4 letters or more also match words one
+  typo away (an added, missing, wrong or swapped letter), and the list says *close
+  matches*. At most 8 words count.
+- **Order.** Results come newest first, 50 per page (`offset` for the next). When there
+  are 8 or more, the first page starts with the 3 best matches, picked from the 20 best
+  by BM25 score with a boost for recent mail (twice for today's, 1.5 times for last
+  month's).
+- **Scope.** All folders of the account but Trash and Junk, or only the open folder. A
+  message in several folders (Gmail labels) is listed once, from the open folder if it
+  is there, else not from All Mail if it can be helped.
+- **`GET /api/search`** (`account`, `q`, optional `folder`, `open`, `offset`) answers the
+  count, the top hits, the page, the next offset and whether typos were allowed. The
+  rows come from SQLite, so a message deleted since it was indexed is skipped. Each row
+  carries its subject, sender and an excerpt (about 180 characters around the body's
+  first match, else around the first match in an attachment's text, after the file's
+  name) as parts that alternate plain and matched, so the page marks matches
+  without handling HTML. On 200,000 messages where nearly every word is in nearly every
+  message (a worst case), a search answers in 7 to 15 ms, 40 ms for a single letter.
+
+### Attachment text
+
+The text inside attachments is searched too (`extract.rs`). Which kinds is a setting
+(`RSMAIL_ATTACHMENT_TEXT`): `pdf`; `text` (plain text, CSV, HTML, calendar invitations,
+attached emails); `office` (.docx, .xlsx, .pptx); `opendocument` (.odt, .ods, .odp); or
+`none`. The default is `pdf,text`. An attachment's kind comes from its MIME type, or from
+its file name's extension when the type only says "a file" (`application/octet-stream`).
+
+- **When.** After each sync, the account's worker queues `ReadAttachments`. A run reads
+  at most 10 attachments, or 5 s worth, newest mail first, then queues the next run
+  behind whatever the user queued meanwhile (sending, moving), so those never wait long.
+  Attachments over 10 MiB are skipped, and so is mail only in Trash or Junk until it
+  leaves them.
+- **Allowance.** Each account downloads at most 500 MiB of attachments for text in any 24
+  hours, a small share of what providers allow (Gmail: 2.5 GB a day over IMAP).
+  `attachments.text_read_at` records each download, so the last day's sizes are the
+  allowance spent. Once it is spent, the next run waits until a day after the first
+  download it counts. A first backfill of a large mailbox thus takes some days.
+- **Only the text is kept** (`attachments.text`, at most 1 MiB each; the file is not
+  cached), and an attachment is downloaded once: one whose text cannot be read is marked
+  read with none. A trigger on `text` queues the message for the index. A message
+  the server will not give is marked read too, so it cannot hold up the rest.
+- **Reading.** Text-like parts are decoded in the server, as message bodies are (charset
+  included; HTML turned to text; for invitations, only the title, place, description,
+  organizer and guests). PDF (`pdf-extract`), Office and OpenDocument files (zip archives
+  of XML, read with `zip` and `quick-xml`) need real parsers, which a malformed or
+  hostile file could crash, hang or make allocate without end. The worker runs them in a
+  child process, rsmail itself as `rsmail extract-text <format>`, with the file on its
+  standard input and the text on its standard output. The child has an empty
+  environment (no secret key), at most 1 GiB of address space, and 10 s: then it is
+  killed. Inside archives, each XML file is read up to 64 MiB, which stops a small entry
+  that inflates to gigabytes.
 
 ## Security
 
@@ -254,6 +343,10 @@ draft_files     (id, draft_id, filename, mime_type, size, cache_key,
   is wrapped in `<details>` ("Quoted text"), which opens without script.
 - **ntfy privacy.** Each user picks what a push shows: the sender and subject, or only
   "N new messages in <account>".
+- **Attachment parsers.** PDF, Office and OpenDocument files are read for search in a
+  child process with no environment, a memory cap and a time limit (see *Attachment
+  text*), so a hostile file can neither stall nor crash the server, nor reach its key
+  through the environment.
 
 ## Web UI
 
@@ -261,7 +354,7 @@ The page is one HTML file with Pico CSS, our own stylesheet and vanilla JS, all 
 in the binary. Theme light/dark follows the OS, with a toggle. Fonts come from Google
 Fonts and are chosen in the UI milestone.
 
-- **Header.** App name on the left and a search box in the middle. On the right is the
+- **Header.** App name on the left. On the right is the
   account switcher, modelled on SnappyMail. The button shows the active account's label.
   Its menu lists every account (a check on the active one, and an unread count on each,
   which SnappyMail can't show because it doesn't sync in the background), then
@@ -281,6 +374,15 @@ Fonts and are chosen in the UI milestone.
   dragged onto a sidebar folder moves there, as *Move to...* does: the dragged row fades,
   a pill with the subject follows the pointer, and the folder under it gets a ring (not
   the folder the message is in). A refused move marks the row's trash icon.
+- **Search.** A search box under the list's title (`/` focuses it) searches as the user
+  types: each keystroke cancels the request before it. The title becomes the count (*12
+  results*, or *close matches* when typos were allowed), and the list shows *Top hits*
+  then *Newest*, with matched words marked and, when searching all folders, a chip
+  naming each message's folder. Next to the box, a button switches between *All folders*
+  and the open folder. Rows act as in a folder (open, flags, move, delete, drag);
+  scrolling loads the next page. Escape clears the search and goes back to the folder,
+  a second Escape leaves the box. *Mark all as read* is disabled while searching, and
+  the list shows previews.
 - **Mark all as read.** A double check in the list's header, next to the pencil, marks
   every message of the open folder read, loaded or not (`POST /api/folders/{id}/read`,
   which answers how many). It is always there, and disabled while the folder has no
@@ -436,8 +538,9 @@ everything, with the values the variables currently give.
 |---|---|---|
 | (none) | `RSMAIL_SECRET_KEY` | 32-byte key, base64. Encrypts mail passwords and ntfy tokens. Deliberately not a flag: arguments show in `ps` and `docker inspect`. |
 | `-k, --key-file` | `RSMAIL_SECRET_KEY_FILE` | File holding the key in base64 (a Docker secret). Wins over `RSMAIL_SECRET_KEY`. |
-| `--db` | `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. Downloaded attachments go in `attachments/` next to it. |
+| `--db` | `RSMAIL_DB_PATH` | SQLite file, default `/data/rsmail.db`. Downloaded attachments go in `attachments/` next to it, and the search index in `search/`. |
 | `--cache-mb` | `RSMAIL_CACHE_MB` | Most disk space for downloaded attachments, in MiB, default `1024`. The least recently used go first. |
+| `--attachment-text` | `RSMAIL_ATTACHMENT_TEXT` | Attachments whose text is downloaded in the background and searched, comma-separated: `pdf`, `text`, `office`, `opendocument`, or `none`. Default `pdf,text`. |
 | `-a, --address` | `RSMAIL_ADDRESS` | Listen address, default `0.0.0.0`. |
 | `-p, --port` | `RSMAIL_PORT` | Listen port, default `8080`. |
 | `--trusted-proxies` | `RSMAIL_TRUSTED_PROXIES` | Required. Comma-separated addresses or CIDRs allowed to connect and send `Remote-User`, such as the proxy network. `gateway` stands for the default gateway from `/proc/net/route`, read at startup: in a container on a Docker network, the host. |
@@ -459,7 +562,11 @@ in the database and edited on the Settings page.
 
 ## Crates
 
-`rouille` (HTTP and WebSockets), `rusqlite` with `bundled` (SQLite and FTS5),
+`rouille` (HTTP and WebSockets) with `tiny_http` and `socket2` for its listening socket,
+`rusqlite` with `bundled` (SQLite), `tantivy` with only
+`mmap` (the search index; it stores no documents, so no compression features),
+`pdf-extract`, `zip` (reading deflated entries only) and `quick-xml` (the text inside
+attachments), `rlimit` (the memory cap of the process that reads them),
 `r2d2_sqlite` (connection pool), `imap` without its TLS features, `rustls` with
 `aws-lc-rs` and `webpki-roots` (one TLS stack for IMAP and SMTP, with post-quantum key
 exchange), `mail-parser` (MIME), `lettre` with the sync SMTP transport, `ammonia` (HTML
@@ -493,7 +600,7 @@ starts.
   are free for public repositories; Rust under emulation would take many times longer),
   pushed by digest, and a last job puts them all under the tags.
 - **Compose** (`deploy/compose.yaml`). Everything lives in the compose file's folder:
-  `data/` mounted at `/data` (the database plus the attachment cache), the key in
+  `data/` mounted at `/data` (the database, the attachment cache and the search index), the key in
   `secret_key` (mounted as a Docker secret, read through `RSMAIL_SECRET_KEY_FILE`), and
   `.env`. rsmail runs as the folder's owner (`RSMAIL_USER`, uid:gid), so its files can be
   read and copied without sudo. `init: true` makes `docker stop` immediate. The container is on the same host as nginx and Authelia. Its port is
@@ -512,7 +619,7 @@ starts.
 1. **Foundation (done).** Config, schema and migrations, forward auth with proxy and Origin
    checks, secret encryption, account create/edit/delete with a connection test, and the
    UI shell with the account switcher.
-2. **Read (done).** Sync of folders, headers and text bodies; the FTS index; the message
+2. **Read (done).** Sync of folders, headers and text bodies; the message
    list; the reader with cleaned HTML and the image toggle; a refresh button. Accounts
    sync at startup, after they are saved, and on refresh.
 3. **Live (built, in testing).** Watcher threads (IDLE, or polling), STATUS skipping and
@@ -525,8 +632,10 @@ starts.
    per account. Registering rsmail as the browser's `mailto:` handler
    (`navigator.registerProtocolHandler`), a button on the Settings page.
 6. **Ship.** The image, its CI and the compose file with nginx notes (built, in testing).
-   Then the search UI. Possibly a *Log out* menu item that links to Authelia's logout
-   page (an optional `--logout-url`).
+   Possibly a *Log out* menu item that links to Authelia's logout page (an optional
+   `--logout-url`).
+7. **Search (built, in testing).** The tantivy index, its indexer thread, the search box,
+   and the text inside attachments, read in the background within a daily allowance.
 
 ## Risks
 

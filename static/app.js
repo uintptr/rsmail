@@ -68,6 +68,12 @@ const state = {
   messageId: null,
   message: null,
   showImages: false,
+  // The search shown in place of the folder's list ({ text, top, messages, total, next }),
+  // or null. The folder's own list stays in `messages` meanwhile.
+  search: null,
+  // What a search covers: 'all' folders of the account (but Trash and Junk), or the open
+  // 'folder' only.
+  searchScope: 'all',
   // Account id -> { state: 'syncing' | 'done' | 'failed', error, at } from live events.
   sync: new Map(),
   // The user's settings for all accounts (GET /api/settings).
@@ -118,8 +124,8 @@ function reloadToSignIn() {
 
 // Calls the server. `body` is sent as JSON, or as it is when it is a file (a Blob), with
 // `headers` saying what it is.
-async function api(method, path, body, headers = {}) {
-  const options = { method, credentials: 'same-origin', headers };
+async function api(method, path, body, headers = {}, signal = undefined) {
+  const options = { method, credentials: 'same-origin', headers, signal };
   if (body instanceof Blob) {
     options.body = body;
   } else if (body !== undefined) {
@@ -344,15 +350,33 @@ function buildMailView(account) {
     type: 'button', class: 'icon-button', 'data-action': 'compose',
     title: 'New message (c)', 'aria-label': 'New message',
   }, icon('pen'));
+  // Always there, on its own line of the list's header, so starting a search moves
+  // nothing. Every keystroke searches; there is no button to press.
+  const searchInput = element('input', {
+    type: 'search', name: 'q', placeholder: `Search ${account.label}`,
+    'aria-label': 'Search mail (/)', autocomplete: 'off', spellcheck: 'false',
+    enterkeyhint: 'search',
+  });
+  const searchScope = element('button', {
+    type: 'button', class: 'search-scope', 'data-action': 'search-scope', 'aria-pressed': 'false',
+  }, icon('folder'), element('span', {}, 'All folders'));
+  const searchForm = element('form', { class: 'list-search', role: 'search' }, searchInput, searchScope);
+  searchInput.addEventListener('input', runSearch);
+  searchInput.addEventListener('keydown', handleSearchKey);
+  searchForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    // On a phone, Search closes the keyboard so the results can be seen.
+    searchInput.blur();
+  });
   const list = element('div', { class: 'message-list' });
   const sentinel = element('div', { class: 'list-sentinel' });
   const listPane = element('section', { class: 'pane list-pane', 'aria-label': 'Messages' },
-    element('div', { class: 'pane-head' },
+    element('div', { class: 'pane-head list-head' },
       element('button', {
         type: 'button', class: 'icon-button narrow-only', 'data-action': 'show-folders',
         'aria-label': 'Folders',
       }, icon('menu')),
-      listTitle, newMail, markRead, previews, compose),
+      listTitle, newMail, markRead, previews, compose, searchForm),
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
@@ -379,7 +403,7 @@ function buildMailView(account) {
   return {
     accountId: account.id, root, title, refresh, status, folderList, foldersPane,
     listPane, listTitle, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
-    resizeObserver,
+    resizeObserver, searchInput, searchScope,
   };
 }
 
@@ -397,6 +421,7 @@ function openMailView(account) {
   closeMailView();
   Object.assign(state, {
     folders: [], folderId: null, messages: [], next: null, messageId: null, message: null,
+    search: null,
   });
   listGeneration += 1;
   view = buildMailView(account);
@@ -421,8 +446,10 @@ function setPane(name) {
 function applyDensity() {
   if (!view) return;
   const compact = state.settings.list_density === 'compact';
-  view.list.classList.toggle('compact', compact);
+  // Search results always show the words around the match, so the toggle rests.
+  view.list.classList.toggle('compact', compact && !state.search);
   view.previews.setAttribute('aria-pressed', String(!compact));
+  view.previews.disabled = Boolean(state.search);
 }
 
 // Switches the list's density. Every row changes height, which would scroll the list away
@@ -715,11 +742,35 @@ function renderFolders() {
     items.push(element('li', { class: 'muted folder-placeholder' }, 'Loading folders...'));
   }
   view.folderList.replaceChildren(...items);
-  const current = state.folders.find((folder) => folder.id === state.folderId);
-  view.listTitle.textContent = current?.name ?? '';
-  view.markRead.disabled = !(current?.unread > 0);
+  renderListTitle();
   const inbox = state.folders.find((folder) => folder.role === 'inbox');
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
+}
+
+// The list header's title (the folder, or how many messages a search found) and what
+// depends on it.
+function renderListTitle() {
+  if (!view) return;
+  const current = state.folders.find((folder) => folder.id === state.folderId);
+  const total = state.search?.total;
+  // Results that only match words one typo away say so.
+  const noun = state.search?.typos ? ['close match', 'close matches'] : ['result', 'results'];
+  view.listTitle.textContent = state.search
+    ? (total === 0 ? 'No results' : `${total} ${noun[total === 1 ? 0 : 1]}`)
+    : current?.name ?? '';
+  view.markRead.disabled = Boolean(state.search) || !(current?.unread > 0);
+  const scoped = state.searchScope === 'folder' && current;
+  view.searchScope.setAttribute('aria-pressed', String(Boolean(scoped)));
+  view.searchScope.lastChild.textContent = scoped ? current.name : 'All folders';
+  view.searchScope.title = scoped
+    ? `Searching ${current.name} only. Click to search all folders.`
+    : 'Searching all folders but Trash and Junk. Click to search only the open folder.';
+}
+
+// Text split into parts that alternate between plain and matched (from a search), with
+// the matched parts marked.
+function marked(parts) {
+  return parts.map((part, index) => (index % 2 ? element('mark', {}, part) : part));
 }
 
 // A mouse shortcut on a list row; the keyboard has its keys and the reader its buttons. A
@@ -734,25 +785,35 @@ function rowAction(name, idAttribute, message, iconName, title) {
   }, icon(iconName));
 }
 
+// A row of the list. A search result also has its matched words marked (`marks`) and the
+// folder it is in, named on the row when the search covers several.
 function messageRow(message) {
   const classes = ['message-row'];
   if (!message.seen) classes.push('unread');
   if (message.id === state.messageId) classes.push('selected');
+  const marks = message.marks;
+  const folderId = message.folder_id ?? state.folderId;
+  const folder = state.search && state.searchScope === 'all'
+    ? state.folders.find((candidate) => candidate.id === folderId)
+    : null;
   return element('a', { href: '#', class: classes.join(' '), 'data-message-id': String(message.id) },
     element('span', { class: 'row-top' },
-      element('span', { class: 'row-sender' }, senderName(message)),
+      element('span', { class: 'row-sender' },
+        ...(marks && (message.from_name || message.from_addr) ? marked(marks.sender) : [senderName(message)])),
+      folder ? element('span', { class: 'row-folder' }, folder.name) : null,
       message.has_attachments ? icon('paperclip') : null,
       message.flagged ? element('span', { class: 'row-flag', title: 'Flagged' }, icon('star')) : null,
       element('time', { class: 'row-date', datetime: new Date(message.date * 1000).toISOString() },
         formatListDate(message.date))),
-    element('span', { class: 'row-subject' }, message.subject || '(no subject)'),
+    element('span', { class: 'row-subject' },
+      ...(marks && message.subject ? marked(marks.subject) : [message.subject || '(no subject)'])),
     element('span', { class: 'row-bottom' },
-      element('span', { class: 'row-snippet' }, message.snippet),
+      element('span', { class: 'row-snippet' }, ...(marks ? marked(marks.snippet) : [message.snippet])),
       element('span', { class: 'row-actions' },
         rowAction('seen', 'data-seen-id', message, message.seen ? 'mail' : 'mail-open',
           message.seen ? 'Mark unread' : 'Mark read'),
         rowAction('delete', 'data-delete-id', message, 'trash',
-          deletesForGood() ? 'Delete forever' : 'Delete'))));
+          deletesForGood(folderId) ? 'Delete forever' : 'Delete'))));
 }
 
 function listPlaceholder() {
@@ -768,11 +829,42 @@ function listPlaceholder() {
 function renderMessages() {
   if (!view) return;
   view.newMail.hidden = true;
+  if (state.search) {
+    renderSearchResults();
+    return;
+  }
   if (state.messages.length === 0) {
     view.list.replaceChildren(element('p', { class: 'muted list-placeholder' }, listPlaceholder()));
     return;
   }
   view.list.replaceChildren(...state.messages.map(messageRow));
+}
+
+// Search results: the best matches first when there are many, then every match, newest
+// first.
+function renderSearchResults() {
+  const { top, messages } = state.search;
+  if (top.length + messages.length === 0) {
+    const hint = state.searchScope === 'all' ? ' Trash and Junk are searched only on their own.' : '';
+    view.list.replaceChildren(element('p', { class: 'muted list-placeholder' }, `No messages match.${hint}`));
+    return;
+  }
+  const rows = top.length
+    ? [element('h3', { class: 'list-section' }, 'Top hits'), ...top.map(messageRow),
+      element('h3', { class: 'list-section' }, 'Newest')]
+    : [];
+  view.list.replaceChildren(...rows, ...messages.map(messageRow));
+}
+
+// The messages the list shows: the search's, or the folder's.
+function listedMessages() {
+  return state.search ? [...state.search.top, ...state.search.messages] : state.messages;
+}
+
+// The folder a listed message is acted on in (moved from, deleted from): a search result's
+// own folder, or the open folder.
+function folderOf(id) {
+  return listedMessages().find((message) => message.id === id)?.folder_id ?? state.folderId;
 }
 
 function markSelected() {
@@ -968,22 +1060,24 @@ function folderWithRole(...roles) {
 // Inbox label). None while viewing that folder itself.
 function archiveTarget() {
   const target = folderWithRole('archive', 'all');
-  return target && target.id !== state.folderId ? target : null;
+  return target && target.id !== folderOf(state.messageId) ? target : null;
 }
 
-// Delete moves to Trash; in Trash itself, or without one, it deletes for good.
-function deletesForGood() {
+// Delete moves to Trash; in Trash itself, or without one, it deletes for good. `folderId`
+// is where the message is.
+function deletesForGood(folderId) {
   const trash = folderWithRole('trash');
-  return !trash || trash.id === state.folderId;
+  return !trash || trash.id === folderId;
 }
 
 function moveActions() {
   const actions = [];
   if (archiveTarget()) actions.push(toolButton('archive', 'archive', 'Archive', 'Archive (e)'));
-  const forever = deletesForGood();
+  const from = folderOf(state.messageId);
+  const forever = deletesForGood(from);
   const label = forever ? 'Delete forever' : 'Delete';
   actions.push(toolButton('delete', 'trash', label, `${label} (#)`, forever ? 'delete-forever' : ''));
-  const others = state.folders.filter((folder) => folder.id !== state.folderId);
+  const others = state.folders.filter((folder) => folder.id !== from);
   if (others.length) {
     const select = element('select', { class: 'move-select', 'aria-label': 'Move to folder' },
       element('option', { value: '' }, 'Move to...'),
@@ -1070,7 +1164,11 @@ async function loadFolders() {
 }
 
 function selectFolder(id) {
-  Object.assign(state, { folderId: id, messages: [], next: null, messageId: null, message: null });
+  if (view) view.searchInput.value = '';
+  Object.assign(state, {
+    folderId: id, messages: [], next: null, messageId: null, message: null, search: null,
+  });
+  applyDensity();
   renderFolders();
   renderMessages();
   renderReader();
@@ -1099,6 +1197,10 @@ async function loadFirstPage() {
 }
 
 async function loadMoreMessages() {
+  if (state.search) {
+    loadMoreResults();
+    return;
+  }
   if (!view || state.next === null || state.loadingPage) return;
   const generation = listGeneration;
   state.loadingPage = true;
@@ -1115,6 +1217,116 @@ async function loadMoreMessages() {
     state.loadingPage = false;
   }
   recheckSentinel();
+}
+
+// Search
+
+// The search being fetched, so a newer keystroke can cancel it.
+let searchRequest = null;
+
+function searchPath(text, offset) {
+  const params = new URLSearchParams({ account: String(view.accountId), q: text });
+  if (state.folderId !== null) {
+    // Results in the open folder are shown from it.
+    params.set('open', String(state.folderId));
+    if (state.searchScope === 'folder') params.set('folder', String(state.folderId));
+  }
+  if (offset) params.set('offset', String(offset));
+  return `/api/search?${params}`;
+}
+
+// Searches for what the search box holds, as it is typed: each keystroke cancels the
+// search before it, and the results replace the list once they arrive (the list stays as
+// it was until then, so nothing flickers).
+async function runSearch() {
+  if (!view) return;
+  const text = view.searchInput.value;
+  if (!text.trim()) {
+    endSearch();
+    return;
+  }
+  searchRequest?.abort();
+  const request = new AbortController();
+  searchRequest = request;
+  listGeneration += 1;
+  const generation = listGeneration;
+  let found;
+  try {
+    found = await api('GET', searchPath(text, 0), undefined, {}, request.signal);
+  } catch (error) {
+    if (generation === listGeneration && !request.signal.aborted) {
+      view?.list.replaceChildren(element('p', { class: 'form-error list-placeholder' }, error.message));
+    }
+    return;
+  }
+  if (generation !== listGeneration || !view) return;
+  const starting = !state.search;
+  const top = new Set(found.top.map((message) => message.id));
+  state.search = {
+    text,
+    top: found.top,
+    messages: found.messages.filter((message) => !top.has(message.id)),
+    total: found.total,
+    next: found.next,
+    typos: found.typos,
+  };
+  if (starting) applyDensity();
+  renderListTitle();
+  renderMessages();
+  view.listPane.scrollTop = 0;
+  recheckSentinel();
+}
+
+// Back to the folder's list, refreshed, since mail may have come meanwhile.
+function endSearch() {
+  searchRequest?.abort();
+  if (!state.search) return;
+  state.search = null;
+  applyDensity();
+  renderListTitle();
+  renderMessages();
+  view.listPane.scrollTop = 0;
+  loadFirstPage();
+}
+
+async function loadMoreResults() {
+  const search = state.search;
+  if (!view || search.next === null || state.loadingPage) return;
+  const generation = listGeneration;
+  state.loadingPage = true;
+  try {
+    const found = await api('GET', searchPath(search.text, search.next));
+    if (generation !== listGeneration || state.search !== search) return;
+    const top = new Set(search.top.map((message) => message.id));
+    const fresh = found.messages.filter((message) => !top.has(message.id));
+    search.messages.push(...fresh);
+    search.next = found.next;
+    view.list.append(...fresh.map(messageRow));
+  } catch {
+    // The next scroll to the end tries again.
+  } finally {
+    state.loadingPage = false;
+  }
+  recheckSentinel();
+}
+
+// Escape clears the search box, and a second one leaves it.
+function handleSearchKey(event) {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  if (view.searchInput.value) {
+    view.searchInput.value = '';
+    endSearch();
+  } else {
+    view.searchInput.blur();
+  }
+}
+
+// Switches between searching every folder and only the open one.
+function toggleSearchScope() {
+  state.searchScope = state.searchScope === 'all' ? 'folder' : 'all';
+  renderListTitle();
+  if (state.search) runSearch();
 }
 
 // The observer reports changes only. If the end of the list is still in view after a page
@@ -1148,10 +1360,12 @@ function showReaderError(text) {
 // Shows a flag ('seen' or 'flagged') set or cleared in the list and the reader, before the
 // server confirms.
 function applyFlagLocally(id, flag, on) {
-  const listed = state.messages.find((message) => message.id === id);
-  if (listed) {
-    listed[flag] = on;
-    view?.list.querySelector(`.message-row[data-message-id="${id}"]`)?.replaceWith(messageRow(listed));
+  // A search may list a message twice (among the top hits, and the newest).
+  const listed = listedMessages().filter((message) => message.id === id);
+  for (const message of listed) message[flag] = on;
+  if (listed.length) {
+    view?.list.querySelectorAll(`.message-row[data-message-id="${id}"]`)
+      .forEach((row) => row.replaceWith(messageRow(listed[0])));
   }
   if (state.message?.id === id) {
     state.message[flag] = on;
@@ -1199,15 +1413,23 @@ async function markFolderRead() {
 
 // The read toggle on a list row.
 function toggleSeenById(id) {
-  const listed = state.messages.find((message) => message.id === id);
+  const listed = listedMessages().find((message) => message.id === id);
   if (listed) setFlag(id, 'seen', !listed.seen);
 }
 
 // Takes a message out of the list and closes it in the reader.
 function removeFromList(id) {
-  state.messages = state.messages.filter((message) => message.id !== id);
-  view?.list.querySelector(`.message-row[data-message-id="${id}"]`)?.remove();
-  if (state.messages.length === 0) renderMessages();
+  const keep = (message) => message.id !== id;
+  state.messages = state.messages.filter(keep);
+  const search = state.search;
+  if (search && listedMessages().some((message) => message.id === id)) {
+    Object.assign(search, {
+      top: search.top.filter(keep), messages: search.messages.filter(keep), total: search.total - 1,
+    });
+    renderListTitle();
+  }
+  view?.list.querySelectorAll(`.message-row[data-message-id="${id}"]`).forEach((row) => row.remove());
+  if (listedMessages().length === 0) renderMessages();
   if (state.messageId === id) {
     clearTimeout(markReadTimer);
     Object.assign(state, { messageId: null, message: null });
@@ -1227,8 +1449,8 @@ function markRowFailed(id, action, text) {
 // Moves a message of the current folder out of it (`to` a folder), or deletes it for good
 // (`to` null). The local copy changes at once; the server follows in the background.
 async function relocateMessage(id, to) {
-  if (state.folderId === null) return;
-  const from = state.folderId;
+  const from = folderOf(id);
+  if (from === null) return;
   try {
     if (to === null) await api('POST', `/api/messages/${id}/delete`, { from });
     else await api('POST', `/api/messages/${id}/move`, { from, to });
@@ -1253,7 +1475,7 @@ function archiveMessage() {
 // Deletes a message of the current folder: to Trash, or for good (after asking) in Trash
 // itself or without one.
 function deleteById(id) {
-  if (!deletesForGood()) {
+  if (!deletesForGood(folderOf(id))) {
     relocateMessage(id, folderWithRole('trash').id);
     return;
   }
@@ -1356,7 +1578,8 @@ function applyPartsReady(event) {
 
 async function openMessage(id) {
   closeComposer();
-  if (state.folderId !== null && state.folderId === folderWithRole('drafts')?.id) {
+  const folderId = folderOf(id);
+  if (folderId !== null && folderId === folderWithRole('drafts')?.id) {
     editDraftMessage(id);
     return;
   }
@@ -1407,6 +1630,12 @@ function applyRefresh() {
   if (!view) return;
   loadFolders();
   if (!refreshList || state.folderId === null) return;
+  // Results are searched again only at the top of the list, so nothing moves under a
+  // reader further down.
+  if (state.search) {
+    if (view.listPane.scrollTop < NEAR_TOP_PX) runSearch();
+    return;
+  }
   if (view.listPane.scrollTop < NEAR_TOP_PX) loadFirstPage();
   else refreshListInPlace();
 }
@@ -1834,7 +2063,8 @@ function handleLiveMessage(message) {
       }
       break;
     case 'mailbox_changed':
-      if (isActive) scheduleRefresh(event.folder_id === state.folderId);
+      // Any folder's change may change a search's results.
+      if (isActive) scheduleRefresh(Boolean(state.search) || event.folder_id === state.folderId);
       scheduleAccountsRefresh();
       break;
     case 'new_mail':
@@ -2730,6 +2960,7 @@ function runAction(name) {
     case 'mark-folder-read': markFolderRead(); break;
     case 'show-headers': showHeaders(); break;
     case 'toggle-previews': togglePreviews(); break;
+    case 'search-scope': toggleSearchScope(); break;
     case 'show-new':
       view.listPane.scrollTop = 0;
       loadFirstPage();
@@ -2761,6 +2992,11 @@ function handleShortcut(event) {
   if (event.target instanceof Element
     && event.target.closest('input, textarea, select, [contenteditable]')) return;
   if (document.querySelector('dialog[open]')) return;
+  if (event.key === '/') {
+    event.preventDefault();
+    view.searchInput.focus();
+    return;
+  }
   const actions = state.message
     ? {
       c: 'compose', e: 'archive', '#': 'delete', Delete: 'delete', s: 'toggle-star',
@@ -2808,12 +3044,13 @@ function dragLabel(message) {
 function handleDragStart(event) {
   const row = event.target instanceof Element ? event.target.closest('.message-row') : null;
   if (!row) return;
-  const message = state.messages.find((listed) => listed.id === Number(row.dataset.messageId));
-  if (!message || state.folderId === null) {
+  const message = listedMessages().find((listed) => listed.id === Number(row.dataset.messageId));
+  const from = message ? folderOf(message.id) : null;
+  if (from === null) {
     event.preventDefault();
     return;
   }
-  dragged = { id: message.id, from: state.folderId };
+  dragged = { id: message.id, from };
   // Drop the link's own data (its URL), so the row cannot be dropped as a link elsewhere.
   event.dataTransfer.clearData();
   event.dataTransfer.setData('application/x-rsmail-message', String(message.id));
@@ -2865,8 +3102,8 @@ function handleDrop(event) {
   event.preventDefault();
   const { id, from } = dragged;
   endDrag();
-  // The list may have changed folder under the drag (it cannot by a click, but to be sure).
-  if (state.folderId === from) relocateMessage(id, Number(link.dataset.folderId));
+  // The list may have changed under the drag (it cannot by a click, but to be sure).
+  if (folderOf(id) === from) relocateMessage(id, Number(link.dataset.folderId));
 }
 
 function handleClick(event) {

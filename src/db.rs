@@ -280,6 +280,59 @@ ALTER TABLE user_settings ADD COLUMN list_density TEXT NOT NULL DEFAULT 'compact
 -- see it, so NULL until then.
 ALTER TABLE messages ADD COLUMN headers BLOB;
 "#,
+    r#"
+-- Search moves to a tantivy index next to the database (search.rs), so SQLite's own
+-- full-text index goes.
+DROP TRIGGER messages_fts_insert;
+DROP TRIGGER messages_fts_update;
+DROP TRIGGER messages_fts_delete;
+DROP TABLE messages_fts;
+-- Messages whose entry in the search index is out of date. Triggers add a row whenever
+-- something searchable changes, whatever code made the change; the indexer thread reads
+-- the message again and deletes the rows it has handled (up to the highest seq it read,
+-- so rows added meanwhile stay). No foreign key: a deleted message must stay queued, so
+-- its entry gets removed.
+CREATE TABLE search_queue (
+    seq        INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER search_message_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO search_queue (message_id) VALUES (new.id);
+END;
+CREATE TRIGGER search_message_update AFTER UPDATE OF date, subject, from_name, from_addr,
+    to_addrs, cc_addrs, text_body ON messages BEGIN
+    INSERT INTO search_queue (message_id) VALUES (new.id);
+END;
+CREATE TRIGGER search_message_delete AFTER DELETE ON messages BEGIN
+    INSERT INTO search_queue (message_id) VALUES (old.id);
+END;
+-- Folder membership is searched too (a search covers some folders), but flags are not:
+-- reading or starring mail queues nothing.
+CREATE TRIGGER search_folder_insert AFTER INSERT ON folder_messages BEGIN
+    INSERT INTO search_queue (message_id) VALUES (new.message_id);
+END;
+CREATE TRIGGER search_folder_delete AFTER DELETE ON folder_messages BEGIN
+    INSERT INTO search_queue (message_id) VALUES (old.message_id);
+END;
+-- Attachment names are searched.
+CREATE TRIGGER search_attachment_insert AFTER INSERT ON attachments BEGIN
+    INSERT INTO search_queue (message_id) VALUES (new.message_id);
+END;
+"#,
+    r#"
+-- The text inside an attachment (a PDF, a calendar invitation...), read in the background
+-- for search; NULL when the attachment had none or could not be read.
+ALTER TABLE attachments ADD COLUMN text TEXT;
+-- When the attachment was downloaded to read its text: NULL until then. The last day's
+-- sizes are the account's daily download allowance spent.
+ALTER TABLE attachments ADD COLUMN text_read_at INTEGER;
+CREATE INDEX attachments_text_unread ON attachments (message_id) WHERE text_read_at IS NULL;
+CREATE INDEX attachments_text_read ON attachments (text_read_at) WHERE text_read_at IS NOT NULL;
+CREATE TRIGGER search_attachment_text AFTER UPDATE OF text ON attachments
+    WHEN new.text IS NOT NULL BEGIN
+    INSERT INTO search_queue (message_id) VALUES (new.message_id);
+END;
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,16 +26,23 @@ use crate::display;
 use crate::drafts::{self, DraftInput, NewDraft};
 use crate::error::AppError;
 use crate::events::{self, Event};
+use crate::extract;
 use crate::jobs::{self, Job, Workers};
-use crate::mailbox::{self, MessageFlag, MessageView, PageCursor};
+use crate::mailbox::{self, Found, MessageFlag, MessageRow, MessageView, PageCursor};
 use crate::notify::Notice;
+use crate::search::{self, SearchText};
 use crate::services::Services;
 use crate::settings::{self, Density, Reading, RemoteImages, SettingsInput};
 use crate::sync;
 
 const INDEX_TEMPLATE: &str = include_str!("../static/index.html");
 /// Largest file that can be attached to a draft.
-const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+/// Longest search text read, in bytes; the rest is ignored.
+const MAX_SEARCH_BYTES: usize = 256;
+/// Deepest page of search results served. Each page costs memory for every result
+/// before it, and nobody scrolls through ten thousand results.
+const MAX_SEARCH_OFFSET: usize = 10_000;
 /// Longest attachment name kept, in characters.
 const MAX_FILENAME_CHARS: usize = 200;
 /// Name of an uploaded file the browser sent without one.
@@ -255,6 +263,149 @@ fn list_messages(
         .map_err(|error| AppError::BadRequest(error.to_owned()))?;
     let page = mailbox::list_messages(conn, user, folder, before)?.ok_or(AppError::NotFound)?;
     Ok(Response::json(&page))
+}
+
+/// Reads an optional query-string parameter.
+fn query_param<T>(request: &Request, name: &str) -> Result<Option<T>, AppError>
+where
+    T: FromStr,
+{
+    request
+        .get_param(name)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| AppError::BadRequest(format!("invalid {name}")))
+        })
+        .transpose()
+}
+
+/// A search result's texts, split around the matched words: parts alternate between
+/// plain and matched, starting with plain (see [`search::highlight`]).
+#[derive(Serialize)]
+struct Marks {
+    subject: Vec<String>,
+    sender: Vec<String>,
+    /// The words around the first match in the body, or the start of the body.
+    snippet: Vec<String>,
+}
+
+/// A search result as the list shows it.
+#[derive(Serialize)]
+struct FoundView<'a> {
+    #[serde(flatten)]
+    row: &'a MessageRow,
+    /// The folder the row is shown from, which its actions (delete, move) act in.
+    folder_id: FolderId,
+    marks: Marks,
+}
+
+impl<'a> FoundView<'a> {
+    fn new(found: &'a Found, search: &SearchText, snippet: Vec<String>) -> Self {
+        let row = &found.row;
+        Self {
+            row,
+            folder_id: found.folder,
+            marks: Marks {
+                subject: search::highlight(row.subject(), search),
+                sender: search::highlight(row.sender(), search),
+                snippet,
+            },
+        }
+    }
+}
+
+/// The words around a found message's first match: in its body, else in the text of an
+/// attachment (after the file's name), else the start of its text.
+fn found_excerpt(
+    conn: &Connection,
+    found: &Found,
+    search: &SearchText,
+) -> rusqlite::Result<Vec<String>> {
+    if let Some(parts) = found
+        .body
+        .as_deref()
+        .and_then(|body| search::excerpt(body, search))
+    {
+        return Ok(parts);
+    }
+    for (filename, text) in extract::texts(conn, found.row.id())? {
+        if let Some(mut parts) = search::excerpt(&text, search) {
+            // The parts start with plain text, which the file's name leads.
+            if let Some(first) = parts.first_mut() {
+                *first = format!("{}: {first}", filename.as_deref().unwrap_or("Attachment"));
+            }
+            return Ok(parts);
+        }
+    }
+    Ok(search::highlight(found.row.snippet(), search))
+}
+
+/// A page of search results.
+#[derive(Serialize)]
+struct SearchView<'a> {
+    /// How many messages match.
+    total: usize,
+    /// The best matches, on the first page of a long list. They are among `messages`
+    /// too, on this page or a later one.
+    top: Vec<FoundView<'a>>,
+    /// Matches, newest first.
+    messages: Vec<FoundView<'a>>,
+    /// The offset of the next page; `None` on the last page.
+    next: Option<usize>,
+    /// Nothing matched as typed: these match words one typo away.
+    typos: bool,
+}
+
+/// Searches an account's mail (`GET /api/search`). Parameters: `account`, `q` (the
+/// search box), and optionally `folder` (search only it), `open` (the folder the user has
+/// open, which results in it are shown from) and `offset` (paging).
+fn search_messages(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let account: AccountId = query_param(request, "account")?
+        .ok_or_else(|| AppError::BadRequest("account is required".to_owned()))?;
+    let folder: Option<FolderId> = query_param(request, "folder")?;
+    let open: Option<FolderId> = query_param(request, "open")?;
+    let offset = query_param::<usize>(request, "offset")?.unwrap_or(0);
+    if offset > MAX_SEARCH_OFFSET {
+        return Err(AppError::BadRequest("too far into the results".to_owned()));
+    }
+    let text = request.get_param("q").unwrap_or_default();
+    let search = SearchText::parse(&text[..text.floor_char_boundary(MAX_SEARCH_BYTES)]);
+    let folders =
+        mailbox::search_folders(conn, user, account, folder)?.ok_or(AppError::NotFound)?;
+    let hits = state
+        .services
+        .search
+        .search(&search, &folders, offset, sync::unix_now())
+        .map_err(anyhow::Error::from)?;
+    // Mark what the results were found by.
+    let search = if hits.typos {
+        search.with_typos()
+    } else {
+        search
+    };
+    let top = mailbox::found_rows(conn, &hits.top, &folders, open)?;
+    let newest = mailbox::found_rows(conn, &hits.newest, &folders, open)?;
+    let next = offset + search::PAGE_SIZE;
+    let view = |found| -> rusqlite::Result<FoundView<'_>> {
+        Ok(FoundView::new(
+            found,
+            &search,
+            found_excerpt(conn, found, &search)?,
+        ))
+    };
+    Ok(Response::json(&SearchView {
+        total: hits.total,
+        top: top.iter().map(view).collect::<Result<_, _>>()?,
+        messages: newest.iter().map(view).collect::<Result<_, _>>()?,
+        next: (next < hits.total).then_some(next),
+        typos: hits.typos,
+    }))
 }
 
 /// Whether a message's remote images load without the user asking.
@@ -921,6 +1072,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         (GET) (/api/folders/{id: FolderId}/messages) => {
             list_messages(&conn, user, id, request)
         },
+        (GET) (/api/search) => {
+            search_messages(state, &conn, user, request)
+        },
         (POST) (/api/folders/{id: FolderId}/read) => {
             mark_folder_read(state, &mut conn, user, id)
         },
@@ -1043,10 +1197,17 @@ fn route(state: &AppState, request: &Request) -> Result<Response, AppError> {
 pub fn handle(state: &AppState, request: &Request) -> Response {
     let started = Instant::now();
     let response = route(state, request).unwrap_or_else(Response::from);
-    // URLs carry ids and page cursors, never secrets.
+    // URLs carry ids and page cursors, never secrets. A search's words are the user's
+    // own, so for a search only the path is logged.
+    let path = request.url();
+    let url = if path == "/api/search" {
+        path.as_str()
+    } else {
+        request.raw_url()
+    };
     tracing::debug!(
         method = request.method(),
-        url = request.raw_url(),
+        url,
         status = response.status_code,
         ms = started.elapsed().as_millis(),
         "request"
@@ -1657,6 +1818,89 @@ mod tests {
                 return event.to_string();
             }
         }
+    }
+
+    #[test]
+    fn search_finds_the_users_mail_and_marks_the_matched_words() {
+        let state = state();
+        let account = i64::from(synced_account_with(
+            &state,
+            FakeMessage::text(
+                1,
+                "maya@example.net",
+                "Quarterly invoice",
+                "Please pay the invoice by Friday.",
+            ),
+        ));
+        // A PDF whose text was read: its words are found too.
+        state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .execute(
+                "INSERT INTO attachments (message_id, section, filename, mime_type, size, text, \
+                 text_read_at) SELECT id, '2', 'terms.pdf', 'application/pdf', 10, \
+                 'Payment is due within thirty days.', 0 FROM messages",
+                [],
+            )
+            .expect("attachment added");
+        search::index_now(&state.services);
+        let folders = json_body(send(
+            &state,
+            "GET",
+            &format!("/api/accounts/{account}/folders"),
+            None,
+        ));
+        let inbox = &folders[0]["id"];
+        let get = |user: &str, query: &str| {
+            send_as(
+                &state,
+                user,
+                "GET",
+                &format!("/api/search?account={account}&{query}"),
+                None,
+            )
+        };
+
+        let found = json_body(get("joe", "q=invoi"));
+        let typo = json_body(get("joe", "q=invoise%20"));
+        let attached = json_body(get("joe", "q=thirty%20"));
+        let scoped = json_body(get("joe", &format!("folder={inbox}&q=friday%20")));
+        let nothing = json_body(get("joe", "q=%20%21"));
+        let too_far = get("joe", "q=invoice&offset=10001");
+        let stranger = get("anna", "q=invoice");
+        let no_account = send(&state, "GET", "/api/search?q=invoice", None);
+
+        let row = &found["messages"][0];
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["next"], Value::Null);
+        assert_eq!(&row["folder_id"], inbox);
+        assert_eq!(row["subject"], "Quarterly invoice");
+        assert_eq!(
+            row["marks"]["subject"],
+            json!(["Quarterly ", "invoice", ""])
+        );
+        assert_eq!(
+            row["marks"]["snippet"],
+            json!(["Please pay the ", "invoice", " by Friday."])
+        );
+        assert_eq!(found["typos"], false);
+        assert_eq!(
+            attached["messages"][0]["marks"]["snippet"],
+            json!(["terms.pdf: Payment is due within ", "thirty", " days."])
+        );
+        assert_eq!(typo["total"], 1);
+        assert_eq!(typo["typos"], true);
+        assert_eq!(
+            typo["messages"][0]["marks"]["subject"],
+            json!(["Quarterly ", "invoice", ""])
+        );
+        assert_eq!(scoped["total"], 1);
+        assert_eq!(nothing["total"], 0);
+        assert_eq!(too_far.status_code, 400);
+        assert_eq!(stranger.status_code, 404);
+        assert_eq!(no_account.status_code, 400);
     }
 
     #[test]

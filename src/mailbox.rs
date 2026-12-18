@@ -788,6 +788,138 @@ pub fn list_messages(
     Ok(Some(MessagePage { messages, next }))
 }
 
+impl MessageRow {
+    /// The message.
+    pub fn id(&self) -> MessageId {
+        self.id
+    }
+
+    /// The subject.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// The sender as the list names them: their name, or their address without one.
+    pub fn sender(&self) -> &str {
+        if self.from_name.is_empty() {
+            &self.from_addr
+        } else {
+            &self.from_name
+        }
+    }
+
+    /// The start of the text.
+    pub fn snippet(&self) -> &str {
+        &self.snippet
+    }
+}
+
+/// The folders of an account that a search covers.
+///
+/// # Arguments
+///
+/// * `conn` - Connection to read with
+/// * `user` - The owner; other users' accounts and folders are not found
+/// * `account` - The account searched
+/// * `folder` - The one folder searched, or `None` for all of them but Trash and Junk,
+///   whose mail is rarely what one looks for
+///
+/// # Returns
+///
+/// `None` if the user has no such account, or the folder is not one of its folders.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn search_folders(
+    conn: &Connection,
+    user: UserId,
+    account: AccountId,
+    folder: Option<FolderId>,
+) -> rusqlite::Result<Option<Vec<FolderId>>> {
+    if !crate::accounts::owns(conn, user, account)? {
+        return Ok(None);
+    }
+    let folders: Vec<FolderId> = conn
+        .prepare_cached(
+            "SELECT id FROM folders WHERE account_id = ?1 AND CASE WHEN ?2 IS NULL \
+             THEN role IS NULL OR role NOT IN ('trash', 'junk') ELSE id = ?2 END",
+        )?
+        .query_map(params![account, folder], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok((folder.is_none() || !folders.is_empty()).then_some(folders))
+}
+
+/// A message found by a search, as the list shows it: from one of the folders holding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The list row, with that folder's flags.
+    pub row: MessageRow,
+    /// The folder it is shown from, which list actions (delete, move) act in.
+    pub folder: FolderId,
+    /// The message's text, to show the words around the match.
+    pub body: Option<String>,
+}
+
+/// Reads the list rows of messages a search found.
+///
+/// # Arguments
+///
+/// * `conn` - Connection to read with
+/// * `ids` - The messages, as the search index has them
+/// * `folders` - The folders searched, which must be the user's: a message is shown from
+///   one of them, and a message in none of them (moved or deleted since it was indexed)
+///   is left out
+/// * `open` - The folder the user has open: a message in it is shown from it. Otherwise
+///   it is the first folder in sidebar order, but All Mail last, since it holds everything
+///
+/// # Returns
+///
+/// The rows, in the order of `ids`.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn found_rows(
+    conn: &Connection,
+    ids: &[i64],
+    folders: &[FolderId],
+    open: Option<FolderId>,
+) -> rusqlite::Result<Vec<Found>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The lists go in as JSON arrays, which `json_each` turns into rows: one statement,
+    // however many ids. The serialization of plain numbers cannot fail. SQLite cannot tell
+    // how many rows `json_each` gives, so `CROSS JOIN` (which SQLite never reorders) makes
+    // it start from the few wanted ids, not from every message of the folders.
+    let ids = serde_json::to_string(ids).unwrap_or_default();
+    let folders = serde_json::to_string(folders).unwrap_or_default();
+    conn.prepare_cached(
+        "WITH wanted (id, position) AS (SELECT value, key FROM json_each(?1)), \
+         shown AS ( \
+             SELECT fm.message_id, fm.folder_id, fm.date, fm.flags, row_number() OVER ( \
+                 PARTITION BY fm.message_id \
+                 ORDER BY fm.folder_id IS ?3 DESC, f.role IS 'all', f.position) AS choice \
+             FROM wanted w CROSS JOIN folder_messages fm ON fm.message_id = w.id \
+             JOIN folders f ON f.id = fm.folder_id \
+             WHERE fm.folder_id IN (SELECT value FROM json_each(?2))) \
+         SELECT m.id, s.date, m.subject, m.from_name, m.from_addr, m.snippet, s.flags, \
+             m.has_attachments, s.folder_id, m.text_body \
+         FROM wanted w JOIN shown s ON s.message_id = w.id AND s.choice = 1 \
+         JOIN messages m ON m.id = w.id \
+         ORDER BY w.position",
+    )?
+    .query_map(params![ids, folders, open], |row| {
+        Ok(Found {
+            row: message_row(row)?,
+            folder: row.get(8)?,
+            body: row.get(9)?,
+        })
+    })?
+    .collect()
+}
+
 /// An attachment as listed in the reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttachmentView {
@@ -1373,6 +1505,83 @@ mod tests {
         let expected: Vec<String> = (0..total).rev().map(|number| number.to_string()).collect();
         assert_eq!(pages, 3);
         assert_eq!(subjects, expected);
+    }
+
+    #[test]
+    fn searches_skip_trash_and_junk_and_show_each_result_from_one_folder() {
+        let conn = test_connection();
+        let (user, inbox) = folder_with_messages(&conn, 1);
+        let account: AccountId = conn
+            .query_row(
+                "SELECT account_id FROM folders WHERE id = ?1",
+                [inbox],
+                |row| row.get(0),
+            )
+            .expect("account");
+        let plans: Vec<FolderPlan> = [
+            ("INBOX", Some(Role::Inbox)),
+            ("All Mail", Some(Role::All)),
+            ("Trash", Some(Role::Trash)),
+            ("Work", None),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(position, (name, role))| FolderPlan {
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            depth: 0,
+            position: u32::try_from(position).expect("small"),
+            role,
+        })
+        .collect();
+        let ids: Vec<FolderId> = reconcile_folders(&conn, account, &plans)
+            .expect("folders")
+            .iter()
+            .map(|folder| folder.id)
+            .collect();
+        let (all, trash, work) = (ids[1], ids[2], ids[3]);
+        let message: MessageId = conn
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .expect("message");
+        for folder in [all, work] {
+            link(&conn, folder, 1, message, 1_000, Flags::default()).expect("linked");
+        }
+        let found = |folders: &[FolderId], open: Option<FolderId>| -> Vec<FolderId> {
+            found_rows(&conn, &[i64::from(message), 999], folders, open)
+                .expect("rows")
+                .iter()
+                .map(|found| found.folder)
+                .collect()
+        };
+
+        // In any order: a search does not care.
+        let mut everywhere: Vec<i64> = search_folders(&conn, user, account, None)
+            .expect("query runs")
+            .expect("account found")
+            .into_iter()
+            .map(i64::from)
+            .collect();
+        everywhere.sort_unstable();
+        let only_trash = search_folders(&conn, user, account, Some(trash)).expect("query runs");
+        let elsewhere = search_folders(&conn, user, account, Some(FolderId::from(999)));
+        let stranger = search_folders(&conn, UserId::from(999), account, None);
+
+        assert_eq!(everywhere, [inbox, all, work].map(i64::from));
+        assert_eq!(only_trash, Some(vec![trash]));
+        assert_eq!(elsewhere.expect("query runs"), None);
+        assert_eq!(stranger.expect("query runs"), None);
+        assert_eq!(
+            found(&[inbox, all, work], None),
+            [inbox],
+            "first in the sidebar"
+        );
+        assert_eq!(
+            found(&[inbox, all, work], Some(work)),
+            [work],
+            "the open folder"
+        );
+        assert_eq!(found(&[all, work], None), [work], "All Mail last");
+        assert_eq!(found(&[trash], None), [], "in no folder searched");
     }
 
     #[test]

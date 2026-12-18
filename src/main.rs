@@ -11,17 +11,21 @@ mod display;
 mod drafts;
 mod error;
 mod events;
+mod extract;
 mod jobs;
 mod mail;
 mod mailbox;
 mod mime;
 mod notify;
 mod remote;
+mod search;
+mod server;
 mod services;
 mod settings;
 mod sync;
 mod web;
 
+use std::env;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -34,6 +38,7 @@ use crate::events::EventBus;
 use crate::jobs::Workers;
 use crate::mail::LiveConnector;
 use crate::notify::Notifier;
+use crate::search::{Opened, SearchIndex};
 use crate::services::Services;
 use crate::web::AppState;
 
@@ -72,6 +77,13 @@ fn log_access(config: &Config) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // rsmail runs itself as a child process to read the text of an attachment.
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == extract::CHILD_COMMAND)
+    {
+        return extract::run_child();
+    }
     // .env first: its variables are the fallbacks of the flags parsed next. A missing .env
     // is fine (Docker passes variables directly); an unreadable one is not.
     if let Err(error) = dotenvy::dotenv()
@@ -98,6 +110,12 @@ fn main() -> anyhow::Result<()> {
     let (notifier, notices) = Notifier::new();
     let cache = PartCache::new(config.cache_dir.clone(), config.cache_limit)
         .with_context(|| format!("creating {}", config.cache_dir.display()))?;
+    let (search, opened) = SearchIndex::open(&config.search_dir).with_context(|| {
+        format!(
+            "opening the search index in {}",
+            config.search_dir.display()
+        )
+    })?;
     let services = Arc::new(Services {
         pool: db::open(&config.db_path)?,
         cipher: SecretCipher::new(&config.secret_key),
@@ -105,7 +123,14 @@ fn main() -> anyhow::Result<()> {
         connector: Box::new(LiveConnector::new().context("setting up TLS")?),
         notifier,
         cache,
+        search,
+        readable: config.attachment_text.clone(),
     });
+    if opened == Opened::Empty {
+        let queued = search::queue_all(&*services.pool.get()?).context("queueing messages")?;
+        tracing::info!(messages = queued, "building the search index");
+    }
+    search::spawn_indexer(Arc::clone(&services))?;
     // Files of messages deleted since the last run.
     let swept = services
         .cache
@@ -120,13 +145,12 @@ fn main() -> anyhow::Result<()> {
 
     let bind = config.bind;
     let state = AppState::new(config, services, Arc::clone(&workers));
-    // The closure moves `state` into the server; rouille calls it on one thread per request.
-    let server = rouille::Server::new(bind, move |request| web::handle(&state, request))
-        .map_err(|error| anyhow::anyhow!("cannot listen on {bind}: {error}"))?;
+    let server = server::Server::bind(bind).with_context(|| format!("cannot listen on {bind}"))?;
     tracing::info!("listening on {bind}");
     // Only now that the port is ours: a second copy that cannot listen never logs in to the
     // mail servers or takes jobs off the queue.
     workers.resume().context("resuming queued jobs")?;
-    server.run();
+    // The closure moves `state` into the server, which calls it on one thread per request.
+    server.run(move |request| web::handle(&state, request));
     Ok(())
 }

@@ -29,6 +29,8 @@ services:
       RSMAIL_SECRET_KEY_FILE: /run/secrets/rsmail_key
       # Empty means the default (1024 MiB of downloaded attachments).
       RSMAIL_CACHE_MB: ${RSMAIL_CACHE_MB:-}
+      # Attachments whose text is searched. Empty means the default (pdf,text).
+      RSMAIL_ATTACHMENT_TEXT: ${RSMAIL_ATTACHMENT_TEXT:-}
     secrets:
       - rsmail_key
     volumes:

@@ -37,15 +37,21 @@ lettre = { version = "0.11", default-features = false, features = [
 ] }
 # Decodes headers and text parts of fetched messages (charsets, transfer encodings).
 mail-parser = { version = "1.0", features = ["full_encoding"] }
+# Text of PDF attachments for search, read in a child process (extract.rs).
+pdf-extract = "0.12"
 # Turns the Markdown of composed mail into its HTML part and the preview.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# Text of Office and OpenDocument attachments (zip files of XML), for search.
+quick-xml = "0.42"
 # Connection pool for request threads.
 r2d2 = "0.8"
 # Must match the rusqlite version below.
 r2d2_sqlite = "0.38"
+# Caps the memory of the child process that reads attachments.
+rlimit = "0.12"
 # Synchronous HTTP server, one thread per request.
 rouille = { version = "3.6", default-features = false }
-# SQLite with the library compiled in (includes FTS5).
+# SQLite with the library compiled in.
 rusqlite = { version = "0.43", features = ["bundled"] }
 # TLS for IMAP, same version and crypto provider (aws-lc-rs, with post-quantum key
 # exchange) as lettre.
@@ -56,13 +62,22 @@ sha2 = "0.10"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# The HTTP server's listening socket, made with Nagle's algorithm off (server.rs).
+socket2 = "0.6"
+# Full-text search index (search.rs). Only memory-mapped files: rsmail stores no documents
+# in it (the text lives in SQLite), so the compression and language features stay off.
+tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
 thiserror = "2.0"
+# rouille's HTTP server underneath; server.rs hands it the socket. Must match rouille's.
+tiny_http = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Blocking HTTP client for ntfy pushes, on the same rustls and aws-lc-rs as IMAP and SMTP.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Mozilla root certificates, so the runtime image needs no CA bundle.
 webpki-roots = "1.0"
+# Office and OpenDocument files are zip archives; only reading deflated entries is needed.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # Throwaway directories for the attachment cache in tests.

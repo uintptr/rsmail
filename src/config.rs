@@ -20,6 +20,7 @@ use secrecy::{ExposeSecret, SecretBox, SecretString};
 use thiserror::Error;
 
 use crate::crypto::KEY_LEN;
+use crate::extract::{Readable, TextKind};
 
 const SECRET_KEY: &str = "RSMAIL_SECRET_KEY";
 
@@ -154,6 +155,19 @@ pub struct Args {
     )]
     cache_mb: u64,
 
+    /// Kinds of attachments whose text is downloaded in the background and searched,
+    /// comma-separated: pdf; text (plain text, CSV, HTML, calendar invitations, attached
+    /// emails); office (.docx, .xlsx, .pptx); opendocument (.odt, .ods, .odp); or none.
+    #[arg(
+        long = "attachment-text",
+        env = "RSMAIL_ATTACHMENT_TEXT",
+        value_name = "KINDS",
+        value_enum,
+        value_delimiter = ',',
+        default_values_t = [TextKind::Pdf, TextKind::Text]
+    )]
+    attachment_text: Vec<TextKind>,
+
     /// Address to listen on; 0.0.0.0 means every interface.
     #[arg(
         short = 'a',
@@ -256,6 +270,10 @@ pub struct Config {
     pub cache_dir: PathBuf,
     /// Most bytes of downloaded attachments to keep.
     pub cache_limit: u64,
+    /// The search index: `search` next to the database.
+    pub search_dir: PathBuf,
+    /// The attachments whose text is read for search.
+    pub attachment_text: Readable,
     /// Address the HTTP server listens on.
     pub bind: SocketAddr,
     /// Networks allowed to connect and to assert `Remote-User`, i.e. the reverse proxy.
@@ -347,6 +365,8 @@ impl Config {
             secret_key,
             cache_dir: args.db_path.with_file_name("attachments"),
             cache_limit: args.cache_mb.saturating_mul(1024 * 1024),
+            search_dir: args.db_path.with_file_name("search"),
+            attachment_text: Readable::new(&args.attachment_text),
             db_path: args.db_path,
             bind: SocketAddr::new(args.address, args.port),
             trusted_proxies: resolve_proxies(&args.trusted_proxies, read_routes)?,
@@ -387,6 +407,8 @@ pub fn test_config() -> Config {
         db_path: PathBuf::from(":memory:"),
         cache_dir: PathBuf::from("attachments"),
         cache_limit: 1024 * 1024,
+        search_dir: PathBuf::from("search"),
+        attachment_text: Readable::default(),
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("valid CIDR")],
         public_origin: "https://mail.example.com".to_owned(),
@@ -474,10 +496,12 @@ eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
         assert_eq!(defaults.bind.to_string(), "0.0.0.0:8080");
         assert_eq!(defaults.public_origin, "https://mail.example.com");
         assert_eq!(defaults.cache_dir, PathBuf::from("/data/attachments"));
+        assert_eq!(defaults.search_dir, PathBuf::from("/data/search"));
         assert_eq!(defaults.cache_limit, 1024 * 1024 * 1024);
         assert_eq!(custom.bind.to_string(), "[::]:9000");
         assert_eq!(custom.db_path, PathBuf::from("data/x.db"));
         assert_eq!(custom.cache_dir, PathBuf::from("data/attachments"));
+        assert_eq!(custom.search_dir, PathBuf::from("data/search"));
         assert_eq!(custom.cache_limit, 5 * 1024 * 1024);
     }
 

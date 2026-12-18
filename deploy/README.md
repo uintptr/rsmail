@@ -61,7 +61,9 @@ Port 8080 on the host is taken? Set `RSMAIL_HOST_PORT` in `.env` and change ngin
 
 Every setting is a variable in `.env` (see the Configuration table in
 [DESIGN.md](../DESIGN.md)), passed on by `compose.yaml`: `RSMAIL_CACHE_MB` limits the
-attachment cache (default 1024 MiB). For debug logs, add
+attachment cache (default 1024 MiB), and `RSMAIL_ATTACHMENT_TEXT` picks the attachments
+whose text is searched (default `pdf,text`; also `office`, `opendocument`, or `none`). For
+debug logs, add
 `RUST_LOG: info,rsmail=debug,html5ever=error` under `environment`.
 
 ## Updating

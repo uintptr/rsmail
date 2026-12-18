@@ -30,6 +30,7 @@
   --pico-primary-inverse: #ffffff;
   --rs-topbar: rgba(247, 245, 240, 0.86);
   --rs-accent-soft: #fbe6da;
+  --rs-mark: #fde68a;
   --rs-ok: #2b8a3e;
   --rs-bad: #c92a2a;
   --rs-sidebar: #efece5;
@@ -59,6 +60,7 @@
   --pico-primary-inverse: #1b1006;
   --rs-topbar: rgba(18, 19, 23, 0.86);
   --rs-accent-soft: #3a2416;
+  --rs-mark: rgba(251, 191, 36, 0.32);
   --rs-ok: #51cf66;
   --rs-bad: #ff8787;
   --rs-sidebar: #16171c;
@@ -832,6 +834,108 @@ body[data-resizing] iframe {
 .list-placeholder {
   padding: 2rem 1.25rem;
   text-align: center;
+}
+
+/* Search. The box has its own line in the list's header, always there, so starting or
+   ending a search moves nothing. */
+.list-head {
+  flex-wrap: wrap;
+  row-gap: 0.5rem;
+}
+
+.list-search {
+  display: flex;
+  flex-basis: 100%;
+  gap: 0.4rem;
+  margin: 0;
+}
+
+/* Pico draws the magnifier and the rounded ends. */
+.list-search input[type="search"] {
+  flex: 1;
+  min-width: 0;
+  height: 2.1rem;
+  margin: 0;
+  padding-block: 0;
+  font-size: 0.88rem;
+}
+
+/* All folders, or the open one. A fixed width: the label changes, nothing moves. */
+.search-scope {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.3rem;
+  width: 8.5rem;
+  height: 2.1rem;
+  margin: 0;
+  padding: 0 0.65rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pico-muted-color);
+  font-size: 0.8rem;
+}
+
+.search-scope:hover,
+.search-scope:focus-visible {
+  border-color: var(--pico-muted-border-color);
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--rs-text);
+}
+
+.search-scope[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--rs-accent-soft);
+  color: var(--pico-primary);
+}
+
+.search-scope .icon {
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.search-scope span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* "Top hits" and "Newest" above their rows. */
+.list-section {
+  margin: 0;
+  padding: 0.6rem 1rem 0.3rem;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+  color: var(--pico-muted-color);
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* The words a search matched. */
+.message-row mark {
+  padding: 0;
+  border-radius: 0.15rem;
+  background: var(--rs-mark);
+  color: inherit;
+}
+
+/* The folder a result is in, when a search covers several. */
+.row-folder {
+  flex: none;
+  max-width: 8rem;
+  overflow: hidden;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--rs-sidebar);
+  color: var(--pico-muted-color);
+  font-size: 0.72rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .message-row {
