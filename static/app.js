@@ -97,6 +97,20 @@ function icon(name) {
   return svg;
 }
 
+// The Trash folder's icon: the trash can as two parts, so its lid can open as a deleted
+// message is tossed in (see tossRow).
+function trashIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'icon');
+  for (const part of ['can', 'lid']) {
+    const use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', `#i-trash-${part}`);
+    use.setAttribute('class', `trash-${part}`);
+    svg.append(use);
+  }
+  return svg;
+}
+
 function element(tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
@@ -866,7 +880,7 @@ function renderFolders() {
       href: '#', class: 'folder-link', 'data-folder-id': String(folder.id),
       'aria-current': String(folder.id === state.folderId),
     },
-    icon(ROLE_ICONS[folder.role] ?? 'folder'),
+    folder.role === 'trash' ? trashIcon() : icon(ROLE_ICONS[folder.role] ?? 'folder'),
     element('span', { class: 'folder-name' }, folder.name),
     folder.unread > 0 ? element('span', { class: 'folder-count' }, String(folder.unread)) : null);
     link.style.setProperty('--depth', String(folder.depth));
@@ -876,6 +890,7 @@ function renderFolders() {
     items.push(element('li', { class: 'muted folder-placeholder' }, 'Loading folders...'));
   }
   view.folderList.replaceChildren(...items);
+  resumeLanding();
   renderListTitle();
   const inbox = state.folders.find((folder) => folder.role === 'inbox');
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
@@ -1585,8 +1600,132 @@ function toggleSeenById(id) {
   if (listed) setFlag(id, 'seen', !listed.seen);
 }
 
-// Takes a message out of the list and closes it in the reader.
-function removeFromList(id) {
+// How long a message's row takes to fly to the folder it was moved to, in milliseconds.
+const TOSS_MS = 560;
+// When the gap a tossed row leaves starts to close, and how long that takes: once the row
+// has flown clear of the list.
+const TOSS_GAP_DELAY_MS = 320;
+const GAP_CLOSE_MS = 240;
+
+// The link of folder `folderId` in the folders pane, if it can be seen: not on a phone
+// showing another pane, not scrolled away, and not under the quota at the pane's foot.
+function visibleFolderLink(folderId) {
+  const link = view?.folderList.querySelector(`.folder-link[data-folder-id="${folderId}"]`);
+  if (!link) return null;
+  const box = link.getBoundingClientRect();
+  const pane = view.foldersPane.getBoundingClientRect();
+  const floor = view.quota.hidden ? pane.bottom : view.quota.getBoundingClientRect().top;
+  return box.height > 0 && box.top >= pane.top && box.bottom <= floor ? link : null;
+}
+
+// Tosses a copy of a list row into the folder `link` stands for: it lifts, shrinks as it
+// flies across, and drops into the folder's icon, which squashes as it lands (and, for
+// Trash, opens its lid meanwhile). Three nested boxes move it: one across, one up and
+// down (each with its own easing, which together make the arc) and one that shrinks.
+function tossRow(row, link) {
+  const from = row.getBoundingClientRect();
+  const icon = link.querySelector('.icon').getBoundingClientRect();
+  const ghost = row.cloneNode(true);
+  ghost.classList.remove('leaving');
+  ghost.querySelector('.row-actions')?.remove();
+  // The list's own classes, so the copy keeps the list's density.
+  const lift = element('div', { class: view.list.className }, ghost);
+  const flight = element('div', { class: 'row-flight', 'aria-hidden': 'true' }, lift);
+  Object.assign(flight.style, {
+    left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px`,
+  });
+  document.body.append(flight);
+  const dx = icon.left + icon.width / 2 - (from.left + from.width / 2);
+  const dy = icon.top + icon.height / 2 - (from.top + from.height / 2);
+  // About as wide as the icon at the end; on the way, the share left shrinks evenly.
+  const end = Math.min(0.2, (icon.width * 1.6) / from.width);
+  const timing = { duration: TOSS_MS, fill: 'forwards' };
+  const moves = [
+    flight.animate([
+      { transform: 'none', opacity: 1 }, { opacity: 1, offset: 0.94 }, { transform: `translateX(${dx}px)`, opacity: 0 },
+    ], { ...timing, easing: 'cubic-bezier(0.45, 0, 0.6, 1)' }),
+    // Down to the folder, it rises a little first, as a toss does; up to it, it only slows.
+    lift.animate([{ transform: 'none' }, { transform: `translateY(${dy}px)` }], {
+      ...timing, easing: dy >= 0 ? 'cubic-bezier(0.45, -0.45, 0.85, 0.55)' : 'cubic-bezier(0.2, 0.6, 0.4, 1)',
+    }),
+    ghost.animate([0, 0.25, 0.5, 0.75, 1].map((offset) => ({ offset, transform: `scale(${end ** offset})` })), timing),
+  ];
+  Promise.all(moves.map((move) => move.finished)).finally(() => flight.remove());
+  tossTarget = { folderId: link.dataset.folderId, start: performance.now() };
+  animateLanding(link, 0);
+}
+
+// The folder a row is being tossed into ({ folderId, start }), until its link is still.
+let tossTarget = null;
+// When the row reaches the folder's icon, and when the folder's link is still again.
+const LANDING_AT_MS = TOSS_MS - 40;
+const LANDING_END_MS = LANDING_AT_MS + 700;
+// Trash's lid: it opens as the row takes off, stays open, and shuts with a little bounce.
+const LID_KEYFRAMES = [
+  { transform: 'none' },
+  { offset: 0.22, transform: 'translateY(-1px) rotate(-38deg)' },
+  { offset: 0.72, transform: 'translateY(-1px) rotate(-38deg)' },
+  { offset: 0.86, transform: 'rotate(5deg)' },
+  { transform: 'none' },
+];
+
+// The folder's part of a toss, `elapsed` milliseconds in: Trash's lid opens and shuts, and
+// as the row lands the link flashes and its icon squashes.
+function animateLanding(link, elapsed) {
+  const soft = getComputedStyle(document.documentElement).getPropertyValue('--rs-accent-soft').trim();
+  const moves = [
+    link.animate([{ offset: 0.2, backgroundColor: soft }], { duration: 700, delay: LANDING_AT_MS, easing: 'ease-out' }),
+    link.querySelector('.icon').animate([
+      { offset: 0.4, transform: 'scale(1.14, 0.86)' }, { offset: 0.75, transform: 'scale(0.96, 1.05)' },
+    ], { duration: 320, delay: LANDING_AT_MS, easing: 'ease-out' }),
+  ];
+  const lid = link.querySelector('.trash-lid');
+  if (lid) moves.push(lid.animate(LID_KEYFRAMES, { duration: LANDING_AT_MS + 260, easing: 'ease-in-out' }));
+  for (const move of moves) move.currentTime = elapsed;
+}
+
+// The folders drawn again during a toss (their counts change as mail moves): the new link
+// of the folder carries on from where the old one was.
+function resumeLanding() {
+  if (!tossTarget) return;
+  const elapsed = performance.now() - tossTarget.start;
+  if (elapsed >= LANDING_END_MS) {
+    tossTarget = null;
+    return;
+  }
+  const link = view?.folderList.querySelector(`.folder-link[data-folder-id="${tossTarget.folderId}"]`);
+  if (link) animateLanding(link, elapsed);
+}
+
+// Takes a row out of the list: tossed into the folder `toFolder` (an id) when it can be
+// seen, else faded out; either way the rows below then close the gap. With Reduce Motion
+// on, or a row out of sight, it goes at once. Returns when the row has gone.
+function animateRowOut(row, toFolder) {
+  // From now on it is only a picture: nothing may find it by its message, or click it.
+  row.removeAttribute('data-message-id');
+  row.inert = true;
+  const pane = view.listPane.getBoundingClientRect();
+  const box = row.getBoundingClientRect();
+  if (reducedMotion.matches || box.bottom <= pane.top || box.top >= pane.bottom) {
+    row.remove();
+    return Promise.resolve();
+  }
+  const link = toFolder === null ? null : visibleFolderLink(toFolder);
+  if (link) tossRow(row, link);
+  row.classList.add('leaving');
+  row.animate([{ opacity: 1 }, { opacity: 0 }], { duration: link ? 90 : 180, fill: 'forwards' });
+  const style = getComputedStyle(row);
+  const gap = row.animate([
+    { height: `${box.height}px`, paddingTop: style.paddingTop, paddingBottom: style.paddingBottom },
+    { height: '0px', paddingTop: '0px', paddingBottom: '0px', borderBottomWidth: '0px' },
+  ], { duration: GAP_CLOSE_MS, delay: link ? TOSS_GAP_DELAY_MS : 120, easing: 'ease-in-out', fill: 'forwards' });
+  return gap.finished.catch(() => {}).then(() => row.remove());
+}
+
+// Takes a message out of the list and closes it in the reader. `toFolder`, when given, is
+// where the user just sent it (a folder id, or null when deleted for good), and its row
+// leaves with an animation (see animateRowOut); otherwise it goes at once.
+function removeFromList(id, toFolder) {
   const keep = (message) => message.id !== id;
   state.messages = state.messages.filter(keep);
   const search = state.search;
@@ -1596,8 +1735,16 @@ function removeFromList(id) {
     });
     renderListTitle();
   }
-  view?.list.querySelectorAll(`.message-row[data-message-id="${id}"]`).forEach((row) => row.remove());
-  if (listedMessages().length === 0) renderMessages();
+  const rows = [...(view?.list.querySelectorAll(`.message-row[data-message-id="${id}"]`) ?? [])];
+  if (toFolder === undefined) {
+    rows.forEach((row) => row.remove());
+    if (listedMessages().length === 0) renderMessages();
+  } else {
+    // The placeholder for an empty list waits for the last row to have gone.
+    Promise.all(rows.map((row) => animateRowOut(row, toFolder))).then(() => {
+      if (listedMessages().length === 0) renderMessages();
+    });
+  }
   if (state.messageId === id) {
     clearTimeout(markReadTimer);
     Object.assign(state, { messageId: null, message: null });
@@ -1615,8 +1762,9 @@ function markRowFailed(id, action, text) {
 }
 
 // Moves a message of the current folder out of it (`to` a folder), or deletes it for good
-// (`to` null). The local copy changes at once; the server follows in the background.
-async function relocateMessage(id, to) {
+// (`to` null). The local copy changes at once; the server follows in the background. Its
+// row is tossed into the folder it went to, unless `toss` is false (it was dragged there).
+async function relocateMessage(id, to, { toss = true } = {}) {
   const from = folderOf(id);
   if (from === null) return;
   try {
@@ -1627,7 +1775,7 @@ async function relocateMessage(id, to) {
     else markRowFailed(id, 'delete', `Could not ${to === null ? 'delete' : 'move'}: ${error.message}`);
     return;
   }
-  removeFromList(id);
+  removeFromList(id, toss ? to : null);
 }
 
 // The same, for the open message.
@@ -1793,6 +1941,12 @@ function scheduleRefresh(refreshList) {
 }
 
 function applyRefresh() {
+  // A row still leaving the list (see animateRowOut) goes first: drawn again now, the rows
+  // under it would jump instead of gliding up.
+  if (view?.list.querySelector('.message-row.leaving')) {
+    pendingRefresh.timer = setTimeout(applyRefresh, GAP_CLOSE_MS);
+    return;
+  }
   const refreshList = pendingRefresh.list;
   pendingRefresh.list = false;
   if (!view) return;
@@ -3288,7 +3442,7 @@ function handleDrop(event) {
   const { id, from } = dragged;
   endDrag();
   // The list may have changed under the drag (it cannot by a click, but to be sure).
-  if (folderOf(id) === from) relocateMessage(id, Number(link.dataset.folderId));
+  if (folderOf(id) === from) relocateMessage(id, Number(link.dataset.folderId), { toss: false });
 }
 
 function handleClick(event) {

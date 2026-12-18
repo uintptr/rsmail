@@ -1220,6 +1220,40 @@ body[data-resizing] iframe {
   opacity: 0.45;
 }
 
+/* A row leaving the list (deleted, archived or moved): its content is clipped while the
+   gap it leaves closes (animateRowOut in app.js). */
+.message-row.leaving {
+  overflow: hidden;
+}
+
+/* A copy of that row tossed into the folder it went to (tossRow in app.js). */
+.row-flight {
+  position: fixed;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.row-flight .message-row {
+  border-bottom: none;
+  border-radius: var(--pico-border-radius);
+  background: var(--pico-card-background-color);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+}
+
+.row-flight .message-row.selected {
+  background: var(--rs-accent-soft);
+}
+
+/* The folder it lands in (animateLanding in app.js): its icon squashes on its base, and
+   Trash's lid turns on its hinge, the lid's left end, at (3, 6) of the icon's 24 by 24. */
+.folder-link .icon {
+  transform-origin: 50% 100%;
+}
+
+.trash-lid {
+  transform-origin: 12.5% 25%;
+}
+
 /* What follows the pointer during a drag: drawn off screen, then copied by the browser. */
 .drag-label {
   position: fixed;

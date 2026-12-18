@@ -387,7 +387,14 @@ Fonts and are chosen in the UI milestone.
   the row as it was, with that icon red and a tooltip saying why. With a mouse, a row
   dragged onto a sidebar folder moves there, as *Move to...* does: the dragged row fades,
   a pill with the subject follows the pointer, and the folder under it gets a ring (not
-  the folder the message is in). A refused move marks the row's trash icon.
+  the folder the message is in). A refused move marks the row's trash icon. A message
+  deleted, archived or moved leaves with a small animation once the server has taken the
+  change: a copy of its row is tossed into the folder it went to (it lifts, shrinks along
+  an arc and drops into the folder's icon, which squashes; Trash opens its lid), while
+  the rows below glide up to close the gap. When that folder cannot be seen (a phone, a
+  folder scrolled away), for a message deleted for good, and after a drag, the row only
+  fades as the gap closes. With *Reduce Motion* on it goes at once. A refresh from the
+  server waits for the row to have gone, so the list does not jump.
 - **Search.** A search box under the list's title (`/` focuses it) searches as the user
   types: each keystroke cancels the request before it. The title becomes the count (*12
   results*, or *close matches* when typos were allowed), and the list shows *Top hits*
