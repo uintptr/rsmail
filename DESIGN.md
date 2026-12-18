@@ -440,8 +440,15 @@ Fonts and are chosen in the UI milestone.
   mail...", "Personal checked at 6:14 PM", or the failure in red. That covers checks from
   the refresh button and those that come on their own. A check that ends at once still
   shows "Checking" for 0.8 s. The bar is always there, one line high, with rsmail's
-  version (Cargo.toml's, put in the page by the server) on the right. Its text changes,
+  version (Cargo.toml's, put in the page by the server) on the right, followed by the
+  GitHub mark, a link to the source (Cargo.toml's `repository`). Its text changes,
   nothing moves. Status changes never move the page's content.
+- **Search work.** While the server catches up on the search index (a backlog that lasts
+  over a second, as after a start that rebuilds it) or reads attachments over more than
+  one batch, a small orange braille spinner turns in the status bar's left corner; its
+  tooltip says what it is ("Indexing 12,345 messages for search"). Its place is kept
+  while it is empty. With reduced motion it stands still. New mail's few messages and
+  attachments are done before they would show.
 - **Resizable panes.** On wide screens a splitter sits on each pane border: folders |
   list, and list | reader (which also holds the composer). With the reader below the list,
   the second one sets the list's height. Drag it, or focus it with Tab and use the arrow
@@ -498,7 +505,10 @@ Fonts and are chosen in the UI milestone.
   `parts_ready` (parts of a message were downloaded, or the reason they could not be),
   `headers_ready` (a message's whole header block was downloaded, or why not),
   `message_changed` (a message was read again; the reader reloads it) and `send_result`
-  (a draft was sent, or the reason it was not). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
+  (a draft was sent, or the reason it was not), `indexing` (how many of the user's
+  messages wait for the search index, every 2 s while a backlog lasts, then 0) and
+  `reading_attachments` (an account's attachments left to read, before each batch, then
+  0). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
 - **Notifications.** The Settings page's Notifications section holds both kinds:
   - Browser: permission is asked for on a click, and each device can turn it off
     (localStorage). A tab shows `new_mail` only while rsmail is not in front. The

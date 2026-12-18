@@ -99,6 +99,22 @@ pub enum Event<'a> {
         /// Why it failed, if it did.
         error: Option<&'a str>,
     },
+    /// The user's messages are waiting to be added to the search index: a backlog that
+    /// lasts, as after a start that rebuilds the index. Sent every 2 seconds while it
+    /// lasts, then once with 0 when it is gone.
+    Indexing {
+        /// How many of the user's messages wait.
+        messages: usize,
+    },
+    /// The text of an account's attachments is being read for search, over several
+    /// batches. Sent before each batch, then once with 0 when reading stops: everything
+    /// was read, the day's allowance is spent, or a download failed.
+    ReadingAttachments {
+        /// The account.
+        account_id: AccountId,
+        /// How many attachments are left to read, the coming batch included.
+        left: usize,
+    },
 }
 
 /// Delivers events to each user's open WebSocket sessions.

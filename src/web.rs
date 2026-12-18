@@ -52,6 +52,12 @@ const ORIGIN_PLACEHOLDER: &str = "{{PUBLIC_ORIGIN}}";
 const VERSION_PLACEHOLDER: &str = "{{VERSION}}";
 /// rsmail's version: Cargo.toml's, which also names the release and its image.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where the page links to rsmail's source, in its status bar.
+const REPOSITORY_PLACEHOLDER: &str = "{{REPOSITORY}}";
+/// rsmail's source repository: Cargo.toml's `repository`.
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+// Checked when compiling: without it the page's link would point at the page itself.
+const _: () = assert!(!REPOSITORY.is_empty(), "Cargo.toml needs a repository");
 
 /// Wraps a message's cleaned HTML for the reader's iframe. Mail is designed for a white
 /// page, so it gets one in both themes. The reader's own style rules follow this, then
@@ -127,7 +133,8 @@ fn escape_attribute(value: &str) -> String {
 fn assets(config: &Config) -> Vec<Asset> {
     let index = INDEX_TEMPLATE
         .replace(ORIGIN_PLACEHOLDER, &escape_attribute(&config.public_origin))
-        .replace(VERSION_PLACEHOLDER, VERSION);
+        .replace(VERSION_PLACEHOLDER, VERSION)
+        .replace(REPOSITORY_PLACEHOLDER, &escape_attribute(REPOSITORY));
     vec![
         Asset::new("/", "text/html; charset=utf-8", index.into_bytes().into()),
         Asset::new(
@@ -1323,6 +1330,8 @@ mod tests {
         assert!(html.contains(r#"<meta name="rsmail-origin" content="https://mail.example.com">"#));
         assert!(!html.contains(VERSION_PLACEHOLDER));
         assert!(html.contains(&format!(">rsmail {VERSION}<")));
+        assert!(!html.contains(REPOSITORY_PLACEHOLDER));
+        assert!(html.contains(r#"href="https://github.com/uintptr/rsmail""#));
         assert_eq!(revalidated.status_code, 304);
     }
 

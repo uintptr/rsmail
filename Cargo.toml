@@ -3,6 +3,8 @@ name = "rsmail"
 version = "0.1.11"
 edition = "2024"
 description = "Self-hosted webmail with background sync"
+# Linked from the page's status bar.
+repository = "https://github.com/uintptr/rsmail"
 
 [dependencies]
 # Application-level error handling in main and worker threads.

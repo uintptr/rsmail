@@ -725,6 +725,71 @@ function renderStatusBar() {
   );
 }
 
+// Work the server does for search in the background: catching up on the index, as after
+// a start that rebuilds it, and reading the text of attachments. A small spinner turns in
+// the status bar's corner while it lasts, and its tooltip says what it is.
+// Each frame is a braille cell, two columns by three rows of dots, the dots going round.
+const SPINNER_FRAMES = [0x0b, 0x19, 0x39, 0x38, 0x3c, 0x34, 0x26, 0x27, 0x07, 0x0f]
+  .map((dots) => String.fromCharCode(0x2800 + dots));
+const SPINNER_FRAME_MS = 80;
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const searchWork = {
+  // The user's messages waiting for the index.
+  indexing: 0,
+  // Account id -> attachments left to read.
+  reading: new Map(),
+};
+let spinnerTimer = null;
+let spinnerFrame = 0;
+
+function searchWorkText() {
+  const parts = [];
+  const { indexing } = searchWork;
+  if (indexing > 0) {
+    parts.push(`Indexing ${indexing.toLocaleString()} ${indexing === 1 ? 'message' : 'messages'} for search`);
+  }
+  let left = 0;
+  for (const count of searchWork.reading.values()) left += count;
+  if (left > 0) {
+    parts.push(`Reading ${left.toLocaleString()} ${left === 1 ? 'attachment' : 'attachments'} for search`);
+  }
+  return parts.join('. ');
+}
+
+function renderSpinner() {
+  const spinner = dom.statusBarWork;
+  const text = searchWorkText();
+  spinner.title = text;
+  if (text) {
+    spinner.setAttribute('role', 'img');
+    spinner.setAttribute('aria-label', text);
+  } else {
+    spinner.removeAttribute('role');
+    spinner.removeAttribute('aria-label');
+  }
+  // With reduced motion it stands still on its first frame.
+  const turning = Boolean(text) && !reducedMotion.matches;
+  if (!turning) {
+    clearInterval(spinnerTimer);
+    spinnerTimer = null;
+    spinnerFrame = 0;
+  } else if (!spinnerTimer) {
+    spinnerTimer = setInterval(() => {
+      spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+      spinner.textContent = SPINNER_FRAMES[spinnerFrame];
+    }, SPINNER_FRAME_MS);
+  }
+  spinner.textContent = text ? SPINNER_FRAMES[spinnerFrame] : '';
+}
+
+// Without a connection nothing would say when the work ends: the server tells again,
+// every few seconds, once the connection is back.
+function forgetSearchWork() {
+  searchWork.indexing = 0;
+  searchWork.reading.clear();
+  renderSpinner();
+}
+
 function renderFolders() {
   if (!view) return;
   const items = state.folders.map((folder) => {
@@ -2086,6 +2151,15 @@ function handleLiveMessage(message) {
     case 'send_result':
       applySendResult(event);
       break;
+    case 'indexing':
+      searchWork.indexing = event.messages;
+      renderSpinner();
+      break;
+    case 'reading_attachments':
+      if (event.left > 0) searchWork.reading.set(event.account_id, event.left);
+      else searchWork.reading.delete(event.account_id);
+      renderSpinner();
+      break;
     default:
       break;
   }
@@ -2104,6 +2178,7 @@ function connectLive() {
   });
   socket.addEventListener('message', handleLiveMessage);
   socket.addEventListener('close', () => {
+    forgetSearchWork();
     setTimeout(connectLive, liveRetryMs);
     liveRetryMs = Math.min(liveRetryMs * 2, LIVE_RETRY_MAX_MS);
   });
@@ -3256,6 +3331,7 @@ document.addEventListener('DOMContentLoaded', () => {
     desktopToggleLabel: document.getElementById('desktop-toggle-label'),
     statusBar: document.getElementById('statusbar'),
     statusBarText: document.getElementById('statusbar-text'),
+    statusBarWork: document.getElementById('statusbar-work'),
     headersDialog: document.getElementById('headers-dialog'),
     headersSubject: document.getElementById('headers-subject'),
     headersText: document.getElementById('headers-text'),
@@ -3291,6 +3367,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', warnBeforeUnload);
+  reducedMotion.addEventListener('change', renderSpinner);
   checkOrigin();
   setUpBrandTyping();
   const mailto = takeMailtoLink();

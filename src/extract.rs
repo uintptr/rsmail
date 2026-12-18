@@ -231,6 +231,69 @@ pub struct ToRead {
     pub size: u64,
 }
 
+/// The attachments of an account still to read, as the `FROM` and `WHERE` of a query. Its
+/// parameters are those [`unread_params`] gives, in order: the account, the size cap, and
+/// the MIME types, generic types and extensions read.
+///
+/// Attachments of mail that is only in Trash or Junk wait until it leaves them.
+const UNREAD: &str = "FROM attachments a JOIN messages m ON m.id = a.message_id \
+     WHERE m.account_id = ?1 AND a.text_read_at IS NULL AND a.size <= ?2 \
+     AND (a.mime_type IN (SELECT value FROM json_each(?3)) \
+          OR (a.mime_type IN (SELECT value FROM json_each(?4)) \
+              AND EXISTS (SELECT 1 FROM json_each(?5) WHERE a.filename LIKE '%.' || value))) \
+     AND EXISTS (SELECT 1 FROM folder_messages fm JOIN folders f ON f.id = fm.folder_id \
+                 WHERE fm.message_id = a.message_id \
+                 AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk')))";
+
+/// The parameters of [`UNREAD`] for `account` and the formats of `readable`.
+fn unread_params(
+    account: AccountId,
+    readable: &Readable,
+) -> (AccountId, i64, String, String, String) {
+    let types: Vec<&str> = readable
+        .rows()
+        .flat_map(|row| row.2.iter().copied())
+        .collect();
+    let extensions: Vec<&str> = readable
+        .rows()
+        .flat_map(|row| row.3.iter().copied())
+        .collect();
+    // The lists go in as JSON arrays; serializing strings cannot fail.
+    let json = |list: &[&str]| serde_json::to_string(list).unwrap_or_default();
+    // SQLite integers are i64; the cap is far below its range.
+    let max = i64::try_from(MAX_READ_BYTES).unwrap_or(i64::MAX);
+    (
+        account,
+        max,
+        json(&types),
+        json(&GENERIC_TYPES),
+        json(&extensions),
+    )
+}
+
+/// How many attachments of `account` are still to read: those [`to_read`] would return
+/// without a limit.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn unread_count(
+    conn: &Connection,
+    account: AccountId,
+    readable: &Readable,
+) -> rusqlite::Result<usize> {
+    if readable.is_empty() {
+        return Ok(0);
+    }
+    let (account, max, types, generic, extensions) = unread_params(account, readable);
+    let count: i64 = conn
+        .prepare_cached(&format!("SELECT count(*) {UNREAD}"))?
+        .query_row(params![account, max, types, generic, extensions], |row| {
+            row.get(0)
+        })?;
+    Ok(usize::try_from(count).unwrap_or_default())
+}
+
 /// Attachments of `account` still to read, newest mail first. Attachments of mail that
 /// is only in Trash or Junk wait until it leaves them.
 ///
@@ -251,42 +314,15 @@ pub fn to_read(
     if readable.is_empty() {
         return Ok(Vec::new());
     }
-    // The lists go in as JSON arrays; serializing strings cannot fail.
-    let types: Vec<&str> = readable
-        .rows()
-        .flat_map(|row| row.2.iter().copied())
-        .collect();
-    let extensions: Vec<&str> = readable
-        .rows()
-        .flat_map(|row| row.3.iter().copied())
-        .collect();
-    let json = |list: &[&str]| serde_json::to_string(list).unwrap_or_default();
-    // SQLite integers are i64; these limits are far below its range.
-    let max = i64::try_from(MAX_READ_BYTES).unwrap_or(i64::MAX);
+    let (account, max, types, generic, extensions) = unread_params(account, readable);
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows: Vec<(MessageId, String, String, Option<String>, i64)> = conn
-        .prepare_cached(
-            "SELECT a.message_id, a.section, a.mime_type, a.filename, a.size \
-             FROM attachments a JOIN messages m ON m.id = a.message_id \
-             WHERE m.account_id = ?1 AND a.text_read_at IS NULL AND a.size <= ?2 \
-             AND (a.mime_type IN (SELECT value FROM json_each(?3)) \
-                  OR (a.mime_type IN (SELECT value FROM json_each(?4)) \
-                      AND EXISTS (SELECT 1 FROM json_each(?5) \
-                                  WHERE a.filename LIKE '%.' || value))) \
-             AND EXISTS (SELECT 1 FROM folder_messages fm JOIN folders f ON f.id = fm.folder_id \
-                         WHERE fm.message_id = a.message_id \
-                         AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk'))) \
-             ORDER BY m.date DESC, a.message_id DESC, a.section LIMIT ?6",
-        )?
+        .prepare_cached(&format!(
+            "SELECT a.message_id, a.section, a.mime_type, a.filename, a.size {UNREAD} \
+             ORDER BY m.date DESC, a.message_id DESC, a.section LIMIT ?6"
+        ))?
         .query_map(
-            params![
-                account,
-                max,
-                json(&types),
-                json(&GENERIC_TYPES),
-                json(&extensions),
-                limit
-            ],
+            params![account, max, types, generic, extensions, limit],
             |row| {
                 Ok((
                     row.get(0)?,

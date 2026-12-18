@@ -32,7 +32,8 @@ use tantivy::{
     Term,
 };
 
-use crate::db::{FolderId, MessageId};
+use crate::db::{FolderId, MessageId, UserId};
+use crate::events::Event;
 use crate::services::Services;
 
 /// Bumped whenever the schema or the tokenizer changes: an index of another version is
@@ -60,6 +61,12 @@ const WRITER_MEMORY: usize = 32_000_000;
 /// A rebuild or a large sync is logged once the indexer has caught up, past this many
 /// queued changes.
 const LOG_BACKLOG: usize = 5000;
+/// A backlog that lasts this long shows in its users' status bars: the short ones of new
+/// mail would only flicker there.
+const SHOW_AFTER: Duration = Duration::from_secs(1);
+/// How often the size of a backlog that shows is sent again, for tabs opened meanwhile.
+/// Counting 200,000 queued messages takes about 130 ms, so not much more often.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
 
 /// Messages per page of results, newest first.
 pub const PAGE_SIZE: usize = 50;
@@ -758,6 +765,42 @@ pub fn queue_all(conn: &Connection) -> rusqlite::Result<usize> {
     )
 }
 
+/// Tells each user how many of their messages wait for the index, and users told before
+/// whose messages no longer wait that none do.
+///
+/// # Arguments
+///
+/// * `services` - The database, and the bus the events go out on
+/// * `told` - The users told of a backlog last time; replaced by the users told now
+///
+/// # Errors
+///
+/// Returns the database error; nothing is sent then.
+fn report_backlog(services: &Services, told: &mut HashSet<UserId>) -> anyhow::Result<()> {
+    let waiting: Vec<(UserId, i64)> = services
+        .pool
+        .get()?
+        .prepare_cached(
+            "SELECT a.user_id, count(DISTINCT q.message_id) FROM search_queue q \
+             JOIN messages m ON m.id = q.message_id JOIN accounts a ON a.id = m.account_id \
+             GROUP BY a.user_id",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let users: HashSet<UserId> = waiting.iter().map(|(user, _)| *user).collect();
+    for (user, messages) in waiting {
+        let messages = usize::try_from(messages).unwrap_or_default();
+        services.events.publish(user, &Event::Indexing { messages });
+    }
+    for user in told.difference(&users) {
+        services
+            .events
+            .publish(*user, &Event::Indexing { messages: 0 });
+    }
+    *told = users;
+    Ok(())
+}
+
 /// Starts the indexer thread, which keeps the index up to date for as long as rsmail runs.
 ///
 /// # Errors
@@ -775,6 +818,9 @@ pub fn spawn_indexer(services: Arc<Services>) -> anyhow::Result<()> {
             // Queued changes handled since the queue was last empty, and since when.
             let mut backlog = 0;
             let mut since = Instant::now();
+            // The users whose status bars show the backlog, and when they were last told.
+            let mut told = HashSet::new();
+            let mut reported: Option<Instant> = None;
             loop {
                 match index_pending(&services, &mut writer) {
                     Ok(0) => {
@@ -786,6 +832,13 @@ pub fn spawn_indexer(services: Arc<Services>) -> anyhow::Result<()> {
                             );
                         }
                         backlog = 0;
+                        reported = None;
+                        // `drain` empties the set, so the next backlog starts from nobody.
+                        for user in told.drain() {
+                            services
+                                .events
+                                .publish(user, &Event::Indexing { messages: 0 });
+                        }
                         thread::sleep(POLL);
                     }
                     Ok(handled) => {
@@ -793,6 +846,14 @@ pub fn spawn_indexer(services: Arc<Services>) -> anyhow::Result<()> {
                             since = Instant::now();
                         }
                         backlog += handled;
+                        if since.elapsed() >= SHOW_AFTER
+                            && reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY)
+                        {
+                            reported = Some(Instant::now());
+                            if let Err(error) = report_backlog(&services, &mut told) {
+                                tracing::warn!("could not count the search backlog: {error:#}");
+                            }
+                        }
                     }
                     Err(error) => {
                         tracing::error!("search indexing failed: {error:#}");
@@ -939,6 +1000,41 @@ mod tests {
 
     fn ids(messages: &[MessageId]) -> Vec<i64> {
         messages.iter().map(|id| i64::from(*id)).collect()
+    }
+
+    #[test]
+    fn a_backlog_is_reported_to_its_user_and_so_is_its_end() {
+        let mailbox = mailbox();
+        let services = &mailbox.services;
+        let user: UserId = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "SELECT user_id FROM accounts WHERE id = ?1",
+                [mailbox.account],
+                |row| row.get(0),
+            )
+            .expect("the owner");
+        let tab = services.events.subscribe(user);
+        // Each is queued twice, stored then linked, and counts once.
+        mailbox.add(mailbox.inbox, &message("Quarterly report", "Figures", NOW));
+        mailbox.add(mailbox.archive, &message("Lunch", "Noon?", NOW - DAY));
+        let mut told = HashSet::new();
+
+        report_backlog(services, &mut told).expect("reported");
+        index_now(services);
+        report_backlog(services, &mut told).expect("reported");
+
+        let sent: Vec<String> = tab.try_iter().map(|json| json.to_string()).collect();
+        assert_eq!(
+            sent,
+            [
+                r#"{"type":"indexing","messages":2}"#,
+                r#"{"type":"indexing","messages":0}"#
+            ]
+        );
+        assert!(told.is_empty(), "nobody is waiting");
     }
 
     #[test]

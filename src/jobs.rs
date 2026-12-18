@@ -337,6 +337,9 @@ struct Worker<'a> {
     account: AccountId,
     /// The session of the last sync, closed once it has been unused for [`SESSION_IDLE`].
     session: Option<Box<dyn MailStore>>,
+    /// Whether the user's status bar shows that attachments are being read, so it is told
+    /// when reading stops.
+    reading_shown: bool,
 }
 
 impl<'a> Worker<'a> {
@@ -345,6 +348,7 @@ impl<'a> Worker<'a> {
             services,
             account,
             session: None,
+            reading_shown: false,
         }
     }
 
@@ -785,18 +789,53 @@ impl<'a> Worker<'a> {
             .collect())
     }
 
+    /// Tells the user's tabs how many of the account's attachments are left to read; 0
+    /// when reading stops.
+    fn publish_reading(&self, left: usize) -> anyhow::Result<()> {
+        if let Some(owner) = accounts::owner(&*self.services.pool.get()?, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::ReadingAttachments {
+                    account_id: self.account,
+                    left,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Reads the text of a batch of attachments for search (see
+    /// [`Worker::read_attachment_batch`]). Reading that takes more than one batch shows in
+    /// the user's status bar until it stops.
+    fn read_attachments(&mut self) -> anyhow::Result<()> {
+        let outcome = self.read_attachment_batch();
+        // Anything but another batch right away ends what the status bar shows.
+        if self.reading_shown && !matches!(outcome, Ok(true)) {
+            self.reading_shown = false;
+            if let Err(error) = self.publish_reading(0) {
+                tracing::warn!(account = ?self.account, "could not end the reading status: {error:#}");
+            }
+        }
+        outcome.map(drop)
+    }
+
     /// Reads the text of a batch of attachments for search, newest mail first, within the
     /// account's daily allowance. The next batch is queued behind the jobs that came in
     /// meanwhile, or, once the allowance is spent, for when it grows again.
-    fn read_attachments(&mut self) -> anyhow::Result<()> {
+    ///
+    /// # Returns
+    ///
+    /// Whether the next batch was queued to run right away.
+    fn read_attachment_batch(&mut self) -> anyhow::Result<bool> {
         let started = Instant::now();
         let now = sync::unix_now();
-        let (batch, spent, first) = {
+        let (batch, spent, first, unread) = {
             let conn = self.services.pool.get()?;
             let (spent, first) = extract::spent(&conn, self.account, now)?;
-            let batch =
-                extract::to_read(&conn, self.account, &self.services.readable, extract::BATCH)?;
-            (batch, spent, first)
+            let readable = &self.services.readable;
+            let batch = extract::to_read(&conn, self.account, readable, extract::BATCH)?;
+            let unread = extract::unread_count(&conn, self.account, readable)?;
+            (batch, spent, first, unread)
         };
         // As many as the allowance has room for, in order.
         let mut left = extract::DAILY_BYTES.saturating_sub(spent);
@@ -819,7 +858,12 @@ impl<'a> Worker<'a> {
                     at,
                 )?;
             }
-            return Ok(());
+            return Ok(false);
+        }
+        // More than this batch to read: the status bar shows it until reading stops.
+        if self.reading_shown || unread > fitting.len() {
+            self.reading_shown = true;
+            self.publish_reading(unread)?;
         }
         let mut read = 0;
         let mut with_text = 0;
@@ -852,14 +896,15 @@ impl<'a> Worker<'a> {
         }
         tracing::debug!(account = ?self.account, read, with_text, "read attachments for search");
         // A full batch, or one cut short, leaves more to read.
-        if read < batch.len() || batch.len() == extract::BATCH {
+        let more = read < batch.len() || batch.len() == extract::BATCH;
+        if more {
             enqueue(
                 &*self.services.pool.get()?,
                 self.account,
                 Job::ReadAttachments,
             )?;
         }
-        Ok(())
+        Ok(more)
     }
 
     /// Downloads parts and tells the user's tabs how it went.
@@ -2827,11 +2872,16 @@ pub(crate) mod tests {
             b"BEGIN:VEVENT\r\nSUMMARY:Harbour offsite\r\nEND:VEVENT\r\n".to_vec(),
         ));
         test.server.lock().expect("server lock").folders[0].messages = vec![message];
-        let (_, account) = account_with_password(services, "right");
+        let (user, account) = account_with_password(services, "right");
+        let tab = services.events.subscribe(user);
 
         queue(services, account, &[Job::Sync]);
         drain(services, account).expect("synced, then read");
         crate::search::index_now(services);
+        assert!(
+            reading_shown(&tab).is_empty(),
+            "one batch is too short to show"
+        );
 
         let message = first_message(services);
         let texts = attachment_texts(services, message);
@@ -2883,6 +2933,47 @@ pub(crate) mod tests {
             "the PDF and the invitation, not the image"
         );
         assert!(in_junk.is_empty(), "mail only in Junk waits");
+    }
+
+    /// The `left` of each reading-attachments event `tab` received.
+    fn reading_shown(tab: &std::sync::mpsc::Receiver<std::sync::Arc<str>>) -> Vec<u64> {
+        tab.try_iter()
+            .filter_map(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .filter(|event| event["type"] == "reading_attachments")
+            .filter_map(|event| event["left"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn reading_that_takes_several_batches_shows_until_it_stops() {
+        let test = test_services();
+        let services = &test.services;
+        let mut message = FakeMessage::with_image_and_pdf(1, "logo@x");
+        let pdf = message.parts[2].0.clone();
+        // With the PDF, two more to read than a batch holds.
+        let last = u32::try_from(extract::BATCH).expect("small") + 4;
+        for number in 4..=last {
+            message.parts.push((
+                crate::remote::Part {
+                    section: Section::Part(vec![number]),
+                    mime_type: "text/plain".to_owned(),
+                    encoding: "7bit".to_owned(),
+                    filename: Some(format!("notes-{number}.txt")),
+                    ..pdf.clone()
+                },
+                format!("Notes number {number}\r\n").into_bytes(),
+            ));
+        }
+        test.server.lock().expect("server lock").folders[0].messages = vec![message];
+        let (user, account) = account_with_password(services, "right");
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("synced, then read");
+
+        let left = u64::try_from(extract::BATCH).expect("small") + 2;
+        assert_eq!(reading_shown(&tab), [left, 2, 0]);
+        assert!(pending(services).is_empty(), "nothing left to read");
     }
 
     #[test]
