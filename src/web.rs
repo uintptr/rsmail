@@ -700,7 +700,8 @@ struct DeleteInput {
 }
 
 /// Moves a message to another folder of its account (`to`), or deletes it for good: at
-/// once in the local copy, then on the server through the account's worker.
+/// once in the local copy, then on the server through the account's worker. An unread
+/// message moved to Trash is marked read on the way, so Trash does not count it as new.
 fn relocate(
     state: &AppState,
     conn: &mut Connection,
@@ -710,6 +711,7 @@ fn relocate(
     to: Option<FolderId>,
 ) -> Result<Response, AppError> {
     let tx = conn.transaction()?;
+    let mut to_trash = false;
     if let Some(to) = to {
         let target = mailbox::folder_info(&tx, user, to)?.ok_or(AppError::NotFound)?;
         let source = mailbox::folder_info(&tx, user, from)?.ok_or(AppError::NotFound)?;
@@ -718,6 +720,7 @@ fn relocate(
                 "Choose another folder of the same account.".to_owned(),
             ));
         }
+        to_trash = target.trash;
     }
     let unlinked = mailbox::unlink(&tx, user, id, from)?.ok_or(AppError::NotFound)?;
     let job = match to {
@@ -726,6 +729,7 @@ fn relocate(
             folder: from,
             uid: unlinked.uid,
             to,
+            mark_read: to_trash && !unlinked.seen,
         },
         None => Job::Delete {
             message: id,
@@ -1766,6 +1770,78 @@ mod tests {
         );
         assert_eq!(deleted.status_code, 204);
         assert_eq!(folders[0]["total"], 0);
+    }
+
+    #[test]
+    fn unread_mail_put_in_trash_is_marked_read_on_the_way() {
+        // The move job queued for the inbox's message, moved to a new folder with `role`
+        // after it was marked read (`read`) or not.
+        let queued_move = |role: &str, read: bool| -> Value {
+            let state = idle_state();
+            let account = synced_account(&state);
+            let id = only_message(&state);
+            let (inbox, to): (i64, i64) = {
+                let conn = state.services.pool.get().expect("connection");
+                let to = conn
+                    .query_row(
+                        "INSERT INTO folders (account_id, name, display_name, depth, position, role) \
+                         VALUES (?1, ?2, ?2, 0, 9, ?2) RETURNING id",
+                        rusqlite::params![account, role],
+                        |row| row.get(0),
+                    )
+                    .expect("folder");
+                let inbox = conn
+                    .query_row("SELECT id FROM folders WHERE role = 'inbox'", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("inbox");
+                (inbox, to)
+            };
+            if read {
+                let marked = send(
+                    &state,
+                    "PUT",
+                    &format!("/api/messages/{id}/flags"),
+                    Some(json!({"seen": true})),
+                );
+                assert_eq!(marked.status_code, 204);
+            }
+            let moved = send(
+                &state,
+                "POST",
+                &format!("/api/messages/{id}/move"),
+                Some(json!({"from": inbox, "to": to})),
+            );
+            assert_eq!(moved.status_code, 204);
+            let payload: String = state
+                .services
+                .pool
+                .get()
+                .expect("connection")
+                .query_row(
+                    "SELECT payload FROM jobs WHERE payload LIKE '{\"kind\":\"move\"%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("move queued");
+            serde_json::from_str(&payload).expect("json")
+        };
+
+        let trashed = queued_move("trash", false);
+        let archived = queued_move("archive", false);
+        let trashed_read = queued_move("trash", true);
+
+        assert_eq!(trashed["mark_read"], true);
+        assert_eq!(
+            archived.get("mark_read"),
+            None,
+            "only Trash marks mail read"
+        );
+        assert_eq!(
+            trashed_read.get("mark_read"),
+            None,
+            "nothing to mark when already read"
+        );
     }
 
     #[test]

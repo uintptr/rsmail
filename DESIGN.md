@@ -183,7 +183,10 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
     UIDPLUS. Without UIDPLUS the moved originals stay flagged `\Deleted` rather than
     sending a plain EXPUNGE, which would also remove what other clients flagged.
   - *Delete* moves to Trash. In Trash itself, or on an account without one, it deletes
-    for good (`Delete`: `\Deleted`, then `UID EXPUNGE` as above).
+    for good (`Delete`: `\Deleted`, then `UID EXPUNGE` as above). An unread message put
+    in Trash, by *Delete*, a drag or *Move to...*, is marked read on the way, so Trash
+    does not count it as new: the `Move` job (`mark_read`) sets `\Seen` where the message
+    still is, then moves it, and the move keeps the flag.
   - *Empty* (`Empty`) deletes for good, as `Delete` does, the UIDs Trash or Junk held
     when it was emptied: up to 500 per job, one `UID STORE` and `UID EXPUNGE` each.
   - Locally, a move or delete takes the message out of the folder at once but keeps the

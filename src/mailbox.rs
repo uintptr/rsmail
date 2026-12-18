@@ -1226,6 +1226,8 @@ pub struct Unlinked {
     pub account: AccountId,
     /// Its UID in the folder.
     pub uid: u32,
+    /// Whether it had been read there.
+    pub seen: bool,
 }
 
 /// Takes a message out of `folder` locally (a move or delete the server has not done yet).
@@ -1248,17 +1250,22 @@ pub fn unlink(
     let Some(account) = owned_message(conn, user, id)? else {
         return Ok(None);
     };
-    let uid: Option<u32> = conn
+    let removed: Option<(u32, Flags)> = conn
         .prepare_cached(
-            "DELETE FROM folder_messages WHERE folder_id = ?1 AND message_id = ?2 RETURNING uid",
+            "DELETE FROM folder_messages WHERE folder_id = ?1 AND message_id = ?2 \
+             RETURNING uid, flags",
         )?
-        .query_row(params![folder, id], |row| row.get(0))
+        .query_row(params![folder, id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    let Some(uid) = uid else {
+    let Some((uid, flags)) = removed else {
         return Ok(None);
     };
     recount(conn, folder)?;
-    Ok(Some(Unlinked { account, uid }))
+    Ok(Some(Unlinked {
+        account,
+        uid,
+        seen: flags.contains(Flags::SEEN),
+    }))
 }
 
 /// Puts a message back in `folder` under `uid`, after the server refused to move or delete
@@ -1334,6 +1341,8 @@ pub struct FolderInfo {
     pub account: AccountId,
     /// Its name as the server spells it.
     pub name: String,
+    /// Whether it is the account's Trash.
+    pub trash: bool,
 }
 
 /// Looks up one of the user's folders.
@@ -1347,13 +1356,14 @@ pub fn folder_info(
     folder: FolderId,
 ) -> rusqlite::Result<Option<FolderInfo>> {
     conn.prepare_cached(
-        "SELECT f.account_id, f.name FROM folders f JOIN accounts a ON a.id = f.account_id \
-         WHERE f.id = ?1 AND a.user_id = ?2",
+        "SELECT f.account_id, f.name, f.role IS 'trash' FROM folders f \
+         JOIN accounts a ON a.id = f.account_id WHERE f.id = ?1 AND a.user_id = ?2",
     )?
     .query_row(params![folder, user], |row| {
         Ok(FolderInfo {
             account: row.get(0)?,
             name: row.get(1)?,
+            trash: row.get(2)?,
         })
     })
     .optional()

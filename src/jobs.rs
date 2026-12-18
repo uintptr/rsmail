@@ -87,6 +87,13 @@ pub enum Job {
         uid: u32,
         /// Where it goes.
         to: FolderId,
+        /// Mark it read on the way (an unread message put in Trash), so Trash does not
+        /// count it as new. `#[serde(default)]` reads a job queued before this field
+        /// existed as `false`, and `skip_serializing_if` leaves the field out when it is
+        /// `false`, so such a job is written exactly as before (which keeps the check for
+        /// a job already queued working across versions).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mark_read: bool,
     },
     /// Delete a message for good, already taken out of `folder` locally.
     Delete {
@@ -665,13 +672,15 @@ impl<'a> Worker<'a> {
 
     /// Moves (`to` is a folder) or deletes (`to` is `None`) a message on the server. The
     /// message was already taken out of `folder` locally; if the server refuses, it is put
-    /// back.
+    /// back. With `mark_read`, a moved message is marked read first, where it still is: the
+    /// move keeps its flags, so it arrives read.
     fn relocate(
         &mut self,
         message: MessageId,
         folder: FolderId,
         uid: u32,
         to: Option<FolderId>,
+        mark_read: bool,
     ) -> anyhow::Result<()> {
         let (from, target) = {
             let conn = self.services.pool.get()?;
@@ -687,7 +696,12 @@ impl<'a> Worker<'a> {
         };
         let written = self
             .on_server(|store| match &target {
-                Some(target) => store.move_messages(&from, &[uid], target),
+                Some(target) => {
+                    if mark_read {
+                        store.set_flags(&from, &[uid], Flags::SEEN, true)?;
+                    }
+                    store.move_messages(&from, &[uid], target)
+                }
                 None => store.delete_messages(&from, &[uid]),
             })
             .map(|_| ());
@@ -1323,12 +1337,13 @@ impl<'a> Worker<'a> {
                 folder,
                 uid,
                 to,
-            } => self.relocate(message, folder, uid, Some(to)),
+                mark_read,
+            } => self.relocate(message, folder, uid, Some(to), mark_read),
             Job::Delete {
                 message,
                 folder,
                 uid,
-            } => self.relocate(message, folder, uid, None),
+            } => self.relocate(message, folder, uid, None, false),
             Job::Empty { folder, messages } => self.delete_emptied(folder, &messages),
             Job::Purge { message } => Ok(mailbox::delete_orphans(
                 &*self.services.pool.get()?,
@@ -2369,6 +2384,7 @@ pub(crate) mod tests {
             folder: inbox,
             uid,
             to: archive,
+            mark_read: false,
         });
         drain(services, account).expect("moved");
 
@@ -2384,6 +2400,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_move_marking_mail_read_sets_the_flag_before_moving_it() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Move {
+            message,
+            folder: inbox,
+            uid,
+            to: archive,
+            mark_read: true,
+        });
+        drain(services, account).expect("moved");
+
+        let server = test.server.lock().expect("server lock");
+        assert!(server.folders[0].messages.is_empty());
+        assert!(
+            server.folders[1].messages[0].flags.contains(Flags::SEEN),
+            "it arrives read"
+        );
+        let unread: u32 = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "SELECT unread FROM folders WHERE id = ?1",
+                [archive],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(links(services, archive), 1);
+        assert_eq!(unread, 0, "read in the local copy too, after the sync");
+    }
+
+    #[test]
     fn a_refused_move_puts_the_message_back() {
         let test = test_services();
         let services = &test.services;
@@ -2395,6 +2446,7 @@ pub(crate) mod tests {
             folder: inbox,
             uid,
             to: archive,
+            mark_read: false,
         });
         let taken_out = links(services, inbox);
         drain(services, account).expect("drained");
@@ -2429,6 +2481,7 @@ pub(crate) mod tests {
             folder: inbox,
             uid,
             to: archive,
+            mark_read: false,
         });
         drain(services, account).expect("drained");
 
