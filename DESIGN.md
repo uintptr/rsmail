@@ -179,6 +179,8 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
     sending a plain EXPUNGE, which would also remove what other clients flagged.
   - *Delete* moves to Trash. In Trash itself, or on an account without one, it deletes
     for good (`Delete`: `\Deleted`, then `UID EXPUNGE` as above).
+  - *Empty* (`Empty`) deletes for good, as `Delete` does, the UIDs Trash or Junk held
+    when it was emptied: up to 500 per job, one `UID STORE` and `UID EXPUNGE` each.
   - Locally, a move or delete takes the message out of the folder at once but keeps the
     message row. After a move, the destination folder's sync finds the new UID and links
     it to that row by Message-ID, so nothing is downloaded again; a `Purge` job then
@@ -395,6 +397,15 @@ Fonts and are chosen in the UI milestone.
   unread mail. The loaded rows and the count change at once; a toast says how many were
   marked, and a refusal puts everything back with a red toast. The same messages in
   other folders (Gmail labels) are marked too.
+- **Empty Trash and Junk.** In Trash and Junk, an *Empty* button follows the folder's
+  name in the list's header (disabled while the folder is empty; the buttons after it
+  stay put from folder to folder). After a confirmation that gives the count, every
+  message of the folder is deleted for good (`POST /api/folders/{id}/empty`, which
+  answers how many; any other folder is refused). The folder empties at once locally;
+  `Empty` jobs of at most 500 messages then flag their UIDs `\Deleted` and `UID EXPUNGE`
+  those only, as *Delete* does, never `1:*`, so mail that reaches the folder meanwhile
+  stays. The message rows go once the server has deleted them; a refusal puts the
+  messages back and checks the folder again.
 - **List density.** The list is compact by default: the sender and date on one line, the
   subject and the row's icons on the next, with little padding, so nearly twice as many
   rows fit as with previews. *Show previews*, a toggle in the list's header between the

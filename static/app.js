@@ -332,6 +332,12 @@ function buildMailView(account) {
     element('div', { class: 'pane-head' }, title, refresh), status, folderList);
 
   const listTitle = element('h2', {});
+  // Only in Trash and Junk, disabled while empty. Right after the title, so the buttons
+  // after it stay where they are from folder to folder. The trash can alone would read as
+  // deleting one message; its word says it is the whole folder.
+  const emptyFolder = element('button', {
+    type: 'button', class: 'icon-button empty-folder', 'data-action': 'empty-folder', hidden: '',
+  }, icon('trash'), element('span', {}, 'Empty'));
   const newMail = element('button', { type: 'button', class: 'new-mail', 'data-action': 'show-new', hidden: '' },
     'New mail');
   // Always there, and disabled while the folder has no unread mail, so the header never
@@ -376,7 +382,7 @@ function buildMailView(account) {
         type: 'button', class: 'icon-button narrow-only', 'data-action': 'show-folders',
         'aria-label': 'Folders',
       }, icon('menu')),
-      listTitle, newMail, markRead, previews, compose, searchForm),
+      listTitle, emptyFolder, newMail, markRead, previews, compose, searchForm),
     list, sentinel);
 
   const reader = element('section', { class: 'pane reader-pane', 'aria-label': 'Message' });
@@ -402,7 +408,7 @@ function buildMailView(account) {
 
   return {
     accountId: account.id, root, title, refresh, status, folderList, foldersPane,
-    listPane, listTitle, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
+    listPane, listTitle, emptyFolder, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
     resizeObserver, searchInput, searchScope,
   };
 }
@@ -826,6 +832,13 @@ function renderListTitle() {
     ? (total === 0 ? 'No results' : `${total} ${noun[total === 1 ? 0 : 1]}`)
     : current?.name ?? '';
   view.markRead.disabled = Boolean(state.search) || !(current?.unread > 0);
+  const emptiable = !state.search && ['trash', 'junk'].includes(current?.role);
+  view.emptyFolder.hidden = !emptiable;
+  view.emptyFolder.disabled = !(current?.total > 0);
+  if (emptiable) {
+    view.emptyFolder.title = `Delete every message in ${current.name} for good`;
+    view.emptyFolder.setAttribute('aria-label', `Empty ${current.name}`);
+  }
   const scoped = state.searchScope === 'folder' && current;
   view.searchScope.setAttribute('aria-pressed', String(Boolean(scoped)));
   view.searchScope.lastChild.textContent = scoped ? current.name : 'All folders';
@@ -1477,6 +1490,32 @@ async function markFolderRead() {
     renderFolders();
     showToast(`Could not mark ${folder.name} as read: ${error.message}`, { failed: true });
   }
+}
+
+// Deletes everything in Trash or Junk for good, after asking. The server takes it all out
+// of the folder at once, and its mail server deletes it a moment later.
+async function emptyFolder() {
+  const folder = state.folders.find((candidate) => candidate.id === state.folderId);
+  if (!view || !folder || folder.total === 0 || state.search) return;
+  const count = folder.total;
+  const what = count === 1 ? 'the message' : `the ${count.toLocaleString()} messages`;
+  const question = `Delete ${what} in ${folder.name} for good? ${count === 1 ? 'It' : 'They'} cannot be recovered.`;
+  // A plain confirmation, as for deleting one message for good: this cannot be undone.
+  if (!window.confirm(question)) return;
+  let deleted;
+  try {
+    ({ deleted } = await api('POST', `/api/folders/${folder.id}/empty`));
+  } catch (error) {
+    showToast(`Could not empty ${folder.name}: ${error.message}`, { failed: true });
+    return;
+  }
+  if (state.folderId === folder.id) {
+    for (const message of [...state.messages]) removeFromList(message.id);
+  }
+  Object.assign(folder, { total: 0, unread: 0 });
+  renderFolders();
+  showToast(`Deleted ${deleted.toLocaleString()} ${deleted === 1 ? 'message' : 'messages'} from ${folder.name}.`,
+    { timeout: MARKED_TOAST_MS });
 }
 
 // The read toggle on a list row.
@@ -3036,6 +3075,7 @@ function runAction(name) {
       renderReader();
       break;
     case 'mark-folder-read': markFolderRead(); break;
+    case 'empty-folder': emptyFolder(); break;
     case 'show-headers': showHeaders(); break;
     case 'toggle-previews': togglePreviews(); break;
     case 'search-scope': toggleSearchScope(); break;

@@ -864,6 +864,16 @@ body[data-resizing] iframe {
   font-size: 0.8rem;
 }
 
+/* Empty, in Trash and Junk's header: an icon with its word, like the reader's tools. */
+.empty-folder {
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
 .list-placeholder {
   padding: 2rem 1.25rem;
   text-align: center;

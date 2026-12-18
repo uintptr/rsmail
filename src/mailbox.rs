@@ -1281,6 +1281,52 @@ pub fn relink(
     recount(conn, folder)
 }
 
+/// What emptying a folder took out of it locally, for jobs to delete on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Emptied {
+    /// The folder's account, whose worker deletes the messages on the server.
+    pub account: AccountId,
+    /// The messages taken out, each with its UID in the folder, in UID order.
+    pub messages: Vec<(MessageId, u32)>,
+}
+
+/// Takes every message out of the user's Trash or Junk locally, to be deleted for good on
+/// the server by jobs. The message rows stay until the server has deleted them, so a
+/// refusal can put them back.
+///
+/// # Returns
+///
+/// `None` if the user has no such folder, or it is neither Trash nor Junk.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn empty_folder(
+    conn: &Connection,
+    user: UserId,
+    folder: FolderId,
+) -> rusqlite::Result<Option<Emptied>> {
+    let account: Option<AccountId> = conn
+        .prepare_cached(
+            "SELECT f.account_id FROM folders f JOIN accounts a ON a.id = f.account_id \
+             WHERE f.id = ?1 AND a.user_id = ?2 AND f.role IN ('trash', 'junk')",
+        )?
+        .query_row(params![folder, user], |row| row.get(0))
+        .optional()?;
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let mut messages: Vec<(MessageId, u32)> = conn
+        .prepare_cached(
+            "DELETE FROM folder_messages WHERE folder_id = ?1 RETURNING message_id, uid",
+        )?
+        .query_map([folder], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    messages.sort_unstable_by_key(|(_, uid)| *uid);
+    recount(conn, folder)?;
+    Ok(Some(Emptied { account, messages }))
+}
+
 /// A folder of the user's, with what moving mail into it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderInfo {

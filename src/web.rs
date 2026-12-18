@@ -653,6 +653,38 @@ struct FolderMarkedView {
     marked: usize,
 }
 
+/// Deletes every message of the user's Trash or Junk for good: at once in the local copy
+/// (and in the user's other tabs), then on the server through the account's worker, a
+/// batch of messages per IMAP command. Only the messages known here are deleted, never
+/// `1:*`, so mail that reached the folder since stays. Answers how many were deleted.
+fn empty_folder(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    id: FolderId,
+) -> Result<Response, AppError> {
+    let tx = conn.transaction()?;
+    mailbox::folder_info(&tx, user, id)?.ok_or(AppError::NotFound)?;
+    let emptied = mailbox::empty_folder(&tx, user, id)?
+        .ok_or_else(|| AppError::BadRequest("Only Trash and Junk can be emptied.".to_owned()))?;
+    jobs::enqueue_empty(&tx, emptied.account, id, &emptied.messages)?;
+    tx.commit()?;
+    if !emptied.messages.is_empty() {
+        state.workers.wake(emptied.account);
+        announce_changes(state, user, emptied.account, &[id]);
+    }
+    Ok(Response::json(&FolderEmptiedView {
+        deleted: emptied.messages.len(),
+    }))
+}
+
+/// The answer to emptying a folder.
+#[derive(Serialize)]
+struct FolderEmptiedView {
+    /// How many messages were deleted for good.
+    deleted: usize,
+}
+
 /// A move of a message out of `from` into `to`.
 #[derive(Deserialize)]
 struct MoveInput {
@@ -1084,6 +1116,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         },
         (POST) (/api/folders/{id: FolderId}/read) => {
             mark_folder_read(state, &mut conn, user, id)
+        },
+        (POST) (/api/folders/{id: FolderId}/empty) => {
+            empty_folder(state, &mut conn, user, id)
         },
         (GET) (/api/messages/{id: MessageId}) => {
             get_message(state, &conn, user, id)
@@ -1636,6 +1671,48 @@ mod tests {
         assert_eq!(again, json!({"marked": 0}));
         assert_eq!(missing.status_code, 404);
         assert_eq!(stranger.status_code, 404);
+    }
+
+    #[test]
+    fn trash_and_junk_can_be_emptied_over_the_api() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let folder = json_body(send(&state, "GET", &folders_url, None))[0]["id"].clone();
+        let url = format!("/api/folders/{folder}/empty");
+
+        let not_trash = send(&state, "POST", &url, None);
+        state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .execute("UPDATE folders SET role = 'trash'", [])
+            .expect("now Trash");
+        let emptied = json_body(send(&state, "POST", &url, None));
+        let folders = json_body(send(&state, "GET", &folders_url, None));
+        let again = json_body(send(&state, "POST", &url, None));
+        let missing = send(&state, "POST", "/api/folders/999/empty", None);
+        let stranger = send_as(&state, "eve", "POST", &url, None);
+        let queued: i64 = state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE payload LIKE '{\"kind\":\"empty\"%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+
+        assert_eq!(not_trash.status_code, 400, "only Trash and Junk");
+        assert_eq!(emptied, json!({"deleted": 1}));
+        assert_eq!(folders[0]["total"], 0);
+        assert_eq!(again, json!({"deleted": 0}));
+        assert_eq!(missing.status_code, 404);
+        assert_eq!(stranger.status_code, 404);
+        assert_eq!(queued, 1);
     }
 
     #[test]

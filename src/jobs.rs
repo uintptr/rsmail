@@ -42,6 +42,9 @@ const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
 const GMAIL_IMAP: &str = "imap.gmail.com";
 /// Most messages in one `SetFlags` job.
 const FLAG_BATCH: usize = 500;
+/// Messages per job when a folder is emptied: as with `FLAG_BATCH`, one job's UID list
+/// stays a short IMAP command.
+const EMPTY_BATCH: usize = 500;
 
 /// A message's structure, and sections of it as fetched (`None` where the server sent
 /// nothing).
@@ -93,6 +96,14 @@ pub enum Job {
         folder: FolderId,
         /// Its UID there.
         uid: u32,
+    },
+    /// Delete for good a batch of the messages of a folder that was emptied (Trash or
+    /// Junk), already taken out of it locally.
+    Empty {
+        /// The folder.
+        folder: FolderId,
+        /// The messages, each with its UID in the folder; at most `EMPTY_BATCH` of them.
+        messages: Vec<(MessageId, u32)>,
     },
     /// Forget a moved message if no folder picked it up (the sync after a move links it
     /// to its new folder; a message without a Message-ID cannot be matched and was
@@ -234,6 +245,31 @@ pub fn enqueue_flags(
                 messages: batch.to_vec(),
                 flag,
                 on,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Queues the deletion for good of the messages an emptied folder held, already taken out
+/// of it locally, in jobs of at most `EMPTY_BATCH` messages each.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn enqueue_empty(
+    conn: &Connection,
+    account: AccountId,
+    folder: FolderId,
+    messages: &[(MessageId, u32)],
+) -> anyhow::Result<()> {
+    for batch in messages.chunks(EMPTY_BATCH) {
+        enqueue(
+            conn,
+            account,
+            Job::Empty {
+                folder,
+                messages: batch.to_vec(),
             },
         )?;
     }
@@ -660,6 +696,45 @@ impl<'a> Worker<'a> {
             }
             Ok(()) => Ok(mailbox::delete_orphans(&conn, &[message])?),
         }
+    }
+
+    /// Deletes for good, on the server, a batch of the messages an emptied folder held:
+    /// only their UIDs, so mail that arrived since stays. If the server refuses, they are
+    /// put back and the folder is checked again.
+    fn delete_emptied(
+        &mut self,
+        folder: FolderId,
+        messages: &[(MessageId, u32)],
+    ) -> anyhow::Result<()> {
+        let Some(name) = mailbox::folder_name(&*self.services.pool.get()?, folder)? else {
+            // The folder is gone, and its messages with it.
+            return Ok(());
+        };
+        let uids: Vec<u32> = messages.iter().map(|(_, uid)| *uid).collect();
+        let written = self
+            .on_server(|store| store.delete_messages(&name, &uids))
+            .map(|_| ());
+        let conn = self.services.pool.get()?;
+        let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
+        let Err(error) = written else {
+            return Ok(mailbox::delete_orphans(&conn, &ids)?);
+        };
+        // Whatever stopped it (login, password, server), the messages are still there.
+        for (id, uid) in messages {
+            mailbox::relink(&conn, folder, *uid, *id)?;
+        }
+        if let Some(owner) = accounts::owner(&conn, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::MailboxChanged {
+                    account_id: self.account,
+                    folder_id: folder,
+                },
+            );
+        }
+        drop(conn);
+        self.resync(&[folder])?;
+        Err(error)
     }
 
     /// Fetches sections of the message at `place`, with its structure, which gives each
@@ -1233,6 +1308,7 @@ impl<'a> Worker<'a> {
                 folder,
                 uid,
             } => self.relocate(message, folder, uid, None),
+            Job::Empty { folder, messages } => self.delete_emptied(folder, &messages),
             Job::Purge { message } => Ok(mailbox::delete_orphans(
                 &*self.services.pool.get()?,
                 &[message],
@@ -2322,6 +2398,94 @@ pub(crate) mod tests {
                 .is_empty()
         );
         assert_eq!(messages, 0);
+    }
+
+    /// An account synced with a Trash of two messages; the user, account and Trash.
+    fn synced_with_trash(test: &TestServices) -> (UserId, AccountId, FolderId) {
+        let mut trash = FakeFolder::new("Trash", Some(Role::Trash));
+        trash.deliver(FakeMessage::text(1, "old@x", "Old news", "x"));
+        trash.deliver(FakeMessage::text(2, "older@x", "Older news", "y"));
+        test.server.lock().expect("server lock").folders.push(trash);
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        let trash = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row("SELECT id FROM folders WHERE role = 'trash'", [], |row| {
+                row.get(0)
+            })
+            .expect("Trash");
+        (user, account, trash)
+    }
+
+    /// Empties `folder` locally and queues its jobs, as the request does.
+    fn empty_locally(services: &Services, user: UserId, folder: FolderId) -> Vec<MessageId> {
+        let conn = services.pool.get().expect("connection");
+        let emptied = mailbox::empty_folder(&conn, user, folder)
+            .expect("emptied")
+            .expect("Trash");
+        enqueue_empty(&conn, emptied.account, folder, &emptied.messages).expect("queued");
+        emptied.messages.iter().map(|(id, _)| *id).collect()
+    }
+
+    #[test]
+    fn emptying_trash_deletes_what_it_held_for_good_and_nothing_else() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, trash) = synced_with_trash(&test);
+
+        let emptied = empty_locally(services, user, trash);
+        // Deleted in another app after the click: it is not what the user emptied.
+        test.server.lock().expect("server lock").folders[1].deliver(FakeMessage::text(
+            3,
+            "new@x",
+            "Just deleted",
+            "z",
+        ));
+        drain(services, account).expect("emptied");
+
+        let left: Vec<u32> = test.server.lock().expect("server lock").folders[1]
+            .messages
+            .iter()
+            .map(|message| message.uid)
+            .collect();
+        let rows: i64 = services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "SELECT count(*) FROM messages WHERE id IN (?1, ?2)",
+                params![emptied[0], emptied[1]],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(emptied.len(), 2);
+        assert_eq!(left, [3]);
+        assert_eq!(rows, 0, "the deleted messages are forgotten");
+    }
+
+    #[test]
+    fn a_refused_empty_puts_the_messages_back() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, trash) = synced_with_trash(&test);
+        test.server.lock().expect("server lock").refuse_writes = true;
+
+        empty_locally(services, user, trash);
+        let taken_out = links(services, trash);
+        drain(services, account).expect("drained");
+
+        assert_eq!(taken_out, 0);
+        assert_eq!(links(services, trash), 2);
+        assert_eq!(
+            test.server.lock().expect("server lock").folders[1]
+                .messages
+                .len(),
+            2
+        );
     }
 
     #[test]
