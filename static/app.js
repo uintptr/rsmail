@@ -3466,15 +3466,17 @@ function handleClick(event) {
 }
 
 // Hovering the name types it out, r(eal)s(nappy)mail(!), with a typist's uneven rhythm:
-// the hidden letters are typed, and the caret steps over the "s" and "mail" as if with the
-// right arrow key. Leaving takes it all back the same way, with backspace and the left
-// arrow. Mouse, pen or keyboard focus only: a tap on a phone would leave it typed out.
+// the hidden letters are typed (the "nappy" in one fast burst, so the word feels snappy),
+// and the caret steps over the "s" and "mail" as if with the right arrow key. Leaving takes
+// it all back the same way, with backspace and the left arrow. Mouse, pen or keyboard
+// focus only: a tap on a phone would leave it typed out.
 function setUpBrandTyping() {
   const brand = document.querySelector('.brand');
   if (!brand) return;
   // Every letter after the "r", in order. The ones always shown are stepped over, not typed.
   const keys = [...brand.querySelectorAll('.brand-fill > span, .brand-fixed')];
   const fixed = new Set(brand.querySelectorAll('.brand-fixed'));
+  const burst = new Set(brand.querySelectorAll('.brand-burst > span'));
   const caret = element('span', { class: 'brand-caret', 'aria-hidden': 'true' });
   const still = window.matchMedia('(prefers-reduced-motion: reduce)');
   // How many letters the caret is past.
@@ -3487,12 +3489,18 @@ function setUpBrandTyping() {
     if (shown > 0) keys[shown - 1].after(caret);
     else keys[0].before(caret);
   };
-  // Typing is quick and uneven, the arrow key a little slower and steadier, and the hand
-  // pauses when it moves between the letters and the arrow key.
+  // The wait before the next key. Typing is quick and uneven, and "nappy" more than twice as
+  // quick and nearly even, a word the fingers know; the arrow key is a little slower and
+  // steadier, and the hand pauses when it moves between the letters and the arrow key.
   const forwardDelay = () => {
-    const arrow = fixed.has(keys[shown]);
+    const key = keys[shown];
+    const arrow = fixed.has(key);
     const switching = shown > 0 && arrow !== fixed.has(keys[shown - 1]);
-    return (arrow ? 70 + Math.random() * 30 : 47 + Math.random() * 60) + (switching ? 100 : 0);
+    let pace;
+    if (arrow) pace = 70 + Math.random() * 30;
+    else if (burst.has(key)) pace = 24 + Math.random() * 14;
+    else pace = 47 + Math.random() * 60;
+    return pace + (switching ? 100 : 0);
   };
   const step = () => {
     if (shown === target) {
