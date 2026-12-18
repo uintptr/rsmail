@@ -13,6 +13,8 @@ a SQLite database, the attachment cache and an encryption key.
 
 ![The inbox: folders, a compact message list, and a message open in the reader](docs/images/inbox.png)
 
+![Searching as you type: the list narrows with each key, and two of the three matches for "invoice" are inside PDF attachments](docs/images/search.gif)
+
 ## Features
 
 - **Fast.** Every view is served from the local copy. Opening a folder or a message
@@ -41,8 +43,6 @@ a SQLite database, the attachment cache and an encryption key.
 - **Your layout:** reader beside the list, below it or full width; resizable panes; a
   compact list, or one with previews; light and dark themes; and a phone layout with one
   pane at a time.
-
-![Searching all folders as you type: two of the three matches are inside PDF attachments](docs/images/search.png)
 
 ![Replying in Markdown, in the dark theme](docs/images/compose-dark.png)
 
