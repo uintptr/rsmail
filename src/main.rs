@@ -23,6 +23,7 @@ mod server;
 mod services;
 mod settings;
 mod sync;
+mod unsubscribe;
 mod web;
 
 use std::env;

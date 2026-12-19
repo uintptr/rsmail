@@ -23,12 +23,13 @@ use crate::drafts::{self, Copied, Pending};
 use crate::events::Event;
 use crate::extract::{self, ToRead};
 use crate::mail::MailError;
-use crate::mailbox::{self, MessageFlag, Place};
+use crate::mailbox::{self, MessageFlag, Place, Subscription};
 use crate::mime;
 use crate::notify::Notice;
 use crate::remote::{Change, Flags, MailStore, Section, Summary};
 use crate::services::Services;
 use crate::sync::{self, SyncError, SyncEvent};
+use crate::unsubscribe::{self, Method, UnsubscribeMail};
 
 /// How long a worker keeps its IMAP session after the last sync. A watcher's ping or a
 /// refresh within this time reuses it instead of logging in again.
@@ -158,6 +159,13 @@ pub enum Job {
     /// Read the text of a batch of attachments for search (extract.rs), then queue the
     /// next batch.
     ReadAttachments,
+    /// Ask the sender of a list's message to stop sending the account mail, as the
+    /// message offers: a one-click request or a mail. An `unsubscribe_result` event
+    /// reports how it went.
+    Unsubscribe {
+        /// The message.
+        message: MessageId,
+    },
 }
 
 /// Queues `job` for `account`, unless the same job is already waiting. Call
@@ -1070,6 +1078,77 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// Asks the sender of a list's message to stop sending the account mail, then tells
+    /// the user's tabs how it went.
+    fn unsubscribe(&mut self, message: MessageId) -> anyhow::Result<()> {
+        let outcome = self.ask_to_unsubscribe(message);
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some(owner) = accounts::owner(&*self.services.pool.get()?, self.account)? {
+            self.services.events.publish(
+                owner,
+                &Event::UnsubscribeResult {
+                    account_id: self.account,
+                    message_id: message,
+                    error: error.as_deref(),
+                },
+            );
+        }
+        outcome
+    }
+
+    /// Unsubscribes as the message offers, and records that the account asked its sender.
+    fn ask_to_unsubscribe(&mut self, message: MessageId) -> anyhow::Result<()> {
+        let found = mailbox::subscription(&*self.services.pool.get()?, message)?
+            .context("the message was deleted")?;
+        let method = found
+            .list
+            .as_ref()
+            .and_then(|list| unsubscribe::method(&list.value, list.one_click));
+        match method {
+            Some(Method::OneClick(url)) => {
+                unsubscribe::post_one_click(&unsubscribe::agent(), &url)?;
+            }
+            Some(Method::Mail(mail)) => self.send_unsubscribe_mail(&found, &mail)?,
+            Some(Method::Link(_)) | None => {
+                anyhow::bail!("the message offers no way for rsmail to unsubscribe")
+            }
+        }
+        mailbox::record_unsubscribe(
+            &*self.services.pool.get()?,
+            self.account,
+            &found.from_addr,
+            sync::unix_now(),
+        )?;
+        Ok(())
+    }
+
+    /// Sends the mail a list asks for to unsubscribe. No copy goes in Sent: it is a request
+    /// to a machine, not mail the user wrote.
+    fn send_unsubscribe_mail(
+        &self,
+        found: &Subscription,
+        mail: &UnsubscribeMail,
+    ) -> anyhow::Result<()> {
+        let built = Outgoing {
+            from: compose::sender(found.account_name.as_deref(), &found.account_email)?,
+            to: &mail.to,
+            cc: "",
+            bcc: "",
+            subject: &mail.subject,
+            body: &mail.body,
+            in_reply_to: None,
+            references: None,
+            files: &[],
+        }
+        .build(SystemTime::now())?;
+        let credentials = load_credentials(self.services, self.account)?
+            .context("the account's password cannot be decrypted")?;
+        self.services
+            .connector
+            .send(&credentials, &built.envelope, &built.sent)?;
+        Ok(())
+    }
+
     /// Reads a message again from the server and stores what it gives, then tells the
     /// user's tabs to show the new version.
     fn refresh(&mut self, message: MessageId) -> anyhow::Result<()> {
@@ -1356,6 +1435,7 @@ impl<'a> Worker<'a> {
             Job::SaveDraft { draft } => self.save_draft(draft),
             Job::DeleteDraftCopy { message_id } => self.delete_draft_copy(&message_id),
             Job::ReadAttachments => self.read_attachments(),
+            Job::Unsubscribe { message } => self.unsubscribe(message),
         }
     }
 
@@ -1773,7 +1853,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use secrecy::{ExposeSecret, SecretBox};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::accounts::{AccountInput, AccountStatus};
@@ -2778,6 +2858,106 @@ pub(crate) mod tests {
                     && event.contains(r#""error":null"#)),
             "{events:?}"
         );
+    }
+
+    /// A synced inbox with one list message, whose header holds `fields`.
+    fn synced_list_message(test: &TestServices, fields: &str) -> (UserId, AccountId, MessageId) {
+        let mut newsletter = FakeMessage::text(1, "news@x", "News", "Winter hikes");
+        newsletter.header = format!("{fields}{}", newsletter.header);
+        test.server.lock().expect("server lock").folders[0].messages = vec![newsletter];
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        (user, account, first_message(services))
+    }
+
+    /// When the reader says the account last asked the message's sender to unsubscribe.
+    fn unsubscribed_at(services: &Services, user: UserId, message: MessageId) -> Value {
+        let view = mailbox::get_message(&services.pool.get().expect("connection"), user, message)
+            .expect("read")
+            .expect("the user's message");
+        serde_json::to_value(view).expect("serializable")["unsubscribed_at"].clone()
+    }
+
+    #[test]
+    fn a_list_that_asks_for_mail_is_sent_one() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_list_message(
+            &test,
+            "List-Unsubscribe: <mailto:leave@list.example?subject=stop%20please>\r\n",
+        );
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::Unsubscribe { message }]);
+        drain(services, account).expect("unsubscribed");
+
+        let outbox = test.outbox.lock().expect("outbox lock");
+        let [(recipients, mail)] = outbox.sent.as_slice() else {
+            panic!("one mail sent: {:?}", outbox.sent);
+        };
+        assert_eq!(recipients, &["leave@list.example"]);
+        assert!(mail.contains("Subject: stop please"), "{mail}");
+        assert!(mail.contains("From: joe@example.com"), "{mail}");
+        drop(outbox);
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"unsubscribe_result""#)
+                    && event.contains(r#""error":null"#)),
+            "{events:?}"
+        );
+        assert!(unsubscribed_at(services, user, message).is_i64());
+    }
+
+    #[test]
+    fn a_one_click_request_to_a_local_host_is_not_made() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) = synced_list_message(
+            &test,
+            "List-Unsubscribe: <https://127.0.0.1/u>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+        );
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::Unsubscribe { message }]);
+        drain(services, account).expect("the queue goes on");
+
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"unsubscribe_result""#)
+                    && event.contains("not on the public internet")),
+            "{events:?}"
+        );
+        assert!(test.outbox.lock().expect("outbox lock").sent.is_empty());
+        assert_eq!(unsubscribed_at(services, user, message), Value::Null);
+    }
+
+    #[test]
+    fn a_list_that_only_has_a_page_is_not_unsubscribed_here() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, message) =
+            synced_list_message(&test, "List-Unsubscribe: <https://list.example/u>\r\n");
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[Job::Unsubscribe { message }]);
+        drain(services, account).expect("the queue goes on");
+
+        let events = received(&tab);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains(r#""type":"unsubscribe_result""#)
+                    && event.contains("no way for rsmail")),
+            "{events:?}"
+        );
+        assert_eq!(unsubscribed_at(services, user, message), Value::Null);
     }
 
     #[test]

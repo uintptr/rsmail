@@ -35,6 +35,8 @@ a SQLite database, the attachment cache and an encryption key.
   are uploaded as they are added. Each account has its own name and signature.
 - **Safe reading.** HTML mail is shown in a sandboxed frame with no scripts. Remote images
   stay blocked until you ask, or come from senders you trust. Deep quotes collapse.
+- **One-click unsubscribe** from mailing lists that offer it, or by the mail they ask for,
+  sent for you. rsmail remembers which senders you asked.
 - **The usual mail work:** folders, archive, delete, move (or drag a message onto a
   folder), star, mark read or unread, mark a whole folder read, empty Trash and Junk,
   and keyboard shortcuts (`r` reply, `a` reply all, `f` forward, `e` archive, `#`

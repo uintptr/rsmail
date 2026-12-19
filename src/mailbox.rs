@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AccountId, FolderId, MessageId, UserId};
 use crate::remote::{Flags, Role};
+use crate::unsubscribe::{self, ListHeader};
 
 /// Messages per page of the message list.
 pub const PAGE_SIZE: u32 = 100;
@@ -114,6 +115,8 @@ pub struct NewMessage {
     pub reply_to: String,
     /// Earlier Message-IDs of the thread (References), as `<id> <id>`.
     pub references: String,
+    /// What its List-Unsubscribe fields say.
+    pub list: ListHeader,
     /// Start of the text, for the message list.
     pub snippet: String,
     /// Plain text body (derived from the HTML when the message has no text part).
@@ -455,8 +458,8 @@ pub fn insert_message(
         .prepare_cached(
             "INSERT INTO messages (account_id, message_id, date, subject, from_name, from_addr, \
              to_addrs, cc_addrs, snippet, text_body, html_body, has_attachments, size, \
-             reply_to, refs) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+             reply_to, refs, list_unsubscribe, one_click) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
              RETURNING id",
         )?
         .query_row(
@@ -475,7 +478,9 @@ pub fn insert_message(
                 message.has_files(),
                 message.size,
                 message.reply_to,
-                message.references
+                message.references,
+                message.list.value,
+                message.list.one_click
             ],
             |row| row.get(0),
         )?;
@@ -538,7 +543,8 @@ pub fn update_message(
 ) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "UPDATE messages SET snippet = ?2, text_body = ?3, html_body = ?4, \
-         has_attachments = ?5, reply_to = ?6, refs = ?7, refresh = 0 WHERE id = ?1",
+         has_attachments = ?5, reply_to = ?6, refs = ?7, list_unsubscribe = ?8, \
+         one_click = ?9, refresh = 0 WHERE id = ?1",
     )?
     .execute(params![
         id,
@@ -547,7 +553,9 @@ pub fn update_message(
         message.html_body,
         message.has_files(),
         message.reply_to,
-        message.references
+        message.references,
+        message.list.value,
+        message.list.one_click
     ])?;
     store_attachments(conn, id, &message.attachments)
 }
@@ -950,6 +958,15 @@ pub struct MessageView {
     /// `message_changed` event follows.
     refreshing: bool,
     attachments: Vec<AttachmentView>,
+    /// Its List-Unsubscribe value; `None` for a message stored before it was kept. The web
+    /// layer turns it into the way to unsubscribe that the reader offers.
+    #[serde(skip)]
+    list_unsubscribe: Option<String>,
+    /// Whether its List-Unsubscribe-Post offers one-click requests.
+    #[serde(skip)]
+    one_click: bool,
+    /// When the account last asked the sender to stop sending it mail (Unix time).
+    unsubscribed_at: Option<i64>,
 }
 
 impl MessageView {
@@ -966,6 +983,15 @@ impl MessageView {
     /// Whether the message should be read again from the server (see `refreshing`).
     pub fn needs_refresh(&self) -> bool {
         self.refreshing
+    }
+
+    /// What its List-Unsubscribe fields say; `None` if they were not kept when it was
+    /// stored.
+    pub fn list_header(&self) -> Option<ListHeader> {
+        self.list_unsubscribe.as_ref().map(|value| ListHeader {
+            value: value.clone(),
+            one_click: self.one_click,
+        })
     }
 }
 
@@ -991,7 +1017,9 @@ pub fn get_message(
                          AND fm.flags & 1 = 0), \
              EXISTS (SELECT 1 FROM folder_messages fm WHERE fm.message_id = m.id \
                      AND fm.flags & 2 = 2), \
-             m.refresh \
+             m.refresh, m.list_unsubscribe, m.one_click, \
+             (SELECT u.asked_at FROM unsubscribes u WHERE u.account_id = m.account_id \
+                 AND u.sender = lower(m.from_addr)) \
              FROM messages m JOIN accounts a ON a.id = m.account_id \
              WHERE m.id = ?1 AND a.user_id = ?2",
         )?
@@ -1011,6 +1039,9 @@ pub fn get_message(
                 flagged: row.get(11)?,
                 refreshing: row.get(12)?,
                 attachments: Vec::new(),
+                list_unsubscribe: row.get(13)?,
+                one_click: row.get(14)?,
+                unsubscribed_at: row.get(15)?,
             })
         })
         .optional()?;
@@ -1445,14 +1476,103 @@ pub fn headers(
     .optional()
 }
 
-/// Keeps a message's whole header block, downloaded when the user asked to see it.
+/// Keeps a message's whole header block, downloaded when the user asked to see it (or
+/// opened a message stored before its List-Unsubscribe fields were kept, which this reads).
 ///
 /// # Errors
 ///
 /// Returns the database error.
 pub fn store_headers(conn: &Connection, id: MessageId, raw: &[u8]) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE messages SET headers = ?2 WHERE id = ?1")?
-        .execute(params![id, raw])?;
+    let list = unsubscribe::list_header(raw);
+    conn.prepare_cached(
+        "UPDATE messages SET headers = ?2, list_unsubscribe = ?3, one_click = ?4 WHERE id = ?1",
+    )?
+    .execute(params![id, raw, list.value, list.one_click])?;
+    Ok(())
+}
+
+/// Reads a message's List-Unsubscribe fields from its kept header block, for a message
+/// stored before those fields were kept, and stores them.
+///
+/// # Returns
+///
+/// What they say; `None` if the header block is not kept either.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn read_list_header(conn: &Connection, id: MessageId) -> rusqlite::Result<Option<ListHeader>> {
+    let raw: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT headers FROM messages WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    store_headers(conn, id, &raw)?;
+    Ok(Some(unsubscribe::list_header(&raw)))
+}
+
+/// What unsubscribing from a message's list needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscription {
+    /// The message's sender.
+    pub from_addr: String,
+    /// Its List-Unsubscribe fields; `None` if they were not kept when it was stored.
+    pub list: Option<ListHeader>,
+    /// The account's own display name, for the From of an unsubscribe mail.
+    pub account_name: Option<String>,
+    /// The account's own address.
+    pub account_email: String,
+}
+
+/// Loads what unsubscribing from a message's list needs.
+///
+/// # Returns
+///
+/// `None` if there is no such message.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn subscription(conn: &Connection, id: MessageId) -> rusqlite::Result<Option<Subscription>> {
+    conn.prepare_cached(
+        "SELECT m.from_addr, m.list_unsubscribe, m.one_click, a.display_name, a.email \
+         FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
+    )?
+    .query_row([id], |row| {
+        let value: Option<String> = row.get(1)?;
+        let one_click: bool = row.get(2)?;
+        Ok(Subscription {
+            from_addr: row.get(0)?,
+            list: value.map(|value| ListHeader { value, one_click }),
+            account_name: row.get(3)?,
+            account_email: row.get(4)?,
+        })
+    })
+    .optional()
+}
+
+/// Records that an account asked a sender to stop sending it mail, at `asked_at` (Unix
+/// time). Asking again moves the time.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn record_unsubscribe(
+    conn: &Connection,
+    account: AccountId,
+    sender: &str,
+    asked_at: i64,
+) -> rusqlite::Result<()> {
+    // SQLite's `lower` changes ASCII letters only, as `to_ascii_lowercase` does: the reader's
+    // query compares with it.
+    conn.prepare_cached(
+        "INSERT INTO unsubscribes (account_id, sender, asked_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (account_id, sender) DO UPDATE SET asked_at = excluded.asked_at",
+    )?
+    .execute(params![account, sender.to_ascii_lowercase(), asked_at])?;
     Ok(())
 }
 
@@ -1704,6 +1824,65 @@ mod tests {
             folder_info(&conn, UserId::from(999), folder).expect("read"),
             None
         );
+    }
+
+    #[test]
+    fn an_unsubscribe_is_shown_on_every_message_of_the_sender() {
+        let conn = test_connection();
+        let (user, _) = folder_with_messages(&conn, 2);
+        conn.execute(
+            "UPDATE messages SET from_addr = CASE subject WHEN '0' THEN 'News@List.example' \
+             ELSE 'other@list.example' END",
+            [],
+        )
+        .expect("senders");
+        let ids: Vec<(MessageId, AccountId)> = conn
+            .prepare("SELECT id, account_id FROM messages ORDER BY subject")
+            .expect("query")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("messages");
+        let asked_at = |id| {
+            get_message(&conn, user, id)
+                .expect("read")
+                .expect("found")
+                .unsubscribed_at
+        };
+
+        record_unsubscribe(&conn, ids[0].1, "news@list.EXAMPLE", 100).expect("recorded");
+        record_unsubscribe(&conn, ids[0].1, "news@list.example", 200).expect("asked again");
+
+        assert_eq!(asked_at(ids[0].0), Some(200));
+        assert_eq!(asked_at(ids[1].0), None);
+    }
+
+    #[test]
+    fn kept_headers_give_the_list_fields() {
+        let conn = test_connection();
+        folder_with_messages(&conn, 1);
+        let id: MessageId = conn
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .expect("message");
+
+        let none = read_list_header(&conn, id).expect("read");
+        store_headers(
+            &conn,
+            id,
+            b"List-Unsubscribe: <mailto:u@list.example>\r\n\r\n",
+        )
+        .expect("stored");
+        let found = subscription(&conn, id).expect("read").expect("found");
+
+        assert_eq!(none, None);
+        assert_eq!(
+            found.list,
+            Some(ListHeader {
+                value: "<mailto:u@list.example>".to_owned(),
+                one_click: false,
+            })
+        );
+        assert_eq!(found.account_email, "joe@example.com");
     }
 
     #[test]

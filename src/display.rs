@@ -300,6 +300,49 @@ pub fn cid_references(html: &str) -> Vec<String> {
     found
 }
 
+/// Whether a URL loads from the web: `http`, `https`, or scheme-relative (`//host/...`).
+fn is_remote(url: &str) -> bool {
+    let url = url.trim_start();
+    ["http:", "https:", "//"].iter().any(|start| {
+        url.get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+    })
+}
+
+/// The URLs of the CSS `url()` calls in `html`, in `style` attributes and blocks alike, as
+/// they start (the rest of the text follows each).
+fn css_urls(html: &str) -> impl Iterator<Item = &str> {
+    // In an attribute value the serializer wrote `"` as `&quot;`.
+    const QUOTES: [&str; 4] = ["&quot;", "&#39;", "\"", "'"];
+    let mut rest = html;
+    std::iter::from_fn(move || {
+        let start = find_ignore_case(rest, "url(")? + "url(".len();
+        rest = &rest[start..];
+        let mut url = rest.trim_start();
+        if let Some(quote) = QUOTES.iter().find(|quote| url.starts_with(**quote)) {
+            url = &url[quote.len()..];
+        }
+        Some(url)
+    })
+}
+
+/// Whether a body shows images from the web (which the reader blocks until the user lets
+/// them load): an image attribute, or a CSS `url()`, with a web URL.
+///
+/// # Arguments
+///
+/// * `html` - The body as stored (already cleaned)
+pub fn has_remote_images(html: &str) -> bool {
+    let mut found = false;
+    for_each_tag(html, |_, tag| {
+        found = found
+            || attribute_values(tag, &IMAGE_ATTRIBUTES)
+                .into_iter()
+                .any(|span| is_remote(&tag[span]));
+    });
+    found || css_urls(html).any(is_remote)
+}
+
 /// Replaces `cid:` image URLs with what `image` gives for their Content-ID (a `data:` URL).
 /// URLs it has nothing for are left alone; they show as missing images.
 ///
@@ -542,6 +585,30 @@ mod tests {
         );
 
         assert_eq!(cid_references(html), ["logo@example.com", "bg&1"]);
+    }
+
+    #[test]
+    fn remote_images_are_found_in_attributes_and_css() {
+        let remote = [
+            r#"<p>Hi</p><img alt="x" src="https://news.example/logo.png">"#,
+            r#"<table background="HTTP://news.example/bg.gif"><tr><td>x</td></tr></table>"#,
+            r#"<img src="//news.example/pixel.gif">"#,
+            r#"<td style="background-image: url( &quot;https://news.example/a.png&quot;)">"#,
+            "<style>.hero { background: URL('http://news.example/b.png') }</style><p>x</p>",
+        ];
+        let local = [
+            r#"<p>See https://news.example/logo.png</p><a href="https://news.example">a</a>"#,
+            r#"<img src="cid:logo@x"><img src="data:image/png;base64,AAAA">"#,
+            r#"<div style="background: url(cid:bg@x)">x</div>"#,
+            "<p>No images at all</p>",
+        ];
+
+        for html in remote {
+            assert!(has_remote_images(html), "{html}");
+        }
+        for html in local {
+            assert!(!has_remote_images(html), "{html}");
+        }
     }
 
     #[test]

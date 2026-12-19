@@ -95,6 +95,15 @@ pub enum Event<'a> {
         /// Why it could not be sent, if it could not.
         error: Option<&'a str>,
     },
+    /// A request to stop a list's mail was made, or could not be.
+    UnsubscribeResult {
+        /// The message's account.
+        account_id: AccountId,
+        /// The message whose list it was.
+        message_id: MessageId,
+        /// Why it could not be made, if it could not.
+        error: Option<&'a str>,
+    },
     /// A test push requested from the settings dialog was sent, or failed.
     NtfyResult {
         /// Why it failed, if it did.

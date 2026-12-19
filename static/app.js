@@ -1046,24 +1046,6 @@ function renderReader() {
     element('br'),
     recipients);
   const html = showsHtml(message);
-  const toolbar = element('div', { class: 'reader-toolbar', role: 'toolbar', 'aria-label': 'Message actions' },
-    element('button', { type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list' },
-      icon('back'), 'Back'),
-    toolButton('reply', 'reply', 'Reply', 'Reply (r)'),
-    toolButton('reply-all', 'reply-all', 'Reply all', 'Reply to all (a)'),
-    toolButton('forward', 'forward', 'Forward', 'Forward (f)'),
-    element('span', { class: 'tool-separator', 'aria-hidden': 'true' }),
-    ...moveActions(),
-    element('span', { class: 'tool-group' }, seenButton(message), starButton(message)));
-  const images = !html || message.images_allowed || state.showImages ? null
-    : element('div', { class: 'reader-images muted' },
-      element('span', {}, 'Remote images are hidden.'),
-      element('button', { type: 'button', class: 'secondary outline small', 'data-action': 'show-images' },
-        icon('image'), 'Show images'),
-      element('button', {
-        type: 'button', class: 'secondary outline small', 'data-action': 'trust-sender',
-        title: `Always load images from ${message.from_addr}`,
-      }, 'Always from this sender'));
   const attachments = message.attachments.length === 0 ? null : element('ul', { class: 'attachments' },
     ...message.attachments.map((attachment) => element('li', {}, attachmentButton(message, attachment))));
   const head = element('header', { class: 'reader-head' },
@@ -1078,7 +1060,6 @@ function renderReader() {
           type: 'button', class: 'icon-button', 'data-action': 'show-headers',
           title: 'Show all headers', 'aria-label': 'Show all headers',
         }, icon('code')))),
-    images,
     attachments);
   let body;
   if (html) {
@@ -1094,7 +1075,308 @@ function renderReader() {
   } else {
     body = textBody(message.text_body ?? '');
   }
+  closeToolMenu();
+  const toolbar = readerToolbar(message);
   view.reader.replaceChildren(toolbar, head, body);
+  watchToolbar(toolbar);
+}
+
+// The reader's toolbar. Every action is there on a wide reader; on a narrow one, those
+// that do not fit fold into More (see fitToolbar).
+function readerToolbar(message) {
+  return element('div', { class: 'reader-toolbar', role: 'toolbar', 'aria-label': 'Message actions' },
+    element('button', { type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list' },
+      icon('back'), 'Back'),
+    toolButton('reply', 'reply', 'Reply', 'Reply (r)'),
+    toolButton('reply-all', 'reply-all', 'Reply all', 'Reply to all (a)'),
+    toolButton('forward', 'forward', 'Forward', 'Forward (f)'),
+    element('span', { class: 'tool-separator', 'aria-hidden': 'true' }),
+    ...moveActions(),
+    element('span', { class: 'tool-group' },
+      unsubscribeButton(message),
+      imagesButton(message),
+      seenButton(message),
+      starButton(message),
+      moreButton()));
+}
+
+// Builds the toolbar again in place, keeping the reader's body (and its frame) as it is.
+function renderToolbar() {
+  const old = view?.reader.querySelector('.reader-toolbar');
+  if (!old || !state.message) return;
+  closeToolMenu();
+  const toolbar = readerToolbar(state.message);
+  old.replaceWith(toolbar);
+  watchToolbar(toolbar);
+}
+
+// Whether the open message's HTML has images from the web that are not shown.
+function imagesHidden(message) {
+  return showsHtml(message) && message.remote_images && !message.images_allowed && !state.showImages;
+}
+
+// Remote images: hidden (a crossed-out picture, tinted) or shown for this once (a
+// picture). A click offers the choices. Absent when the message has none, or they always
+// load (a trusted sender, or the setting).
+function imagesButton(message) {
+  if (!showsHtml(message) || !message.remote_images || message.images_allowed) return null;
+  const hidden = imagesHidden(message);
+  const label = hidden ? 'Remote images are hidden' : 'Remote images are shown';
+  return element('button', {
+    type: 'button', class: `icon-button tool images-tool${hidden ? ' attention' : ''}`, 'data-action': 'image-menu',
+    title: label, 'aria-label': label, 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+  }, icon(hidden ? 'image-off' : 'image'));
+}
+
+// The image choices, for the images button's menu or More.
+function imageItems(message) {
+  const items = [];
+  if (imagesHidden(message)) items.push({ action: 'show-images', icon: 'image', label: 'Show images this time' });
+  items.push({
+    action: 'trust-sender', icon: 'user', label: 'Always show images from this sender',
+    title: `Always load images from ${message.from_addr}`,
+  });
+  return items;
+}
+
+// Messages whose unsubscribe request is running, with the sender's name for the outcome.
+const unsubscribing = new Map();
+
+// Unsubscribe, for a list's message: a label ("Unsubscribe", or "Unsubscribed" once the
+// account asked the sender) next to an icon. A narrow reader drops the label first.
+function unsubscribeButton(message) {
+  if (!message.unsubscribe) return null;
+  const busy = unsubscribing.has(message.id);
+  const done = message.unsubscribed_at !== null && !busy;
+  let tooltip = `Stop mail from ${senderName(message)}`;
+  if (busy) tooltip = 'Unsubscribing...';
+  else if (done) tooltip = `You asked ${senderName(message)} to stop on ${formatFullDate(message.unsubscribed_at)}`;
+  const button = element('button', {
+    type: 'button', class: `icon-button tool unsubscribe-tool${done ? ' done' : ''}`, 'data-action': 'unsubscribe',
+    title: tooltip, 'aria-label': done ? 'Unsubscribed' : 'Unsubscribe', 'aria-busy': String(busy),
+  }, icon(done ? 'check' : 'mail-x'), element('span', { class: 'unsubscribe-label' }, done ? 'Unsubscribed' : 'Unsubscribe'));
+  button.disabled = busy;
+  return button;
+}
+
+// More: the actions folded away for lack of room. Hidden while nothing is folded.
+function moreButton() {
+  const button = element('button', {
+    type: 'button', class: 'icon-button tool more-tool', 'data-action': 'more-menu',
+    title: 'More actions', 'aria-label': 'More actions', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+  }, icon('dots'));
+  button.hidden = true;
+  return button;
+}
+
+// What folds into More when the reader is too narrow, least used first. Before anything
+// folds, Unsubscribe drops its label, where a pointer can hover it for the tooltip; on a
+// touch screen it folds first instead, so it always shows what it does.
+const FOLD_ORDER = ['.move-select', '.star-toggle', '.seen-toggle', '.unsubscribe-tool', '.images-tool'];
+const canHover = window.matchMedia('(hover: hover)');
+
+// Fits the toolbar on its one row: drops Unsubscribe's label (see FOLD_ORDER), then folds
+// actions into More one by one until the rest fit.
+function fitToolbar(toolbar) {
+  const more = toolbar.querySelector('.more-tool');
+  const order = canHover.matches ? FOLD_ORDER
+    : ['.unsubscribe-tool', ...FOLD_ORDER.filter((selector) => selector !== '.unsubscribe-tool')];
+  const items = order.map((selector) => toolbar.querySelector(selector)).filter(Boolean);
+  toolbar.classList.remove('compact');
+  items.forEach((item) => item.classList.remove('folded'));
+  more.hidden = true;
+  more.classList.remove('attention');
+  const overflows = () => toolbar.scrollWidth > toolbar.clientWidth;
+  if (!overflows()) return;
+  if (canHover.matches) {
+    toolbar.classList.add('compact');
+    if (!overflows()) return;
+  }
+  more.hidden = false;
+  for (const item of items) {
+    item.classList.add('folded');
+    if (!overflows()) break;
+  }
+  // Hidden images are worth a look: More takes the tint the images button had.
+  if (toolbar.querySelector('.images-tool.attention.folded')) more.classList.add('attention');
+}
+
+// Fits the reader's toolbar again whenever its width changes (the window, a splitter, the
+// layout). It is observed alone: there is one reader.
+const toolbarObserver = new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    closeToolMenu();
+    fitToolbar(entry.target);
+  }
+});
+
+function watchToolbar(toolbar) {
+  toolbarObserver.disconnect();
+  toolbarObserver.observe(toolbar);
+  fitToolbar(toolbar);
+}
+
+// The open toolbar menu ({ layer, menu, anchor }), if any. A menu closes on a pick, a click
+// outside it, Escape, or when the toolbar is built again.
+let toolMenu = null;
+// Menus open as a sheet from the bottom on a phone, where a dropdown would be cramped.
+const phoneScreen = window.matchMedia('(max-width: 576px)');
+
+function closeToolMenu() {
+  if (!toolMenu) return;
+  const { layer, anchor } = toolMenu;
+  toolMenu = null;
+  layer.remove();
+  anchor.setAttribute('aria-expanded', 'false');
+}
+
+// One entry of a toolbar menu: a separator ('-'), an element as is, or an action
+// ({ action, icon, label, title }) as a button.
+function menuEntry(item) {
+  if (item === '-') return element('div', { class: 'menu-separator', role: 'separator' });
+  if (item instanceof Element) return item;
+  const button = element('button', {
+    type: 'button', role: 'menuitem', class: 'menu-item', 'data-action': item.action,
+  }, icon(item.icon), element('span', {}, item.label));
+  if (item.title) button.title = item.title;
+  return button;
+}
+
+// Opens a menu of `items` for the toolbar button `anchor`: under it, or on a phone as a
+// sheet from the bottom. A second click on the button closes it.
+function toggleToolMenu(anchor, label, items) {
+  if (toolMenu?.anchor === anchor) {
+    closeToolMenu();
+    return;
+  }
+  closeToolMenu();
+  const menu = element('div', { class: 'tool-menu', role: 'menu', 'aria-label': label },
+    ...items.map(menuEntry));
+  const layer = element('div', { class: `tool-menu-layer${phoneScreen.matches ? ' sheet' : ''}` }, menu);
+  document.body.append(layer);
+  if (!phoneScreen.matches) {
+    // Set through the style object: the page's CSP forbids inline style attributes.
+    const box = anchor.getBoundingClientRect();
+    menu.style.top = `${box.bottom + 4}px`;
+    menu.style.right = `${Math.max(8, document.documentElement.clientWidth - box.right)}px`;
+  }
+  anchor.setAttribute('aria-expanded', 'true');
+  toolMenu = { layer, menu, anchor };
+  menu.querySelector('button, select')?.focus();
+}
+
+// More: the folded actions, in the toolbar's order.
+function moreItems(toolbar) {
+  const message = state.message;
+  const folded = (selector) => toolbar.querySelector(`${selector}.folded`);
+  const items = [];
+  const select = folded('.move-select');
+  if (select) {
+    const copy = select.cloneNode(true);
+    copy.value = '';
+    copy.addEventListener('change', () => {
+      if (!copy.value) return;
+      closeToolMenu();
+      relocate(Number(copy.value));
+    });
+    items.push(element('label', { class: 'menu-select' }, icon('folder'), copy));
+  }
+  if (folded('.seen-toggle')) {
+    items.push({
+      action: 'toggle-seen', icon: message.seen ? 'mail-open' : 'mail', label: message.seen ? 'Mark unread' : 'Mark read',
+    });
+  }
+  if (folded('.star-toggle')) {
+    items.push({ action: 'toggle-star', icon: 'star', label: message.flagged ? 'Remove star' : 'Star' });
+  }
+  const tail = [];
+  if (folded('.images-tool')) tail.push(...imageItems(message));
+  if (folded('.unsubscribe-tool') && !unsubscribing.has(message.id)) {
+    tail.push({
+      action: 'unsubscribe', icon: 'mail-x',
+      label: message.unsubscribed_at === null ? `Unsubscribe from ${senderName(message)}` : 'Unsubscribed: ask again',
+    });
+  }
+  if (items.length && tail.length) items.push('-');
+  return [...items, ...tail];
+}
+
+// Unsubscribing: a dialog says what will happen, then rsmail asks the sender (a one-click
+// request or a mail, in the background), or the browser opens the sender's page.
+
+// The message the dialog is about, while it is open.
+let unsubscribeFor = null;
+
+function accountEmail(message) {
+  return state.accounts.find((account) => account.id === message.account_id)?.email ?? 'your address';
+}
+
+function openUnsubscribeDialog() {
+  const message = state.message;
+  const offer = message?.unsubscribe;
+  if (!offer || unsubscribing.has(message.id)) return;
+  unsubscribeFor = message;
+  const name = senderName(message);
+  let text;
+  let confirm = 'Unsubscribe';
+  if (offer.method === 'one_click') {
+    text = `rsmail will ask ${offer.host} to stop sending mail to ${accountEmail(message)}.`;
+  } else if (offer.method === 'mail') {
+    text = `rsmail will send a request to ${offer.address} from ${accountEmail(message)} to stop this mail.`;
+  } else {
+    text = `${offer.host} takes unsubscribe requests on its own page, which opens in a new tab.`;
+    confirm = 'Open page';
+  }
+  if (message.unsubscribed_at !== null && offer.method !== 'link') {
+    text = `You asked on ${formatFullDate(message.unsubscribed_at)}. If mail still comes, you can ask again: ${text}`;
+    confirm = 'Ask again';
+  }
+  dom.unsubscribeTitle.textContent = `Unsubscribe from ${name}?`;
+  dom.unsubscribeText.textContent = text;
+  dom.unsubscribeConfirm.textContent = confirm;
+  dom.unsubscribeDialog.showModal();
+}
+
+async function confirmUnsubscribe() {
+  const message = unsubscribeFor;
+  dom.unsubscribeDialog.close();
+  if (!message?.unsubscribe) return;
+  if (message.unsubscribe.method === 'link') {
+    window.open(message.unsubscribe.url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  unsubscribing.set(message.id, senderName(message));
+  if (state.message === message) renderToolbar();
+  try {
+    await api('POST', `/api/messages/${message.id}/unsubscribe`);
+  } catch (error) {
+    unsubscribing.delete(message.id);
+    if (state.message === message) renderToolbar();
+    showToast(`Could not unsubscribe: ${error.message}`, { failed: true });
+  }
+}
+
+function applyUnsubscribeResult(event) {
+  const name = unsubscribing.get(event.message_id) ?? 'the sender';
+  unsubscribing.delete(event.message_id);
+  if (event.error) showToast(`Could not unsubscribe from ${name}: ${event.error}`, { failed: true });
+  else showToast(`Asked ${name} to stop sending you mail.`, { timeout: MARKED_TOAST_MS });
+  if (state.message?.id === event.message_id) refreshListFields(event.message_id);
+}
+
+// Takes the open message's list fields from the server again (they were downloaded, or
+// an unsubscribe was recorded) and shows them on the toolbar, leaving the body alone.
+async function refreshListFields(id) {
+  let message;
+  try {
+    message = await api('GET', `/api/messages/${id}`);
+  } catch {
+    return;
+  }
+  if (state.message?.id !== id) return;
+  const { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at } = message;
+  Object.assign(state.message, { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at });
+  renderToolbar();
 }
 
 // All of the open message's headers, in a dialog, as the server sent them. The server
@@ -1134,6 +1416,10 @@ async function loadHeaders(id) {
 }
 
 function applyHeadersReady(event) {
+  // Opening a message stored before its list fields were kept downloads its headers too.
+  if (!event.error && state.message?.id === event.message_id && state.message.unsubscribe_pending) {
+    refreshListFields(event.message_id);
+  }
   if (event.message_id !== headersFor) return;
   if (event.error) setHeadersText(`Could not get the headers: ${event.error}`, false);
   else loadHeaders(event.message_id);
@@ -1203,6 +1489,9 @@ function renderFlagButtons() {
   if (!view || !state.message) return;
   view.reader.querySelector('.seen-toggle')?.replaceWith(seenButton(state.message));
   view.reader.querySelector('.star-toggle')?.replaceWith(starButton(state.message));
+  // The new buttons are not folded: fold again what does not fit.
+  const toolbar = view.reader.querySelector('.reader-toolbar');
+  if (toolbar) fitToolbar(toolbar);
 }
 
 function folderWithRole(...roles) {
@@ -2408,6 +2697,9 @@ function handleLiveMessage(message) {
     case 'send_result':
       applySendResult(event);
       break;
+    case 'unsubscribe_result':
+      applyUnsubscribeResult(event);
+      break;
     case 'indexing':
       searchWork.indexing = event.messages;
       renderSpinner();
@@ -3298,6 +3590,17 @@ function runAction(name) {
     case 'mark-folder-read': markFolderRead(); break;
     case 'empty-folder': emptyFolder(); break;
     case 'show-headers': showHeaders(); break;
+    case 'unsubscribe': openUnsubscribeDialog(); break;
+    case 'image-menu': {
+      const anchor = view?.reader.querySelector('.images-tool');
+      if (anchor && state.message) toggleToolMenu(anchor, 'Remote images', imageItems(state.message));
+      break;
+    }
+    case 'more-menu': {
+      const anchor = view?.reader.querySelector('.more-tool');
+      if (anchor && state.message) toggleToolMenu(anchor, 'More actions', moreItems(anchor.closest('.reader-toolbar')));
+      break;
+    }
     case 'toggle-previews': togglePreviews(); break;
     case 'search-scope': toggleSearchScope(); break;
     case 'show-new':
@@ -3451,10 +3754,14 @@ function handleClick(event) {
   );
   if (!target) {
     if (!dom.switcher.contains(event.target)) closeSwitcher();
+    if (toolMenu && !toolMenu.menu.contains(event.target)) closeToolMenu();
     return;
   }
   event.preventDefault();
   closeSwitcher();
+  // A pick in a toolbar menu closes it; so does a click outside (which lands on its
+  // layer, and does nothing else). Its own button toggles it.
+  if (toolMenu && !toolMenu.anchor.contains(target)) closeToolMenu();
   const { accountId, folderId, messageId, section, deleteId, seenId, action } = target.dataset;
   if (section) downloadAttachment(section);
   else if (deleteId) deleteById(Number(deleteId));
@@ -3608,6 +3915,10 @@ document.addEventListener('DOMContentLoaded', () => {
     headersSubject: document.getElementById('headers-subject'),
     headersText: document.getElementById('headers-text'),
     headersCopy: document.getElementById('headers-copy'),
+    unsubscribeDialog: document.getElementById('unsubscribe-dialog'),
+    unsubscribeTitle: document.getElementById('unsubscribe-dialog-title'),
+    unsubscribeText: document.getElementById('unsubscribe-text'),
+    unsubscribeConfirm: document.getElementById('unsubscribe-confirm'),
   };
   document.addEventListener('click', handleClick);
   document.addEventListener('dragstart', handleDragStart);
@@ -3618,9 +3929,18 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('drop', handleDrop);
   document.addEventListener('dragend', endDrag);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeSwitcher();
-    else handleShortcut(event);
+    if (event.key === 'Escape' && toolMenu) {
+      const { anchor } = toolMenu;
+      closeToolMenu();
+      anchor.focus();
+    } else if (event.key === 'Escape') {
+      closeSwitcher();
+    } else {
+      handleShortcut(event);
+    }
   });
+  // A menu placed under its button would be left behind.
+  window.addEventListener('resize', closeToolMenu);
   document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
   document.getElementById('account-cancel').addEventListener('click', closeAccountDialog);
   dom.deleteButton.addEventListener('click', deleteAccount);
@@ -3636,6 +3956,11 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.headersDialog.addEventListener('close', () => {
     headersFor = null;
     dom.headersCopy.textContent = 'Copy';
+  });
+  document.getElementById('unsubscribe-cancel').addEventListener('click', () => dom.unsubscribeDialog.close());
+  dom.unsubscribeConfirm.addEventListener('click', confirmUnsubscribe);
+  dom.unsubscribeDialog.addEventListener('close', () => {
+    unsubscribeFor = null;
   });
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', warnBeforeUnload);

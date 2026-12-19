@@ -509,6 +509,24 @@ body {
   width: min(56rem, 100%);
 }
 
+#unsubscribe-dialog article {
+  width: min(30rem, 100%);
+}
+
+#unsubscribe-dialog p {
+  overflow-wrap: anywhere;
+}
+
+#unsubscribe-dialog footer {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: flex-end;
+}
+
+#unsubscribe-dialog footer button {
+  margin: 0;
+}
+
 #headers-dialog header p {
   margin: 0.3rem 0 0;
   overflow-wrap: anywhere;
@@ -1451,30 +1469,153 @@ body[data-resizing] iframe {
 .reader-toolbar .move-select {
   flex: none;
   width: auto;
-  margin: 0 0 0 0.25rem;
-  padding: 0.3rem 2.2rem 0.3rem 0.8rem;
+  margin: 0 0 0 0.15rem;
+  padding: 0.3rem 2rem 0.3rem 0.75rem;
   font-size: 0.85rem;
   background-position: center right 0.6rem;
 }
 
-/* "Remote images are hidden", with the buttons that show them. */
-.reader-images {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-  margin-top: 0.8rem;
+/* An action folded into More: app.js folds them one by one until the row fits. */
+.reader-toolbar .folded {
+  display: none;
+}
+
+/* Unsubscribe keeps its label, unlike the other actions, until the row gets tight: it is
+   rarer, and an icon alone would not say what it does. */
+.unsubscribe-label {
   font-size: 0.85rem;
 }
 
-.reader-images button {
-  display: inline-flex;
+.reader-toolbar.compact .unsubscribe-label {
+  display: none;
+}
+
+.unsubscribe-tool.done .icon {
+  color: var(--rs-ok);
+}
+
+.unsubscribe-tool[aria-busy="true"] .icon {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .unsubscribe-tool[aria-busy="true"] .icon {
+    animation: none;
+  }
+}
+
+/* Worth a look: remote images are hidden. When their button is folded, More takes the
+   tint, with a dot. */
+.reader-toolbar .attention {
+  color: var(--pico-primary);
+}
+
+.more-tool.attention {
+  position: relative;
+}
+
+.more-tool.attention::after {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+  background: var(--pico-primary);
+  content: "";
+}
+
+/* Toolbar menus (the image choices, More): a dropdown under their button, or on a phone a
+   sheet from the bottom. The layer covers the page, so a click outside only closes it. */
+.tool-menu-layer {
+  position: fixed;
+  z-index: 50;
+  inset: 0;
+}
+
+.tool-menu {
+  position: fixed;
+  min-width: 15rem;
+  max-width: calc(100vw - 1rem);
+  padding: 0.3rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: var(--pico-border-radius);
+  background: var(--pico-dropdown-background-color);
+  box-shadow: var(--pico-dropdown-box-shadow);
+}
+
+.tool-menu-layer.sheet {
+  background: rgb(0 0 0 / 35%);
+}
+
+.tool-menu-layer.sheet .tool-menu {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  max-width: none;
+  padding: 0.6rem 0.6rem calc(0.6rem + env(safe-area-inset-bottom));
+  border-width: 1px 0 0;
+  border-radius: 1rem 1rem 0 0;
+}
+
+.menu-item {
+  display: flex;
   align-items: center;
-  gap: 0.45rem;
-  width: auto;
+  gap: 0.7rem;
+  width: 100%;
   margin: 0;
-  padding: 0.25rem 0.7rem;
-  font-size: 0.82rem;
+  padding: 0.55rem 0.75rem;
+  border: 0;
+  border-radius: calc(var(--pico-border-radius) - 2px);
+  background: transparent;
+  box-shadow: none;
+  color: var(--rs-text);
+  font-size: 0.9rem;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--pico-dropdown-hover-background-color);
+  color: var(--rs-text);
+}
+
+.menu-item .icon,
+.menu-select .icon {
+  flex: none;
+  color: var(--pico-muted-color);
+}
+
+.tool-menu .menu-separator {
+  margin: 0.3rem 0;
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+/* Move to..., when it is folded: the same select, in the menu. */
+.menu-select {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin: 0;
+  padding: 0.25rem 0.75rem;
+}
+
+.menu-select select {
+  margin: 0;
+  padding: 0.35rem 2.2rem 0.35rem 0.7rem;
+  font-size: 0.9rem;
+  background-position: center right 0.6rem;
+}
+
+/* On a phone the sheet's rows are finger-sized. */
+.sheet .menu-item {
+  padding: 0.8rem 0.9rem;
+  font-size: 1rem;
+}
+
+.sheet .menu-select {
+  padding: 0.4rem 0.9rem;
 }
 
 .attachments {

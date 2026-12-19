@@ -10,6 +10,7 @@ use base64::{Engine, alphabet};
 use mail_parser::{AddressList, MessageParser};
 
 use crate::remote::Part;
+use crate::unsubscribe::{self, ListHeader};
 
 /// Longest snippet shown in the message list, in characters.
 const SNIPPET_CHARS: usize = 200;
@@ -78,6 +79,8 @@ pub struct Envelope {
     pub reply_to: String,
     /// The thread's earlier Message-IDs (References), as `<id> <id>`; empty when absent.
     pub references: String,
+    /// What the List-Unsubscribe fields say.
+    pub list: ListHeader,
 }
 
 fn format_addresses(list: Option<AddressList<'_>>) -> String {
@@ -100,8 +103,12 @@ fn format_addresses(list: Option<AddressList<'_>>) -> String {
 /// Reads the envelope fields of a raw header block. Missing or broken fields come back
 /// empty, never as an error.
 pub fn parse_envelope(header: &[u8]) -> Envelope {
+    let list = unsubscribe::list_header(header);
     let Some(message) = MessageParser::new().parse_headers(header) else {
-        return Envelope::default();
+        return Envelope {
+            list,
+            ..Envelope::default()
+        };
     };
     let sender = message.from().and_then(|from| from.first());
     Envelope {
@@ -134,6 +141,7 @@ pub fn parse_envelope(header: &[u8]) -> Envelope {
                     .join(" ")
             })
             .unwrap_or_default(),
+        list,
     }
 }
 
@@ -371,6 +379,23 @@ mod tests {
         assert_eq!(envelope.to, "Joe <joe@example.com>, anna@example.com");
         assert_eq!(envelope.cc, "");
         assert_eq!(envelope.date, Some(1_797_328_800));
+    }
+
+    #[test]
+    fn envelope_keeps_the_list_unsubscribe_fields() {
+        let header = b"From: news@example.com\r\n\
+            List-Unsubscribe: <https://example.com/u>\r\n\
+            List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n";
+
+        let envelope = parse_envelope(header);
+
+        assert_eq!(
+            envelope.list,
+            ListHeader {
+                value: "<https://example.com/u>".to_owned(),
+                one_click: true,
+            }
+        );
     }
 
     #[test]

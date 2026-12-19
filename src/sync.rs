@@ -273,6 +273,7 @@ fn build_message(
         cc: envelope.cc,
         reply_to: envelope.reply_to,
         references: envelope.references,
+        list: envelope.list,
         snippet: text.as_deref().map(mime::snippet).unwrap_or_default(),
         text_body: text,
         html_body: html,

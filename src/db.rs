@@ -339,6 +339,22 @@ END;
 ALTER TABLE accounts ADD COLUMN quota_used INTEGER;
 ALTER TABLE accounts ADD COLUMN quota_limit INTEGER;
 "#,
+    r#"
+-- A message's List-Unsubscribe header (RFC 2369), unfolded: '' when it has none, NULL for a
+-- message stored before the header was kept (it is read when the header block is next
+-- downloaded, as opening the message does).
+ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT;
+-- Whether its List-Unsubscribe-Post header offers one-click unsubscribing (RFC 8058).
+ALTER TABLE messages ADD COLUMN one_click INTEGER NOT NULL DEFAULT 0;
+-- Senders an account asked to stop sending it mail, with when it last asked. `sender` is
+-- the From address in lower case.
+CREATE TABLE unsubscribes (
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    sender     TEXT NOT NULL,
+    asked_at   INTEGER NOT NULL,
+    PRIMARY KEY (account_id, sender)
+) STRICT;
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

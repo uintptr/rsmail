@@ -34,6 +34,7 @@ use crate::search::{self, SearchText};
 use crate::services::Services;
 use crate::settings::{self, Density, Reading, RemoteImages, SettingsInput};
 use crate::sync;
+use crate::unsubscribe::{self, ListHeader, Method};
 
 const INDEX_TEMPLATE: &str = include_str!("../static/index.html");
 /// Largest file that can be attached to a draft.
@@ -425,6 +426,51 @@ fn images_allowed(
     Ok(reading.remote_images == RemoteImages::Always || settings::trusts(conn, user, from_addr)?)
 }
 
+/// How the reader can unsubscribe from a message's list. Serialized with a `method` field
+/// naming the variant.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+enum UnsubscribeView {
+    /// rsmail asks this host with a one-click request.
+    OneClick {
+        /// The host the request goes to.
+        host: String,
+    },
+    /// rsmail sends a mail to this address.
+    Mail {
+        /// Where the mail goes.
+        address: String,
+    },
+    /// The user unsubscribes on this page, which the browser opens.
+    Link {
+        /// The page.
+        url: String,
+        /// Its host, to name it.
+        host: String,
+    },
+}
+
+impl UnsubscribeView {
+    /// The view of the best way a message's List-Unsubscribe fields offer; `None` when
+    /// they offer none.
+    fn new(list: &ListHeader) -> Option<Self> {
+        let host = |url: &str| {
+            url.parse::<ureq::http::Uri>()
+                .ok()
+                .and_then(|uri| uri.host().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        Some(match unsubscribe::method(&list.value, list.one_click)? {
+            Method::OneClick(url) => Self::OneClick { host: host(&url) },
+            Method::Mail(mail) => Self::Mail { address: mail.to },
+            Method::Link(url) => Self::Link {
+                host: host(&url),
+                url,
+            },
+        })
+    }
+}
+
 /// A message for the reader, with what the user's settings decide about it.
 #[derive(Serialize)]
 struct ReaderMessage<'a> {
@@ -435,6 +481,41 @@ struct ReaderMessage<'a> {
     images_allowed: bool,
     /// Images its HTML shows are being downloaded; a `parts_ready` event follows.
     images_pending: bool,
+    /// Its HTML shows images from the web.
+    remote_images: bool,
+    /// How to unsubscribe from its list; `None` when it is not a list's message, or that is
+    /// not known yet.
+    unsubscribe: Option<UnsubscribeView>,
+    /// Its List-Unsubscribe fields are being read from the server: a `headers_ready` (or
+    /// `message_changed`) event follows.
+    unsubscribe_pending: bool,
+}
+
+/// What a message's List-Unsubscribe fields say, for a message stored before they were
+/// kept: read from its kept header block, or else asked for from the server.
+///
+/// # Returns
+///
+/// The fields, or `None` while they are being downloaded.
+fn stored_list_header(
+    state: &AppState,
+    conn: &Connection,
+    id: MessageId,
+    message: &MessageView,
+) -> Result<Option<ListHeader>, AppError> {
+    if let Some(list) = message.list_header() {
+        return Ok(Some(list));
+    }
+    // Being read again from the server, fields and all.
+    if message.needs_refresh() {
+        return Ok(None);
+    }
+    if let Some(list) = mailbox::read_list_header(conn, id)? {
+        return Ok(Some(list));
+    }
+    jobs::enqueue(conn, message.account(), Job::FetchHeaders { message: id })?;
+    state.workers.wake(message.account());
+    Ok(None)
 }
 
 /// What a message opened in the reader still needs from the server: the images its HTML
@@ -481,11 +562,45 @@ fn get_message(
         jobs::enqueue(conn, message.account(), job)?;
         state.workers.wake(message.account());
     }
+    let list = stored_list_header(state, conn, id, &message)?;
+    let remote_images = mailbox::html_body(conn, user, id)?
+        .is_some_and(|body| display::has_remote_images(&body.html));
     Ok(Response::json(&ReaderMessage {
         images_allowed: images_allowed(conn, user, reading, message.sender_address())?,
         images_pending,
+        remote_images,
+        unsubscribe: list.as_ref().and_then(UnsubscribeView::new),
+        unsubscribe_pending: list.is_none(),
         message: &message,
     }))
+}
+
+/// Asks the sender of a list's message to stop sending the account mail, in the
+/// background: a one-click request or a mail, as the message offers. An
+/// `unsubscribe_result` event reports how it went.
+///
+/// # Errors
+///
+/// Returns `NotFound` for another user's message, and `Conflict` when the message offers no
+/// way rsmail can take (the reader opens the sender's page instead).
+fn request_unsubscribe(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: MessageId,
+) -> Result<Response, AppError> {
+    let message = mailbox::get_message(conn, user, id)?.ok_or(AppError::NotFound)?;
+    let offered = message
+        .list_header()
+        .and_then(|list| unsubscribe::method(&list.value, list.one_click));
+    if !matches!(offered, Some(Method::OneClick(_) | Method::Mail(_))) {
+        return Err(AppError::Conflict(
+            "This message offers no way for rsmail to unsubscribe.".to_owned(),
+        ));
+    }
+    jobs::enqueue(conn, message.account(), Job::Unsubscribe { message: id })?;
+    state.workers.wake(message.account());
+    Ok(Response::empty_204().with_status_code(202))
 }
 
 /// The MIME type of an image that may go in a `data:` URL: `image/` and a plain subtype.
@@ -1149,6 +1264,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         },
         (POST) (/api/messages/{id: MessageId}/headers) => {
             message_headers(state, &conn, user, id)
+        },
+        (POST) (/api/messages/{id: MessageId}/unsubscribe) => {
+            request_unsubscribe(state, &conn, user, id)
         },
         (POST) (/api/messages/{id: MessageId}/edit) => {
             let draft = drafts::for_message(&conn, user, id, sync::unix_now())?;
@@ -2090,6 +2208,136 @@ mod tests {
         assert!(failed.contains("cannot be decrypted"), "{failed}");
         assert_eq!(json_body(kept), json!({ "headers": raw }));
         assert_eq!(unknown.status_code, 404);
+    }
+
+    /// The payloads of the jobs waiting in the queue.
+    fn queued_jobs(state: &AppState) -> Vec<String> {
+        state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .prepare("SELECT payload FROM jobs ORDER BY id")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("payloads")
+    }
+
+    /// An HTML newsletter whose header holds `fields`.
+    fn newsletter(fields: &str) -> FakeMessage {
+        let html = r#"<p>Five winter hikes</p><img src="https://news.example/hills.jpg">"#;
+        let mut message = FakeMessage::html(1, "n@x", "Winter hikes", html);
+        message.header = format!("{fields}{}", message.header);
+        message
+    }
+
+    #[test]
+    fn the_reader_offers_a_list_s_one_click_unsubscribe_and_queues_it() {
+        let state = idle_state();
+        synced_account_with(
+            &state,
+            newsletter(
+                "List-Unsubscribe: <mailto:u@news.example>, <https://news.example/u?id=7>\r\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            ),
+        );
+        let id = only_message(&state);
+
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+        let asked = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/unsubscribe"),
+            None,
+        );
+        let unknown = send(&state, "POST", "/api/messages/999999/unsubscribe", None);
+
+        assert_eq!(
+            reader["unsubscribe"],
+            json!({ "method": "one_click", "host": "news.example" })
+        );
+        assert_eq!(reader["unsubscribe_pending"], false);
+        assert_eq!(reader["unsubscribed_at"], Value::Null);
+        assert_eq!(reader["remote_images"], true);
+        assert_eq!(asked.status_code, 202);
+        assert_eq!(unknown.status_code, 404);
+        assert_eq!(
+            queued_jobs(&state),
+            [format!(r#"{{"kind":"unsubscribe","message":{id}}}"#)]
+        );
+    }
+
+    #[test]
+    fn a_list_with_only_a_page_is_opened_by_the_user() {
+        let state = idle_state();
+        synced_account_with(
+            &state,
+            newsletter("List-Unsubscribe: <https://news.example/u?id=7>\r\n"),
+        );
+        let id = only_message(&state);
+
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+        let asked = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/unsubscribe"),
+            None,
+        );
+
+        assert_eq!(
+            reader["unsubscribe"],
+            json!({ "method": "link", "url": "https://news.example/u?id=7", "host": "news.example" })
+        );
+        assert_eq!(asked.status_code, 409);
+        assert!(queued_jobs(&state).is_empty());
+    }
+
+    #[test]
+    fn plain_mail_offers_no_unsubscribe_and_has_no_remote_images() {
+        let state = idle_state();
+        synced_account_with(&state, FakeMessage::text(1, "t@x", "Lunch", "Noon?"));
+        let id = only_message(&state);
+
+        let reader = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+
+        assert_eq!(reader["unsubscribe"], Value::Null);
+        assert_eq!(reader["unsubscribe_pending"], false);
+        assert_eq!(reader["remote_images"], false);
+    }
+
+    #[test]
+    fn a_message_stored_before_list_fields_were_kept_gets_them_from_its_header() {
+        let state = idle_state();
+        synced_account_with(&state, newsletter(""));
+        let id = only_message(&state);
+        let conn = state.services.pool.get().expect("connection");
+        conn.execute("UPDATE messages SET list_unsubscribe = NULL", [])
+            .expect("aged");
+        drop(conn);
+
+        let before = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+        let queued = queued_jobs(&state);
+        mailbox::store_headers(
+            &state.services.pool.get().expect("connection"),
+            MessageId::from(id),
+            b"Subject: Winter hikes\r\nList-Unsubscribe: <mailto:u@news.example>\r\n\r\n",
+        )
+        .expect("stored");
+        let after = json_body(send(&state, "GET", &format!("/api/messages/{id}"), None));
+
+        assert_eq!(before["unsubscribe"], Value::Null);
+        assert_eq!(before["unsubscribe_pending"], true);
+        assert_eq!(
+            queued,
+            [format!(r#"{{"kind":"fetch_headers","message":{id}}}"#)]
+        );
+        assert_eq!(
+            after["unsubscribe"],
+            json!({ "method": "mail", "address": "u@news.example" })
+        );
+        assert_eq!(after["unsubscribe_pending"], false);
     }
 
     #[test]

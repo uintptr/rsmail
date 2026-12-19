@@ -66,8 +66,8 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
   a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
   MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, downloads of
   attachments and inline images (`FetchParts`), a message's whole header block
-  (`FetchHeaders`), re-reading old messages (`Refresh`),
-  sending (`Send`), copying drafts to the Drafts folder (`SaveDraft`,
+  (`FetchHeaders`), re-reading old messages (`Refresh`), unsubscribing from a list
+  (`Unsubscribe`, below), sending (`Send`), copying drafts to the Drafts folder (`SaveDraft`,
   `DeleteDraftCopy`), and reading the text inside attachments for search
   (`ReadAttachments`, below). A job can wait for a time (`jobs.run_at`): the worker sleeps until
   the first one is due. Its IMAP session is kept between jobs and closed after 5 minutes
@@ -217,7 +217,9 @@ folders         (id, account_id, name, display_name, depth, position, role,
 messages        (id, account_id, message_id, date, subject, from_name, from_addr,
                  to_addrs, cc_addrs, reply_to, refs, snippet, text_body,
                  html_body (cleaned), has_attachments, size,
+                 list_unsubscribe, one_click,  -- List-Unsubscribe; NULL if stored before
                  headers)        -- the whole header block, once the user asked for it
+unsubscribes    (account_id, sender, asked_at)  -- senders asked to stop, PK (account_id, sender)
 folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
 attachments     (message_id, section, filename, mime_type, size, content_id, inline,
                  cache_key, cache_size, used_at,     -- cache_*: the downloaded copy
@@ -338,11 +340,19 @@ its file name's extension when the type only says "a file" (`application/octet-s
   own endpoint (`/api/messages/{id}/body`) into an `<iframe sandbox>` (no scripts, no
   same-origin). The response's Content-Security-Policy repeats the sandbox, allows no
   scripts or requests, and blocks remote images by default (`img-src data:`). The "Show
-  images" button reloads the frame with `img-src https: http: data:`; so does the
+  images" choice reloads the frame with `img-src https: http: data:`; so does the
   "Always load" setting, and a sender on the user's trusted list (an address, or a domain
   and its subdomains). Images sent with the message (`cid:` URLs, which the cleaner keeps)
   are embedded in the served page as `data:` URLs once downloaded: a request from the
   sandboxed frame would carry no sign-in cookie, and `img-src data:` is always allowed.
+- **Unsubscribing.** The one-click request (RFC 8058) goes to an address taken from a
+  message, which anyone can write. So its client (`unsubscribe.rs`) sends HTTPS only,
+  through no proxy, follows no redirect (a `3xx` counts as the sender's answer), and
+  connects only to public internet addresses: its resolver drops private, loopback,
+  link-local, shared, documentation, multicast and reserved addresses, IPv4 inside IPv6
+  included, and refuses a host left with none. The request carries no cookies or
+  credentials, only `List-Unsubscribe=One-Click`. A list's page (`http`/`https` only) is
+  opened by the browser, never fetched by the server.
 - **Downloads.** An attachment is sent with its own type but `Content-Disposition:
   attachment` (saved, never shown in the page), `X-Content-Type-Options: nosniff`, and
   `Content-Security-Policy: sandbox` in case it is opened directly. The file name is
@@ -434,15 +444,43 @@ Fonts and are chosen in the UI milestone.
 - **Reader.** A one-row toolbar above the message, its labels shown when the reader is
   wide enough: *Reply*, *Reply all*, *Forward*, *Archive* (to the Archive folder, or Gmail's All Mail), *Delete* (to
   Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*,
+  then on the right *Unsubscribe* (a list's message), the remote images button,
   *Mark read*/*Mark unread* and *Star* (`PUT /api/messages/{id}/flags`,
   `POST /api/messages/{id}/move`, `POST /api/messages/{id}/delete`). Keys: `r` reply,
   `a` reply all, `f` forward, `e` archive, `#` or Delete delete, `s` star, `u`
   read/unread, and `c` (with or without a message) a new message. A moved message leaves the list at
   once, and comes back if the server refuses; an error shows on the toolbar, cut to one
-  line. An open unread message is marked read after the configured delay. For HTML with
-  blocked images: *Show images* and *Always from this sender*
-  (`POST /api/settings/trusted-senders`). A plain-text body collapses quoted lines (`>`)
-  deeper than the setting, like HTML quotes.
+  line. An open unread message is marked read after the configured delay. A plain-text
+  body collapses quoted lines (`>`) deeper than the setting, like HTML quotes.
+- **Fitting the toolbar.** The row never wraps or scrolls. When it would overflow (a
+  `ResizeObserver` watches its width), app.js first drops *Unsubscribe*'s label (only
+  where a pointer can hover it for the tooltip; on a touch screen it folds instead), then
+  folds actions into a *More* menu one at a time: *Move to...*, *Star*, *Mark read*,
+  *Unsubscribe*, the images button. More lists what is folded, *Move to...* as the same
+  select; it is a dropdown under its button, or a sheet from the bottom on a phone. This
+  replaced a fixed toolbar that ran off a phone's screen.
+- **Remote images.** The reader says whether the HTML has images from the web
+  (`remote_images`: an `<img src>`, `background` or CSS `url()` with an `http`, `https`
+  or `//` URL). Only then, and only while they are not always allowed, a toolbar button
+  shows them: a crossed-out picture, tinted, while they are hidden, whose menu offers
+  *Show images this time* and *Always show images from this sender*
+  (`POST /api/settings/trusted-senders`); a plain picture once shown. Folded into More,
+  it leaves More the tint and a dot. Mail without remote images gets no button and no
+  notice.
+- **Unsubscribe.** For a message with a List-Unsubscribe header (RFC 2369), kept at
+  sync with List-Unsubscribe-Post (`messages.list_unsubscribe`, `one_click`). The reader
+  gets the best way the message offers (`unsubscribe`): a one-click request (RFC 8058,
+  an `https` address and the Post header), a mail (`mailto:`), or the sender's page. A
+  dialog says what will happen ("rsmail will ask trailnotes.example to stop sending mail
+  to alex@example.com"). The first two run in the background
+  (`POST /api/messages/{id}/unsubscribe`, `202 Accepted`, job `Unsubscribe`); the mail
+  goes out through the account's SMTP server and is not filed in Sent. The outcome comes
+  back as `unsubscribe_result`, shown in a toast, and a success is recorded per account
+  and sender (`unsubscribes`), so the button reads *Unsubscribed* on every message from
+  that sender, with the date in its tooltip, and asking again stays possible. A page is
+  opened in a new tab (`noopener`, `noreferrer`). A message stored before these fields
+  were kept reads them from its kept header block, or opening it queues `FetchHeaders`
+  (`unsubscribe_pending`), and `headers_ready` updates the toolbar alone.
 - **All headers.** A `<>` button under the date in the reader's header (not in the
   toolbar, which runs out of room on a phone) opens a dialog with the message's whole
   header block as the server sent it, with *Copy*. Sync reads the header block but keeps
