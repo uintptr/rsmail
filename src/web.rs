@@ -647,7 +647,7 @@ fn embed_inline_images<'a>(
 
 /// Serves a message's HTML body as a page of its own, for the reader's sandboxed iframe,
 /// prepared for the user's text size and quote settings. `?images=1` loads remote images
-/// even when the settings would not.
+/// even when the settings would not. `?fit=1` makes wide mail fit a phone's screen.
 fn message_html(
     state: &AppState,
     conn: &Connection,
@@ -664,11 +664,13 @@ fn message_html(
         min_font_px: reading.min_font_px,
         quote_levels: reading.quote_levels,
     };
-    let page = format!(
-        "{MAIL_PAGE_START}{}{MAIL_PAGE_BODY}{}{MAIL_PAGE_END}",
-        display::page_style(options),
-        display::prepare(&html, options)
-    );
+    let mut style = display::page_style(options);
+    let mut prepared = display::prepare(&html, options);
+    if request.get_param("fit").as_deref() == Some("1") {
+        style.push_str(display::FIT_STYLE);
+        prepared = display::fit_width(&prepared);
+    }
+    let page = format!("{MAIL_PAGE_START}{style}{MAIL_PAGE_BODY}{prepared}{MAIL_PAGE_END}");
     Ok(Response::html(page)
         .with_unique_header("Content-Security-Policy", mail_page_policy(images))
         .with_unique_header("X-Content-Type-Options", "nosniff")
@@ -1684,7 +1686,15 @@ mod tests {
             allowed_policy.contains("img-src https:"),
             "{allowed_policy}"
         );
+        let fitted = send(
+            &state,
+            "GET",
+            &format!("/api/messages/{id}/body?fit=1"),
+            None,
+        );
+        assert!(text_body(fitted).contains(display::FIT_STYLE));
         let page = text_body(blocked);
+        assert!(!page.contains(display::FIT_STYLE), "{page}");
         assert!(page.contains("tracker.example"), "{page}");
         assert!(
             !page.contains("script") && !page.contains("onclick"),

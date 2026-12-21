@@ -390,13 +390,30 @@ Fonts and are chosen in the UI milestone.
 - **Body.** Three panes: folders with unread counts, the message list, and the reader. The
   reader can also sit below the list, or be off (it replaces the list, with a Back
   button). On narrow screens only one pane shows at a time, whatever the setting.
+- **Back on narrow screens.** Where one pane shows at a time, the browser's Back (its
+  button, or a swipe from the edge) closes the top layer: a dialog or menu, the composer
+  (kept as a draft, as *Close* does), the message, the folders. Only Back on the list
+  leaves rsmail. Each open layer has a history entry (`syncHistory`); the address never
+  changes. A new message started from the list closes back to the list.
+- **Touch screens.** Where nothing can hover, everything to tap is at least 44 px and
+  fields use at least 16 px text (Safari on iPhone zooms in on smaller ones). List rows
+  have no icons: a swipe left deletes, a swipe right marks read or unread, over a strip
+  that says so and takes its colour once letting go will do it (96 px). A refused action
+  brings the row back and shows a toast. Swipes that start within 24 px of an edge are
+  left to the browser. On a phone the sender and recipients are one line each, whole
+  after a tap. While writing with the on-screen keyboard up, the page is as tall as what
+  the keyboard leaves, without the top and status bars.
+- **Wide mail on a phone.** The body is asked for with `?fit=1`: fixed widths above
+  280 px in `width` attributes, `style` and `<style>` become flexible
+  (`display::fit_width`), since the page cannot reach into the sandboxed frame to scale
+  it. Other screens get the sender's layout as is.
 - **Message list.** Each row shows the sender, time, subject and snippet, a paperclip
   when there are files, and two icons under the time: an envelope that marks the message
   read or unread (closed while unread, open once read: it shows the message's state, as
   on the reader's button), and a
   trash that deletes it as the reader's *Delete* does (Trash, or for good after a
   confirmation). With a mouse the icons show on the row under the pointer, in room the
-  row always keeps; touch screens always show them. An action the server refuses leaves
+  row always keeps; touch screens swipe the row instead (see *Touch screens*). An action the server refuses leaves
   the row as it was, with that icon red and a tooltip saying why. With a mouse, a row
   dragged onto a sidebar folder moves there, as *Move to...* does: the dragged row fades,
   a pill with the subject follows the pointer, and the folder under it gets a ring (not

@@ -28,6 +28,14 @@ const BASE_PX: u32 = 15;
 /// Attributes that load an image: `<img src>`, and `background` on tables and cells.
 const IMAGE_ATTRIBUTES: [&str; 2] = ["src", "background"];
 
+/// Fixed widths above this many pixels are made flexible for a phone ([`fit_width`]).
+/// Narrower ones (icons, buttons, spacers) fit any screen and keep their size.
+const FIT_ABOVE_PX: f64 = 280.0;
+/// Page style that goes with [`fit_width`]: nothing keeps a line wider than the screen.
+pub const FIT_STYLE: &str = "body{margin:12px}*{box-sizing:border-box}\
+img{max-width:100%!important}pre{white-space:pre-wrap}\
+td[nowrap],th[nowrap]{white-space:normal}";
+
 /// How to prepare a body.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -441,6 +449,129 @@ pub fn prepare(html: &str, options: Options) -> String {
     out
 }
 
+/// Whether a whole CSS value (`600px`, `600px !important`) is a size too wide for a phone.
+fn too_wide(value: &str) -> bool {
+    let size = value.split('!').next().unwrap_or(value).trim();
+    size_px(size).is_some_and(|(px, len)| len == size.len() && px > FIT_ABOVE_PX)
+}
+
+/// Makes the wide `width` and `min-width` declarations of a style sheet or `style`
+/// attribute flexible. `max-width` already is, and media queries are left alone.
+fn fit_css(css: &str) -> Cow<'_, str> {
+    // ASCII lowercasing keeps every byte offset, so spans found in `lower` apply to `css`.
+    let lower = css.to_ascii_lowercase();
+    let mut fitted = String::new();
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("width") {
+        let at = from + found;
+        from = at + 5;
+        let before = &lower[..at];
+        let (name_start, flexible) = match before.strip_suffix("min-") {
+            Some(before) => (before, "0"),
+            None => (before, "100%"),
+        };
+        // Part of a longer name, such as `max-width`?
+        if name_start.chars().next_back().is_some_and(is_name_char) {
+            continue;
+        }
+        let Some(value) = lower[from..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let start = lower.len() - value.len();
+        let end = value
+            .find([';', '}'])
+            .map_or(lower.len(), |end| start + end);
+        if !too_wide(&lower[start..end]) {
+            continue;
+        }
+        fitted.push_str(&css[copied..start]);
+        fitted.push_str(flexible);
+        if lower[start..end].contains("!important") {
+            fitted.push_str("!important");
+        }
+        copied = end;
+        from = end;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(css);
+    }
+    fitted.push_str(&css[copied..]);
+    Cow::Owned(fitted)
+}
+
+/// Makes the wide `width` attribute and `style` widths of one tag flexible. Images are
+/// left to [`FIT_STYLE`], which scales them.
+fn fit_tag(tag: &str) -> Cow<'_, str> {
+    let (name, closing) = tag_name(tag);
+    if closing || name.eq_ignore_ascii_case("img") {
+        return Cow::Borrowed(tag);
+    }
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for span in attribute_values(tag, &["width"]) {
+        let value = tag[span.clone()].trim();
+        let pixels = value.strip_suffix("px").unwrap_or(value);
+        if pixels.parse::<f64>().is_ok_and(|px| px > FIT_ABOVE_PX) {
+            // A cell without a width shares its table's.
+            let flexible = if name.eq_ignore_ascii_case("table") {
+                "100%"
+            } else {
+                ""
+            };
+            edits.push((span, flexible.to_owned()));
+        }
+    }
+    for span in attribute_values(tag, &["style"]) {
+        if let Cow::Owned(css) = fit_css(&tag[span.clone()]) {
+            edits.push((span, css));
+        }
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(tag);
+    }
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut fitted = String::with_capacity(tag.len());
+    let mut copied = 0;
+    for (span, value) in edits {
+        fitted.push_str(&tag[copied..span.start]);
+        fitted.push_str(&value);
+        copied = span.end;
+    }
+    fitted.push_str(&tag[copied..]);
+    Cow::Owned(fitted)
+}
+
+/// Makes a body laid out for a wide window fit a phone. Newsletters set their tables to
+/// some 600 pixels, which would run off the screen: such widths become flexible. Goes with
+/// [`FIT_STYLE`].
+///
+/// # Arguments
+///
+/// * `html` - The body, as [`prepare`] returns it
+///
+/// # Returns
+///
+/// The body with its wide fixed widths made flexible.
+pub fn fit_width(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let (tag, after) = rest[start..].split_at(tag_len(&rest[start..]));
+        rest = after;
+        out.push_str(&fit_tag(tag));
+        let (name, closing) = tag_name(tag);
+        if !closing && name.eq_ignore_ascii_case("style") {
+            let end = find_ignore_case(rest, "</style").unwrap_or(rest.len());
+            let (css, after) = rest.split_at(end);
+            out.push_str(&fit_css(css));
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extra page style for these options: the look of collapsed quotes, and a floor under the
 /// page's own base size and under `<font size>`, which styles cannot reach.
 pub fn page_style(options: Options) -> String {
@@ -558,6 +689,41 @@ mod tests {
             )
         );
         assert_eq!(prepare(html, Options::default()), html);
+    }
+
+    #[test]
+    fn wide_fixed_widths_become_flexible() {
+        let html = concat!(
+            r#"<style>.a{WIDTH: 640px;color:red}.b{min-width:600px !important}</style>"#,
+            r#"<table width="600" style="width:600px; margin:0"><tr><td width="580px">width:900px"#,
+            r#"</td></tr></table>"#
+        );
+        assert_eq!(
+            fit_width(html),
+            concat!(
+                r#"<style>.a{WIDTH:100%;color:red}.b{min-width:0!important}</style>"#,
+                r#"<table width="100%" style="width:100%; margin:0"><tr><td width="">width:900px"#,
+                r#"</td></tr></table>"#
+            )
+        );
+    }
+
+    #[test]
+    fn widths_that_fit_and_media_queries_are_kept() {
+        let html = concat!(
+            r#"<style>@media (min-width: 600px) {.a{color:red}}.b{max-width:600px;width:50%}"#,
+            r#".c{border-width:300px}</style><table width="100%"><tr><td width="40">"#,
+            r#"<img src="data:x" width="600"><p style="width:120px">x</p></td></tr></table>"#
+        );
+        assert_eq!(fit_width(html), html);
+    }
+
+    #[test]
+    fn a_width_inside_a_media_query_is_made_flexible() {
+        assert_eq!(
+            fit_width("<style>@media (min-width:600px){.a{width:600px}}</style>"),
+            "<style>@media (min-width:600px){.a{width:100%}}</style>"
+        );
     }
 
     #[test]

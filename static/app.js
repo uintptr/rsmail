@@ -414,6 +414,11 @@ function buildMailView(account) {
     searchInput.blur();
   });
   const list = element('div', { class: 'message-list' });
+  list.addEventListener('pointerdown', startSwipe);
+  list.addEventListener('pointermove', moveSwipe);
+  list.addEventListener('pointerup', endSwipe);
+  list.addEventListener('pointercancel', endSwipe);
+  list.addEventListener('click', ignoreSwipeClick, true);
   const sentinel = element('div', { class: 'list-sentinel' });
   const listPane = element('section', { class: 'pane list-pane', 'aria-label': 'Messages' },
     element('div', { class: 'pane-head list-head' },
@@ -484,6 +489,80 @@ function openMailView(account) {
 
 function setPane(name) {
   if (view) view.root.dataset.view = name;
+  scheduleHistory();
+}
+
+// Back on a phone. Where one pane shows at a time, the browser's Back (a button or a swipe
+// from the edge) closes what is on top, a dialog or menu, the composer, the message, the
+// folders, and only leaves rsmail from the list. Each layer open has a history entry,
+// numbered in its state; the page's address never changes.
+
+// Must match the one-pane breakpoint in app.css.
+const onePane = window.matchMedia('(max-width: 900px)');
+const historySync = { timer: null, unwinding: false };
+
+// What a dialog, a menu or the account switcher puts over the panes, if any.
+function openOverlay() {
+  const dialog = document.querySelector('dialog[open]');
+  if (dialog) return () => dialog.close();
+  if (toolMenu) return closeToolMenu;
+  if (dom.switcher.open) return closeSwitcher;
+  return null;
+}
+
+// How many layers Back has to close before it leaves the page.
+function backDepth() {
+  if (!onePane.matches || !view) return 0;
+  const overlay = openOverlay() ? 1 : 0;
+  if (composer) return overlay + (composer.from === 'reader' ? 2 : 1);
+  return overlay + (view.root.dataset.view === 'list' ? 0 : 1);
+}
+
+// Gives the history as many entries as there are layers.
+function syncHistory() {
+  // The entries being dropped are on their way: handlePopState carries on from there.
+  if (historySync.unwinding) return;
+  const depth = backDepth();
+  const current = history.state?.depth ?? 0;
+  for (let next = current + 1; next <= depth; next += 1) history.pushState({ depth: next }, '');
+  if (depth < current) {
+    historySync.unwinding = true;
+    history.go(depth - current);
+  }
+}
+
+// Soon rather than now: one tap can close a layer and open another.
+function scheduleHistory() {
+  clearTimeout(historySync.timer);
+  historySync.timer = setTimeout(syncHistory, 0);
+}
+
+function closeTopLayer() {
+  const closeOverlay = openOverlay();
+  if (closeOverlay) closeOverlay();
+  else if (composer) closeComposer();
+  else setPane('list');
+}
+
+function handlePopState() {
+  if (historySync.unwinding) {
+    historySync.unwinding = false;
+  } else {
+    const target = history.state?.depth ?? 0;
+    for (let depth = backDepth(); depth > target; depth -= 1) closeTopLayer();
+  }
+  scheduleHistory();
+}
+
+// The on-screen keyboard covers the page's foot instead of shrinking the page: the page is
+// made as tall as what is left, so the composer's last lines stay in sight.
+function fitKeyboard() {
+  const visible = window.visualViewport;
+  // Zoomed in, the visible part is small for another reason.
+  const open = onePane.matches && visible.scale < 1.05 && window.innerHeight - visible.height > 120;
+  document.body.classList.toggle('keyboard-open', open && Boolean(composer));
+  document.body.style.height = open ? `${visible.height}px` : '';
+  if (open && !document.querySelector('dialog[open]')) window.scrollTo(0, 0);
 }
 
 // List density. Compact rows (the default) leave out the preview line and some padding, so
@@ -1029,6 +1108,18 @@ function markSelected() {
   });
 }
 
+// The address of a message's HTML body, laid out to fit the screen on a phone.
+function bodyUrl(message) {
+  const query = [state.showImages ? 'images=1' : '', phoneScreen.matches ? 'fit=1' : ''].filter(Boolean).join('&');
+  return `/api/messages/${message.id}/body${query && `?${query}`}`;
+}
+
+// A turned phone may cross the width where mail is laid out to fit.
+function refitBody() {
+  const frame = view?.reader.querySelector('.mail-frame');
+  if (frame && state.message && !composer) frame.src = bodyUrl(state.message);
+}
+
 function renderReader() {
   // While writing, the composer has the reader's place; it renders the reader when it closes.
   if (!view || composer) return;
@@ -1040,7 +1131,8 @@ function renderReader() {
   }
   const recipients = element('span', { class: 'muted reader-recipients' },
     message.to ? `To: ${message.to}` : '', message.cc ? ` Cc: ${message.cc}` : '');
-  const sender = element('div', { class: 'reader-sender' },
+  // On a phone each line is cut to the screen's width; a tap shows them whole.
+  const sender = element('div', { class: 'reader-sender', 'data-action': 'expand-sender' },
     element('strong', {}, senderName(message)),
     message.from_name && message.from_addr ? element('span', { class: 'muted' }, ` <${message.from_addr}>`) : null,
     element('br'),
@@ -1070,7 +1162,7 @@ function renderReader() {
       title: 'Message body',
       sandbox: 'allow-popups allow-popups-to-escape-sandbox',
       referrerpolicy: 'no-referrer',
-      src: `/api/messages/${message.id}/body${state.showImages ? '?images=1' : ''}`,
+      src: bodyUrl(message),
     });
   } else {
     body = textBody(message.text_body ?? '');
@@ -1085,8 +1177,9 @@ function renderReader() {
 // that do not fit fold into More (see fitToolbar).
 function readerToolbar(message) {
   return element('div', { class: 'reader-toolbar', role: 'toolbar', 'aria-label': 'Message actions' },
-    element('button', { type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list' },
-      icon('back'), 'Back'),
+    element('button', {
+      type: 'button', class: 'icon-button narrow-only back-button', 'data-action': 'show-list', 'aria-label': 'Back',
+    }, icon('back'), element('span', { class: 'back-label' }, 'Back')),
     toolButton('reply', 'reply', 'Reply', 'Reply (r)'),
     toolButton('reply-all', 'reply-all', 'Reply all', 'Reply to all (a)'),
     toolButton('forward', 'forward', 'Forward', 'Forward (f)'),
@@ -1228,6 +1321,7 @@ function closeToolMenu() {
   toolMenu = null;
   layer.remove();
   anchor.setAttribute('aria-expanded', 'false');
+  scheduleHistory();
 }
 
 // One entry of a toolbar menu: a separator ('-'), an element as is, or an action
@@ -1262,6 +1356,7 @@ function toggleToolMenu(anchor, label, items) {
   }
   anchor.setAttribute('aria-expanded', 'true');
   toolMenu = { layer, menu, anchor };
+  scheduleHistory();
   menu.querySelector('button, select')?.focus();
 }
 
@@ -2043,8 +2138,13 @@ function removeFromList(id, toFolder) {
 }
 
 // A list row action ('seen' or 'delete') that the server refused: the row is as it was,
-// the action's icon turns red, and its tooltip says why.
+// the action's icon turns red, and its tooltip says why. A touch screen has neither, so
+// there a toast says it.
 function markRowFailed(id, action, text) {
+  if (!canHover.matches) {
+    showToast(text, { failed: true });
+    return;
+  }
   const icon = view?.list.querySelector(`.message-row[data-message-id="${id}"] .row-${action}`);
   icon?.classList.add('failed');
   icon?.setAttribute('title', text);
@@ -2078,14 +2178,125 @@ function archiveMessage() {
 }
 
 // Deletes a message of the current folder: to Trash, or for good (after asking) in Trash
-// itself or without one.
-function deleteById(id) {
+// itself or without one. `options` are relocateMessage's.
+async function deleteById(id, options) {
   if (!deletesForGood(folderOf(id))) {
-    relocateMessage(id, folderWithRole('trash').id);
+    await relocateMessage(id, folderWithRole('trash').id, options);
     return;
   }
   // A plain confirmation: this step cannot be undone.
-  if (window.confirm('Delete this message for good? It cannot be recovered.')) relocateMessage(id, null);
+  if (window.confirm('Delete this message for good? It cannot be recovered.')) await relocateMessage(id, null, options);
+}
+
+// Swiping a row on a touch screen: left deletes it, right marks it read or unread. The row
+// follows the finger, over a strip that says what letting go will do; the strip only takes
+// its colour once the swipe is long enough to count.
+
+// How far a finger moves before it is a swipe, and how far the swipe has to go.
+const SWIPE_START_PX = 12;
+const SWIPE_COMMIT_PX = 96;
+// Swipes from the screen's edges are the browser's own Back and Forward.
+const SWIPE_EDGE_PX = 24;
+const SWIPE_MS = 180;
+
+// The touch being followed: { id, pointer, row, x, y, dx, under }; `under` (the strip) is
+// null until it is a swipe.
+let swipe = null;
+// A swipe ending on its row may still count as a tap; this one is ignored.
+let swipedAt = -Infinity;
+
+function slideRow(row, from, to) {
+  const duration = reducedMotion.matches ? 0 : SWIPE_MS;
+  return row.animate(
+    [{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }],
+    { duration, easing: 'ease-out', fill: 'forwards' },
+  );
+}
+
+function startSwipe(event) {
+  if (event.pointerType !== 'touch' || !event.isPrimary || swipe) return;
+  const row = event.target.closest('.message-row[data-message-id]');
+  if (!row || row.classList.contains('swiping')) return;
+  if (event.clientX < SWIPE_EDGE_PX || event.clientX > window.innerWidth - SWIPE_EDGE_PX) return;
+  swipe = {
+    id: Number(row.dataset.messageId), pointer: event.pointerId, row, x: event.clientX, y: event.clientY, dx: 0, under: null,
+  };
+}
+
+function drawSwipe() {
+  const { id, row, dx, under } = swipe;
+  const listed = listedMessages().find((message) => message.id === id);
+  const deletes = dx < 0;
+  const seen = Boolean(listed?.seen);
+  const label = deletes
+    ? (deletesForGood(folderOf(id)) ? 'Delete forever' : 'Delete')
+    : (seen ? 'Mark unread' : 'Mark read');
+  const side = deletes ? 'delete' : 'seen';
+  if (under.dataset.side !== side) {
+    under.dataset.side = side;
+    under.replaceChildren(icon(deletes ? 'trash' : (seen ? 'mail' : 'mail-open')), element('span', {}, label));
+  }
+  under.classList.toggle('ready', Math.abs(dx) >= SWIPE_COMMIT_PX);
+  row.style.transform = `translateX(${dx}px)`;
+}
+
+function moveSwipe(event) {
+  if (swipe?.pointer !== event.pointerId) return;
+  // The list was drawn again under the finger.
+  if (!swipe.row.isConnected) {
+    swipe = null;
+    return;
+  }
+  swipe.dx = event.clientX - swipe.x;
+  if (!swipe.under) {
+    const across = Math.abs(swipe.dx);
+    const along = Math.abs(event.clientY - swipe.y);
+    if (along > SWIPE_START_PX && along > across) swipe = null;
+    if (!swipe || across < SWIPE_START_PX || across < along * 1.5) return;
+    swipe.under = element('div', { class: 'swipe-under', 'aria-hidden': 'true' });
+    swipe.under.style.top = `${swipe.row.offsetTop}px`;
+    swipe.under.style.height = `${swipe.row.offsetHeight}px`;
+    swipe.row.before(swipe.under);
+    swipe.row.classList.add('swiping');
+    swipe.row.setPointerCapture(event.pointerId);
+  }
+  drawSwipe();
+}
+
+async function endSwipe(event) {
+  if (swipe?.pointer !== event.pointerId) return;
+  const { id, row, dx, under } = swipe;
+  swipe = null;
+  if (!under) return;
+  swipedAt = event.timeStamp;
+  row.style.transform = '';
+  const commit = event.type === 'pointerup' && Math.abs(dx) >= SWIPE_COMMIT_PX && row.isConnected;
+  if (commit && dx < 0) {
+    const away = slideRow(row, dx, -row.offsetWidth);
+    await away.finished;
+    await deleteById(id, { toss: false });
+    under.remove();
+    // Its message gone, the row is on its way out (see animateRowOut).
+    if (!row.dataset.messageId || !row.isConnected) return;
+    away.cancel();
+    const back = slideRow(row, -row.offsetWidth, 0);
+    await back.finished;
+    back.cancel();
+    row.classList.remove('swiping');
+    return;
+  }
+  const back = slideRow(row, dx, 0);
+  await back.finished;
+  back.cancel();
+  under.remove();
+  row.classList.remove('swiping');
+  if (commit) toggleSeenById(id);
+}
+
+function ignoreSwipeClick(event) {
+  if (event.timeStamp - swipedAt > 400) return;
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 function deleteMessage() {
@@ -3024,13 +3235,16 @@ function leaveComposer() {
 }
 
 // What the reader shows once the composer is gone: the message it was opened from, if any.
-function showReaderAfterComposer() {
+// Where one pane shows at a time, that is the list for a message started from the list.
+function showReaderAfterComposer(closed) {
+  if (onePane.matches && closed.from !== 'reader') setPane('list');
   if (!state.message) {
     state.messageId = null;
     markSelected();
     setPane('list');
   }
   renderReader();
+  scheduleHistory();
 }
 
 // Keeps a closed draft: its last edits are saved and the server copies it to the Drafts
@@ -3056,7 +3270,7 @@ async function finishDraft(current) {
 function closeComposer() {
   const current = leaveComposer();
   if (!current) return;
-  showReaderAfterComposer();
+  showReaderAfterComposer(current);
   finishDraft(current);
 }
 
@@ -3077,6 +3291,8 @@ function openComposer(draft, { fresh = false, kind = 'edit' } = {}) {
   const previous = leaveComposer();
   if (previous) finishDraft(previous);
   composer = buildComposer(draft, fresh);
+  // The pane to go back to: the message being answered, or the list.
+  composer.from = previous?.from ?? (view.root.dataset.view === 'reader' && state.message ? 'reader' : 'list');
   view.reader.replaceChildren(composer.els.root);
   setPane('reader');
   renderSaveState();
@@ -3148,7 +3364,7 @@ async function discardDraft() {
   if (!current) return;
   if (!current.fresh && !confirm('Discard this draft? It is deleted from the Drafts folder too.')) return;
   leaveComposer();
-  showReaderAfterComposer();
+  showReaderAfterComposer(current);
   while (current.saving) await current.saving;
   try {
     await api('DELETE', `/api/drafts/${current.draft.id}`);
@@ -3232,7 +3448,7 @@ async function sendDraft() {
   }
   if (composer === current) {
     leaveComposer();
-    showReaderAfterComposer();
+    showReaderAfterComposer(current);
   }
   trackSend(current.draft, queued.undo_ms);
 }
@@ -3609,6 +3825,7 @@ function runAction(name) {
       break;
     case 'show-folders': setPane('folders'); break;
     case 'show-list': setPane('list'); break;
+    case 'expand-sender': view?.reader.querySelector('.reader-sender')?.classList.toggle('expanded'); break;
     case 'compose': startDraft('new'); break;
     case 'reply': startDraft('reply'); break;
     case 'reply-all': startDraft('reply_all'); break;
@@ -3686,6 +3903,11 @@ function dragLabel(message) {
 function handleDragStart(event) {
   const row = event.target instanceof Element ? event.target.closest('.message-row') : null;
   if (!row) return;
+  // No folder to drop on beside the list: a long press would only pick the row up.
+  if (onePane.matches) {
+    event.preventDefault();
+    return;
+  }
   const message = listedMessages().find((listed) => listed.id === Number(row.dataset.messageId));
   const from = message ? folderOf(message.id) : null;
   if (from === null) {
@@ -3939,6 +4161,15 @@ document.addEventListener('DOMContentLoaded', () => {
       handleShortcut(event);
     }
   });
+  window.addEventListener('popstate', handlePopState);
+  onePane.addEventListener('change', scheduleHistory);
+  phoneScreen.addEventListener('change', refitBody);
+  // Dialogs and the account switcher are layers for Back too, however they open or close.
+  const overlays = new MutationObserver(scheduleHistory);
+  for (const overlay of [...document.querySelectorAll('dialog'), dom.switcher]) {
+    overlays.observe(overlay, { attributeFilter: ['open'] });
+  }
+  window.visualViewport?.addEventListener('resize', fitKeyboard);
   // A menu placed under its button would be left behind.
   window.addEventListener('resize', closeToolMenu);
   document.getElementById('theme-toggle').addEventListener('click', toggleTheme);

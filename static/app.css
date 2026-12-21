@@ -1194,7 +1194,59 @@ body[data-resizing] iframe {
   color: var(--rs-bad);
 }
 
-/* With a mouse they show on the row under the pointer; touch screens always show them. */
+/* A touch screen swipes the row instead (startSwipe in app.js): icons this small, side by
+   side, are easy to miss with a thumb. */
+@media (hover: none) {
+  .row-actions {
+    display: none;
+  }
+}
+
+/* The strip under a row being swiped: what letting go will do. Grey until the swipe is
+   long enough, then the action's colour. */
+.message-list {
+  position: relative;
+}
+
+.message-row {
+  /* Up and down scroll the list; sideways is the swipe's. */
+  touch-action: pan-y;
+}
+
+.message-row.swiping {
+  z-index: 1;
+  background-color: var(--pico-card-background-color);
+}
+
+.swipe-under {
+  position: absolute;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0 0.75rem;
+  background: var(--rs-sidebar);
+  color: var(--pico-muted-color);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.swipe-under[data-side="delete"] {
+  flex-direction: row-reverse;
+}
+
+.swipe-under.ready {
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+}
+
+.swipe-under[data-side="delete"].ready {
+  background: #b3261e;
+  color: #fff;
+}
+
+/* With a mouse they show on the row under the pointer. */
 @media (hover: hover) {
   .row-action {
     opacity: 0;
@@ -2190,4 +2242,176 @@ body[data-resizing] iframe {
   .narrow-only {
     display: inline-flex;
   }
+}
+
+/* Touch screens: everything to tap is at least 2.75rem (44px) in both directions, and
+   fields are at least 16px, since Safari on an iPhone zooms the page in on smaller ones. */
+@media (hover: none) {
+  .icon-button,
+  .reader-toolbar .tool,
+  .compose-toolbar .tool {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .reader-toolbar,
+  .compose-toolbar,
+  .tool-group {
+    gap: 0;
+  }
+
+  .reader-toolbar,
+  .compose-toolbar {
+    padding-inline: 0.4rem;
+  }
+
+  .tool-separator {
+    margin-inline: 0.2rem;
+  }
+
+  .pane-head {
+    gap: 0;
+    padding-inline: 0.5rem;
+  }
+
+  .pane-head h2 {
+    padding-inline: 0.5rem;
+  }
+
+  .compose-send {
+    min-height: 2.75rem;
+  }
+
+  input:not([type="checkbox"], [type="radio"]),
+  textarea,
+  select,
+  .list-search input[type="search"],
+  .compose-row input,
+  .compose-body,
+  .reader-toolbar .move-select,
+  .menu-select select {
+    font-size: max(16px, 1rem);
+  }
+
+  .list-search input[type="search"],
+  .search-scope {
+    height: 2.75rem;
+  }
+
+  .folder-link,
+  #account-menu a,
+  .compose-row,
+  .compose-row input,
+  .compose-tabs [role="tab"],
+  .compose-toggles button {
+    min-height: 2.75rem;
+  }
+
+  #account-current {
+    height: auto;
+    padding-block: calc(var(--pico-form-element-spacing-vertical) + 0.15rem);
+  }
+
+  /* The dot stays at its icon's corner, not the larger button's. */
+  .icon-button[data-state="failed"]::after,
+  .more-tool.attention::after {
+    top: calc(50% - 0.7rem);
+    right: calc(50% - 0.7rem);
+  }
+
+  .compose-toggles button {
+    min-width: 2.75rem;
+  }
+
+  .attachment {
+    min-height: 2.75rem;
+  }
+}
+
+/* The narrowest phones: the toolbar's last pixels. */
+@media (max-width: 340px) {
+  .reader-toolbar {
+    padding-inline: 0;
+  }
+
+  .reader-toolbar .tool-separator {
+    display: none;
+  }
+}
+
+/* A phone: less around the message, more of the message. */
+@media (max-width: 576px) {
+  .back-label {
+    display: none;
+  }
+
+  .search-scope {
+    width: 7.6rem;
+  }
+
+  .reader-head {
+    padding: 0.8rem 1rem 0.7rem;
+  }
+
+  .reader-head h2 {
+    margin-bottom: 0.5rem;
+    font-size: 1.15rem;
+  }
+
+  .reader-meta {
+    gap: 0.6rem;
+  }
+
+  .reader-meta time {
+    max-width: 6rem;
+    font-size: 0.75rem;
+  }
+
+  .reader-when {
+    flex-direction: row;
+    align-items: center;
+    gap: 0;
+  }
+
+  /* The sender on one line, the recipients on the next, cut off until tapped. */
+  .reader-sender:not(.expanded) {
+    display: grid;
+    line-height: 1.4;
+  }
+
+  .reader-sender:not(.expanded) > br {
+    display: none;
+  }
+
+  .reader-sender:not(.expanded) > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mail-frame {
+    width: 100%;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .compose-fields,
+  .compose-tabs {
+    padding-inline: 1rem;
+  }
+
+  .compose-body,
+  .compose-preview {
+    padding: 0.75rem 1rem;
+  }
+}
+
+/* Writing with the on-screen keyboard up (fitKeyboard in app.js): the page is what the
+   keyboard leaves, and all of it goes to the message. */
+.keyboard-open > .topbar,
+.keyboard-open > .statusbar {
+  display: none;
 }
