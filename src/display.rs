@@ -31,8 +31,10 @@ const IMAGE_ATTRIBUTES: [&str; 2] = ["src", "background"];
 /// Fixed widths above this many pixels are made flexible for a phone ([`fit_width`]).
 /// Narrower ones (icons, buttons, spacers) fit any screen and keep their size.
 const FIT_ABOVE_PX: f64 = 280.0;
-/// Page style that goes with [`fit_width`]: nothing keeps a line wider than the screen.
-pub const FIT_STYLE: &str = "body{margin:12px}*{box-sizing:border-box}\
+/// Page style that goes with [`fit_width`]: nothing keeps a line wider than the screen, and
+/// the page is as tall as its content, not its frame (the frame is sized to the page).
+pub const FIT_STYLE: &str = "body{margin:12px}\
+html,body{height:auto!important;min-height:0!important}*{box-sizing:border-box}\
 img{max-width:100%!important}pre{white-space:pre-wrap}\
 td[nowrap],th[nowrap]{white-space:normal}";
 

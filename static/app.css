@@ -1202,8 +1202,8 @@ body[data-resizing] iframe {
   }
 }
 
-/* The strip under a row being swiped: what letting go will do. Grey until the swipe is
-   long enough, then the action's colour. */
+/* The strip under a row being swiped, in its action's colour. The icon grows once letting
+   go will do it. */
 .message-list {
   position: relative;
 }
@@ -1211,11 +1211,19 @@ body[data-resizing] iframe {
 .message-row {
   /* Up and down scroll the list; sideways is the swipe's. */
   touch-action: pan-y;
+  -webkit-touch-callout: none;
 }
 
 .message-row.swiping {
   z-index: 1;
   background-color: var(--pico-card-background-color);
+  /* Opaque at once: Pico fades a link's background in, and the strip showed through. */
+  transition: none;
+  will-change: transform;
+}
+
+.message-row.selected.swiping {
+  background: linear-gradient(var(--rs-accent-soft), var(--rs-accent-soft)), var(--pico-card-background-color);
 }
 
 .swipe-under {
@@ -1224,26 +1232,35 @@ body[data-resizing] iframe {
   left: 0;
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0 0.75rem;
-  background: var(--rs-sidebar);
-  color: var(--pico-muted-color);
-  font-size: 0.9rem;
-  font-weight: 600;
+  overflow: hidden;
+  padding: 0 1.4rem;
+  background: var(--pico-primary-background);
+  color: #fff;
 }
 
 .swipe-under[data-side="delete"] {
-  flex-direction: row-reverse;
+  justify-content: flex-end;
+  background: #c5372c;
 }
 
-.swipe-under.ready {
-  background: var(--pico-primary-background);
-  color: var(--pico-primary-inverse);
+.swipe-under .icon {
+  flex: none;
+  width: 1.35rem;
+  height: 1.35rem;
+  opacity: 0.75;
+  transform: scale(0.8);
+  transition: transform 160ms cubic-bezier(0.3, 1.6, 0.6, 1), opacity 160ms;
 }
 
-.swipe-under[data-side="delete"].ready {
-  background: #b3261e;
-  color: #fff;
+.swipe-under.ready .icon {
+  opacity: 1;
+  transform: scale(1.15);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swipe-under .icon {
+    transition: none;
+  }
 }
 
 /* With a mouse they show on the row under the pointer. */
@@ -2391,13 +2408,6 @@ body[data-resizing] iframe {
     white-space: nowrap;
   }
 
-  .mail-frame {
-    width: 100%;
-    margin: 0;
-    border: 0;
-    border-radius: 0;
-  }
-
   .compose-fields,
   .compose-tabs {
     padding-inline: 1rem;
@@ -2406,6 +2416,45 @@ body[data-resizing] iframe {
   .compose-body,
   .compose-preview {
     padding: 0.75rem 1rem;
+  }
+}
+
+/* A phone, either way up (onePage in app.js): the message and its header scroll as one
+   page under the toolbar, and the app's own bar gives its room to the reader. */
+@media (max-width: 576px), (max-width: 900px) and (max-height: 500px) {
+  .reader-pane {
+    overflow-y: auto;
+  }
+
+  .reader-toolbar {
+    position: sticky;
+    z-index: 1;
+    top: 0;
+    background: var(--pico-background-color);
+  }
+
+  .reader-head {
+    max-height: none;
+    overflow: visible;
+  }
+
+  /* app.js sets its height once the page is loaded; a short message still fills the pane. */
+  .mail-frame {
+    flex: 1 0 auto;
+    width: 100%;
+    height: 60vh;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .text-body {
+    flex: none;
+    overflow: visible;
+  }
+
+  body:has(.mail[data-view="reader"]) > .topbar {
+    display: none;
   }
 }
 

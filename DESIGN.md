@@ -337,8 +337,8 @@ its file name's extension when the type only says "a file" (`application/octet-s
   used as associated data, so a ciphertext copied to another row won't decrypt. In
   memory they are held in `secrecy` types and never logged.
 - **Showing mail.** Message HTML is cleaned by `ammonia` when stored and served from its
-  own endpoint (`/api/messages/{id}/body`) into an `<iframe sandbox>` (no scripts, no
-  same-origin). The response's Content-Security-Policy repeats the sandbox, allows no
+  own endpoint (`/api/messages/{id}/body`) into an `<iframe sandbox>` (no scripts, and no
+  same-origin except on a phone, see *One page on a phone*). The response's Content-Security-Policy repeats the sandbox, allows no
   scripts or requests, and blocks remote images by default (`img-src data:`). The "Show
   images" choice reloads the frame with `img-src https: http: data:`; so does the
   "Always load" setting, and a sender on the user's trusted list (an address, or a domain
@@ -397,16 +397,21 @@ Fonts and are chosen in the UI milestone.
   changes. A new message started from the list closes back to the list.
 - **Touch screens.** Where nothing can hover, everything to tap is at least 44 px and
   fields use at least 16 px text (Safari on iPhone zooms in on smaller ones). List rows
-  have no icons: a swipe left deletes, a swipe right marks read or unread, over a strip
-  that says so and takes its colour once letting go will do it (96 px). A refused action
-  brings the row back and shows a toast. Swipes that start within 24 px of an edge are
-  left to the browser. On a phone the sender and recipients are one line each, whole
+  have no icons: a swipe left deletes, a swipe right marks read or unread. The row slides
+  over a strip in the action's colour, whose icon grows once letting go will do it (80 px;
+  a quick flick counts from 30 px). A deleted row's gap closes at once, before the server
+  answers; a refusal puts the row back and shows a toast. Swipes that start within 20 px
+  of the left edge are left to the browser's Back. On a phone the sender and recipients are one line each, whole
   after a tap. While writing with the on-screen keyboard up, the page is as tall as what
   the keyboard leaves, without the top and status bars.
 - **Wide mail on a phone.** The body is asked for with `?fit=1`: fixed widths above
   280 px in `width` attributes, `style` and `<style>` become flexible
-  (`display::fit_width`), since the page cannot reach into the sandboxed frame to scale
-  it. Other screens get the sender's layout as is.
+  (`display::fit_width`). Other screens get the sender's layout as is.
+- **One page on a phone.** On a phone the message and its header scroll together under
+  the toolbar, and the top bar is hidden while reading or writing. The frame is made as
+  tall as its page (`fitFrame`). Reading that height needs the frame to keep rsmail's
+  origin, so only `?fit=1` pages are sandboxed with `allow-same-origin`, still without
+  scripts; every other body keeps an origin of its own.
 - **Message list.** Each row shows the sender, time, subject and snippet, a paperclip
   when there are files, and two icons under the time: an envelope that marks the message
   read or unread (closed while unread, open once read: it shows the message's state, as

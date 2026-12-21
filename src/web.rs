@@ -170,16 +170,23 @@ fn content_security_policy(config: &Config) -> String {
 }
 
 /// The policy of a message body page: no scripts, no requests (so no tracking pixels)
-/// unless the user asked for images, and only framed by rsmail. `sandbox` also gives the
-/// page an origin of its own, so even a missed script could not reach rsmail's API.
-fn mail_page_policy(images: bool) -> &'static str {
-    if images {
-        "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; \
-         frame-ancestors 'self'; sandbox allow-popups allow-popups-to-escape-sandbox"
+/// unless the user asked for images, and only framed by rsmail.
+///
+/// `sandbox` never allows scripts, and normally gives the page an origin of its own, so
+/// even a missed script could not reach rsmail's API. A page laid out for a phone (`fit`)
+/// keeps rsmail's origin: the reader reads its height, to scroll it with its header.
+fn mail_page_policy(images: bool, fit: bool) -> String {
+    let sources = if images {
+        "https: http: data:"
     } else {
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
-         frame-ancestors 'self'; sandbox allow-popups allow-popups-to-escape-sandbox"
-    }
+        "data:"
+    };
+    let origin = if fit { " allow-same-origin" } else { "" };
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'; img-src {sources}; \
+         frame-ancestors 'self'; \
+         sandbox allow-popups allow-popups-to-escape-sandbox{origin}"
+    )
 }
 
 /// Everything a request handler can reach. Built once and captured by the server closure.
@@ -666,13 +673,14 @@ fn message_html(
     };
     let mut style = display::page_style(options);
     let mut prepared = display::prepare(&html, options);
-    if request.get_param("fit").as_deref() == Some("1") {
+    let fit = request.get_param("fit").as_deref() == Some("1");
+    if fit {
         style.push_str(display::FIT_STYLE);
         prepared = display::fit_width(&prepared);
     }
     let page = format!("{MAIL_PAGE_START}{style}{MAIL_PAGE_BODY}{prepared}{MAIL_PAGE_END}");
     Ok(Response::html(page)
-        .with_unique_header("Content-Security-Policy", mail_page_policy(images))
+        .with_unique_header("Content-Security-Policy", mail_page_policy(images, fit))
         .with_unique_header("X-Content-Type-Options", "nosniff")
         .with_unique_header("Referrer-Policy", "no-referrer")
         .with_unique_header("Cache-Control", "private, no-cache"))
@@ -1654,6 +1662,19 @@ mod tests {
         assert_eq!(page["next"], Value::Null);
         assert_eq!(message["has_html"], true);
         assert_eq!(message["text_body"].as_str().map(str::trim), Some("Hi"));
+    }
+
+    #[test]
+    fn mail_pages_never_run_scripts_and_share_the_origin_only_on_a_phone() {
+        for images in [false, true] {
+            for fit in [false, true] {
+                let policy = mail_page_policy(images, fit);
+                assert!(policy.starts_with("default-src 'none';"), "{policy}");
+                assert!(policy.contains("; sandbox "), "{policy}");
+                assert!(!policy.contains("script"), "{policy}");
+                assert_eq!(policy.contains("allow-same-origin"), fit, "{policy}");
+            }
+        }
     }
 
     #[test]

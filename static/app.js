@@ -1110,14 +1110,43 @@ function markSelected() {
 
 // The address of a message's HTML body, laid out to fit the screen on a phone.
 function bodyUrl(message) {
-  const query = [state.showImages ? 'images=1' : '', phoneScreen.matches ? 'fit=1' : ''].filter(Boolean).join('&');
+  const query = [state.showImages ? 'images=1' : '', onePage.matches ? 'fit=1' : ''].filter(Boolean).join('&');
   return `/api/messages/${message.id}/body${query && `?${query}`}`;
 }
 
-// A turned phone may cross the width where mail is laid out to fit.
+// On a phone, either way up, the message and its header scroll as one page under the
+// toolbar, so the header does not keep half of the screen. Must match app.css.
+const onePage = window.matchMedia('(max-width: 576px), (max-width: 900px) and (max-height: 500px)');
+// A page whose height follows its frame's could grow for ever; growing stops here.
+const MAX_FRAME_FITS = 100;
+
+// Keeps the message's frame as tall as its page: once loaded, then as quotes open and
+// images arrive.
+function fitFrame(frame) {
+  let fits = 0;
+  let observer = null;
+  const fit = () => {
+    const page = frame.contentDocument?.documentElement;
+    if (!page || !frame.isConnected || fits >= MAX_FRAME_FITS) return;
+    const height = `${Math.ceil(Math.max(page.getBoundingClientRect().height, page.ownerDocument.body?.scrollHeight ?? 0))}px`;
+    if (frame.style.height === height) return;
+    fits += 1;
+    frame.style.height = height;
+  };
+  frame.addEventListener('load', () => {
+    observer?.disconnect();
+    fits = 0;
+    fit();
+    const page = frame.contentDocument?.documentElement;
+    if (!page) return;
+    observer = new ResizeObserver(fit);
+    observer.observe(page);
+  });
+}
+
+// A turned phone may cross the size where mail is one page with its header.
 function refitBody() {
-  const frame = view?.reader.querySelector('.mail-frame');
-  if (frame && state.message && !composer) frame.src = bodyUrl(state.message);
+  if (state.message && !composer) renderReader();
 }
 
 function renderReader() {
@@ -1160,10 +1189,12 @@ function renderReader() {
     body = element('iframe', {
       class: 'mail-frame',
       title: 'Message body',
-      sandbox: 'allow-popups allow-popups-to-escape-sandbox',
+      // Its height can only be read with rsmail's origin; scripts stay blocked either way.
+      sandbox: `allow-popups allow-popups-to-escape-sandbox${onePage.matches ? ' allow-same-origin' : ''}`,
       referrerpolicy: 'no-referrer',
       src: bodyUrl(message),
     });
+    if (onePage.matches) fitFrame(body);
   } else {
     body = textBody(message.text_body ?? '');
   }
@@ -2153,18 +2184,20 @@ function markRowFailed(id, action, text) {
 // Moves a message of the current folder out of it (`to` a folder), or deletes it for good
 // (`to` null). The local copy changes at once; the server follows in the background. Its
 // row is tossed into the folder it went to, unless `toss` is false (it was dragged there).
+// Returns whether the server took it.
 async function relocateMessage(id, to, { toss = true } = {}) {
   const from = folderOf(id);
-  if (from === null) return;
+  if (from === null) return false;
   try {
     if (to === null) await api('POST', `/api/messages/${id}/delete`, { from });
     else await api('POST', `/api/messages/${id}/move`, { from, to });
   } catch (error) {
     if (state.message?.id === id) showReaderError(error.message);
     else markRowFailed(id, 'delete', `Could not ${to === null ? 'delete' : 'move'}: ${error.message}`);
-    return;
+    return false;
   }
   removeFromList(id, toss ? to : null);
+  return true;
 }
 
 // The same, for the open message.
@@ -2177,66 +2210,76 @@ function archiveMessage() {
   if (target) relocate(target.id);
 }
 
-// Deletes a message of the current folder: to Trash, or for good (after asking) in Trash
-// itself or without one. `options` are relocateMessage's.
-async function deleteById(id, options) {
-  if (!deletesForGood(folderOf(id))) {
-    await relocateMessage(id, folderWithRole('trash').id, options);
-    return;
-  }
+// Where deleting a message sends it: the Trash folder's id, or null for good (in Trash
+// itself, or without one). Asks first in that case; undefined when the user says no.
+function deleteTarget(id) {
+  if (!deletesForGood(folderOf(id))) return folderWithRole('trash').id;
   // A plain confirmation: this step cannot be undone.
-  if (window.confirm('Delete this message for good? It cannot be recovered.')) await relocateMessage(id, null, options);
+  return window.confirm('Delete this message for good? It cannot be recovered.') ? null : undefined;
+}
+
+function deleteById(id) {
+  const target = deleteTarget(id);
+  if (target !== undefined) relocateMessage(id, target);
 }
 
 // Swiping a row on a touch screen: left deletes it, right marks it read or unread. The row
-// follows the finger, over a strip that says what letting go will do; the strip only takes
-// its colour once the swipe is long enough to count.
+// follows the finger, over a coloured strip with the action's icon, which grows once
+// letting go will do it. A short quick flick counts too.
 
-// How far a finger moves before it is a swipe, and how far the swipe has to go.
-const SWIPE_START_PX = 12;
-const SWIPE_COMMIT_PX = 96;
-// Swipes from the screen's edges are the browser's own Back and Forward.
-const SWIPE_EDGE_PX = 24;
-const SWIPE_MS = 180;
+// How far a finger moves before it is a swipe, and how far a slow swipe has to go.
+const SWIPE_START_PX = 10;
+const SWIPE_COMMIT_PX = 80;
+// A flick: at least this fast (pixels per millisecond) when let go, and this far.
+const FLICK_SPEED = 0.4;
+const FLICK_PX = 30;
+// The left edge is the browser's own Back.
+const SWIPE_EDGE_PX = 20;
+const SWIPE_MS = 200;
+const SWIPE_EASING = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
-// The touch being followed: { id, pointer, row, x, y, dx, under }; `under` (the strip) is
-// null until it is a swipe.
+// The touch being followed: { id, pointer, row, x, y, dx, speed, time, under }; `under`
+// (the strip) is null until it is a swipe.
 let swipe = null;
 // A swipe ending on its row may still count as a tap; this one is ignored.
 let swipedAt = -Infinity;
 
 function slideRow(row, from, to) {
-  const duration = reducedMotion.matches ? 0 : SWIPE_MS;
   return row.animate(
     [{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }],
-    { duration, easing: 'ease-out', fill: 'forwards' },
+    { duration: reducedMotion.matches ? 0 : SWIPE_MS, easing: SWIPE_EASING, fill: 'forwards' },
   );
 }
 
 function startSwipe(event) {
   if (event.pointerType !== 'touch' || !event.isPrimary || swipe) return;
   const row = event.target.closest('.message-row[data-message-id]');
-  if (!row || row.classList.contains('swiping')) return;
-  if (event.clientX < SWIPE_EDGE_PX || event.clientX > window.innerWidth - SWIPE_EDGE_PX) return;
+  if (!row || row.classList.contains('swiping') || event.clientX < SWIPE_EDGE_PX) return;
   swipe = {
-    id: Number(row.dataset.messageId), pointer: event.pointerId, row, x: event.clientX, y: event.clientY, dx: 0, under: null,
+    id: Number(row.dataset.messageId), pointer: event.pointerId, row,
+    x: event.clientX, y: event.clientY, dx: 0, speed: 0, time: event.timeStamp, under: null,
   };
+}
+
+// Whether letting go now does the action: far enough, or flicked, and not on its way back.
+function swipeCounts({ dx, speed }) {
+  const outward = speed * Math.sign(dx);
+  if (outward < -FLICK_SPEED) return false;
+  return Math.abs(dx) >= SWIPE_COMMIT_PX || (Math.abs(dx) >= FLICK_PX && outward >= FLICK_SPEED);
 }
 
 function drawSwipe() {
   const { id, row, dx, under } = swipe;
-  const listed = listedMessages().find((message) => message.id === id);
-  const deletes = dx < 0;
-  const seen = Boolean(listed?.seen);
-  const label = deletes
-    ? (deletesForGood(folderOf(id)) ? 'Delete forever' : 'Delete')
-    : (seen ? 'Mark unread' : 'Mark read');
-  const side = deletes ? 'delete' : 'seen';
+  const side = dx < 0 ? 'delete' : 'seen';
   if (under.dataset.side !== side) {
+    const seen = listedMessages().find((message) => message.id === id)?.seen;
     under.dataset.side = side;
-    under.replaceChildren(icon(deletes ? 'trash' : (seen ? 'mail' : 'mail-open')), element('span', {}, label));
+    under.replaceChildren(icon(side === 'delete' ? 'trash' : (seen ? 'mail' : 'mail-open')));
   }
-  under.classList.toggle('ready', Math.abs(dx) >= SWIPE_COMMIT_PX);
+  const ready = Math.abs(dx) >= SWIPE_COMMIT_PX;
+  // A tick under the finger as it becomes ready, on phones that have one for web pages.
+  if (ready && !under.classList.contains('ready')) navigator.vibrate?.(8);
+  under.classList.toggle('ready', ready);
   row.style.transform = `translateX(${dx}px)`;
 }
 
@@ -2247,50 +2290,88 @@ function moveSwipe(event) {
     swipe = null;
     return;
   }
-  swipe.dx = event.clientX - swipe.x;
   if (!swipe.under) {
-    const across = Math.abs(swipe.dx);
+    const across = Math.abs(event.clientX - swipe.x);
     const along = Math.abs(event.clientY - swipe.y);
     if (along > SWIPE_START_PX && along > across) swipe = null;
-    if (!swipe || across < SWIPE_START_PX || across < along * 1.5) return;
+    if (!swipe || across < SWIPE_START_PX || across < along) return;
+    // The row starts from where it is, not from under the finger.
+    swipe.x = event.clientX;
+    swipe.time = event.timeStamp;
     swipe.under = element('div', { class: 'swipe-under', 'aria-hidden': 'true' });
     swipe.under.style.top = `${swipe.row.offsetTop}px`;
     swipe.under.style.height = `${swipe.row.offsetHeight}px`;
     swipe.row.before(swipe.under);
     swipe.row.classList.add('swiping');
     swipe.row.setPointerCapture(event.pointerId);
+    return;
   }
+  const dx = event.clientX - swipe.x;
+  const elapsed = event.timeStamp - swipe.time;
+  // Smoothed, since single steps are uneven.
+  if (elapsed > 0) swipe.speed = 0.4 * swipe.speed + 0.6 * ((dx - swipe.dx) / elapsed);
+  swipe.dx = dx;
+  swipe.time = event.timeStamp;
   drawSwipe();
 }
 
-async function endSwipe(event) {
-  if (swipe?.pointer !== event.pointerId) return;
-  const { id, row, dx, under } = swipe;
-  swipe = null;
-  if (!under) return;
-  swipedAt = event.timeStamp;
-  row.style.transform = '';
-  const commit = event.type === 'pointerup' && Math.abs(dx) >= SWIPE_COMMIT_PX && row.isConnected;
-  if (commit && dx < 0) {
-    const away = slideRow(row, dx, -row.offsetWidth);
-    await away.finished;
-    await deleteById(id, { toss: false });
-    under.remove();
-    // Its message gone, the row is on its way out (see animateRowOut).
-    if (!row.dataset.messageId || !row.isConnected) return;
-    away.cancel();
-    const back = slideRow(row, -row.offsetWidth, 0);
-    await back.finished;
-    back.cancel();
-    row.classList.remove('swiping');
-    return;
-  }
-  const back = slideRow(row, dx, 0);
+// Slides a swiped row back over its strip.
+async function returnRow(row, under, from) {
+  const back = slideRow(row, from, 0);
   await back.finished;
   back.cancel();
   under.remove();
   row.classList.remove('swiping');
-  if (commit) toggleSeenById(id);
+}
+
+// Closes the gap of a row swiped away: its strip shrinks as the rows below move up.
+async function closeSwipedRow(row, under) {
+  // From now on it is only a picture: nothing may find it by its message, or click it. A
+  // refresh waits for it (see applyRefresh).
+  row.removeAttribute('data-message-id');
+  row.inert = true;
+  row.classList.add('leaving');
+  const height = `${row.offsetHeight}px`;
+  const { paddingTop, paddingBottom } = getComputedStyle(row);
+  const timing = { duration: reducedMotion.matches ? 0 : SWIPE_MS, easing: 'ease-in-out', fill: 'forwards' };
+  under.animate([{ height }, { height: '0px' }], timing);
+  await row.animate([
+    { height, paddingTop, paddingBottom },
+    { height: '0px', paddingTop: '0px', paddingBottom: '0px', borderBottomWidth: '0px' },
+  ], timing).finished;
+  under.remove();
+  row.remove();
+}
+
+async function endSwipe(event) {
+  if (swipe?.pointer !== event.pointerId) return;
+  const ended = swipe;
+  const { id, row, dx, under } = ended;
+  swipe = null;
+  if (!under) return;
+  swipedAt = event.timeStamp;
+  row.style.transform = '';
+  // A finger that stopped before letting go is not flicking.
+  if (event.timeStamp - ended.time > 80) ended.speed = 0;
+  const commit = event.type === 'pointerup' && row.isConnected && swipeCounts(ended);
+  if (!commit || dx > 0) {
+    await returnRow(row, under, dx);
+    if (commit) toggleSeenById(id);
+    return;
+  }
+  under.classList.add('ready');
+  await slideRow(row, dx, -row.offsetWidth).finished;
+  const target = deleteTarget(id);
+  if (target === undefined) {
+    await returnRow(row, under, -row.offsetWidth);
+    return;
+  }
+  // The gap closes at once; the server is told meanwhile, and a refusal (which shows a
+  // toast) puts the row back.
+  const [deleted] = await Promise.all([
+    relocateMessage(id, target, { toss: false }), closeSwipedRow(row, under),
+  ]);
+  if (!deleted) renderMessages();
 }
 
 function ignoreSwipeClick(event) {
@@ -2404,6 +2485,7 @@ async function openMessage(id) {
   markSelected();
   renderReader();
   setPane('reader');
+  view.reader.scrollTop = 0;
   let message;
   try {
     message = await api('GET', `/api/messages/${id}`);
@@ -4163,7 +4245,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   window.addEventListener('popstate', handlePopState);
   onePane.addEventListener('change', scheduleHistory);
-  phoneScreen.addEventListener('change', refitBody);
+  onePage.addEventListener('change', refitBody);
   // Dialogs and the account switcher are layers for Back too, however they open or close.
   const overlays = new MutationObserver(scheduleHistory);
   for (const overlay of [...document.querySelectorAll('dialog'), dom.switcher]) {
