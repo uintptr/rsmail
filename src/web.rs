@@ -95,7 +95,7 @@ impl Asset {
     }
 
     /// Serves the file. Browsers revalidate on every load (`no-cache`) and get an empty
-    /// 304 while the ETag still matches.
+    /// 304 while the `ETag` still matches.
     fn respond(&self, request: &Request, csp: &str) -> Response {
         Response {
             status_code: 200,
@@ -232,8 +232,8 @@ where
     let input: AccountInput = json_input(request)?;
     let tx = conn.transaction()?;
     let account = save(&tx, &input)?;
-    jobs::enqueue(&tx, account.id(), Job::CheckConnection)?;
-    jobs::enqueue(&tx, account.id(), Job::Sync)?;
+    jobs::enqueue(&tx, account.id(), &Job::CheckConnection)?;
+    jobs::enqueue(&tx, account.id(), &Job::Sync)?;
     tx.commit()?;
     state.workers.account_saved(account.id());
     Ok(account)
@@ -260,7 +260,7 @@ fn request_sync(
     if !accounts::owns(conn, user, id)? {
         return Err(AppError::NotFound);
     }
-    jobs::enqueue(conn, id, Job::Sync)?;
+    jobs::enqueue(conn, id, &Job::Sync)?;
     state.workers.wake(id);
     Ok(Response::empty_204().with_status_code(202))
 }
@@ -406,7 +406,7 @@ fn search_messages(
     };
     let top = mailbox::found_rows(conn, &hits.top, &folders, open)?;
     let newest = mailbox::found_rows(conn, &hits.newest, &folders, open)?;
-    let next = offset + search::PAGE_SIZE;
+    let next = offset.saturating_add(search::PAGE_SIZE);
     let view = |found| -> rusqlite::Result<FoundView<'_>> {
         Ok(FoundView::new(
             found,
@@ -478,18 +478,25 @@ impl UnsubscribeView {
     }
 }
 
-/// A message for the reader, with what the user's settings decide about it.
+/// What the reader needs to know about a message's images.
 #[derive(Serialize)]
-struct ReaderMessage<'a> {
-    // `flatten` puts the message's own fields at the top level of the JSON object.
-    #[serde(flatten)]
-    message: &'a MessageView,
+struct ImagesView {
     /// Remote images load without being asked for.
     images_allowed: bool,
     /// Images its HTML shows are being downloaded; a `parts_ready` event follows.
     images_pending: bool,
     /// Its HTML shows images from the web.
     remote_images: bool,
+}
+
+/// A message for the reader, with what the user's settings decide about it.
+#[derive(Serialize)]
+struct ReaderMessage<'a> {
+    // `flatten` puts the message's own fields at the top level of the JSON object.
+    #[serde(flatten)]
+    message: &'a MessageView,
+    #[serde(flatten)]
+    images: ImagesView,
     /// How to unsubscribe from its list; `None` when it is not a list's message, or that is
     /// not known yet.
     unsubscribe: Option<UnsubscribeView>,
@@ -520,7 +527,7 @@ fn stored_list_header(
     if let Some(list) = mailbox::read_list_header(conn, id)? {
         return Ok(Some(list));
     }
-    jobs::enqueue(conn, message.account(), Job::FetchHeaders { message: id })?;
+    jobs::enqueue(conn, message.account(), &Job::FetchHeaders { message: id })?;
     state.workers.wake(message.account());
     Ok(None)
 }
@@ -566,16 +573,18 @@ fn get_message(
     let job = reader_job(state, conn, id, &message)?;
     let images_pending = matches!(job, Some(Job::FetchParts { .. }));
     if let Some(job) = job {
-        jobs::enqueue(conn, message.account(), job)?;
+        jobs::enqueue(conn, message.account(), &job)?;
         state.workers.wake(message.account());
     }
     let list = stored_list_header(state, conn, id, &message)?;
     let remote_images = mailbox::html_body(conn, user, id)?
         .is_some_and(|body| display::has_remote_images(&body.html));
     Ok(Response::json(&ReaderMessage {
-        images_allowed: images_allowed(conn, user, reading, message.sender_address())?,
-        images_pending,
-        remote_images,
+        images: ImagesView {
+            images_allowed: images_allowed(conn, user, reading, message.sender_address())?,
+            images_pending,
+            remote_images,
+        },
         unsubscribe: list.as_ref().and_then(UnsubscribeView::new),
         unsubscribe_pending: list.is_none(),
         message: &message,
@@ -605,7 +614,7 @@ fn request_unsubscribe(
             "This message offers no way for rsmail to unsubscribe.".to_owned(),
         ));
     }
-    jobs::enqueue(conn, message.account(), Job::Unsubscribe { message: id })?;
+    jobs::enqueue(conn, message.account(), &Job::Unsubscribe { message: id })?;
     state.workers.wake(message.account());
     Ok(Response::empty_204().with_status_code(202))
 }
@@ -862,7 +871,7 @@ fn relocate(
             uid: unlinked.uid,
         },
     };
-    jobs::enqueue(&tx, unlinked.account, job)?;
+    jobs::enqueue(&tx, unlinked.account, &job)?;
     tx.commit()?;
     state.workers.wake(unlinked.account);
     announce_changes(state, user, unlinked.account, &[from]);
@@ -909,7 +918,7 @@ fn prepare_attachment(
         message: id,
         sections: vec![section.to_owned()],
     };
-    jobs::enqueue(conn, part.account, job)?;
+    jobs::enqueue(conn, part.account, &job)?;
     state.workers.wake(part.account);
     Ok(Response::empty_204().with_status_code(202))
 }
@@ -936,7 +945,7 @@ fn message_headers(
         let headers = String::from_utf8_lossy(&raw).into_owned();
         return Ok(Response::json(&HeadersView { headers }));
     }
-    jobs::enqueue(conn, found.account, Job::FetchHeaders { message: id })?;
+    jobs::enqueue(conn, found.account, &Job::FetchHeaders { message: id })?;
     state.workers.wake(found.account);
     Ok(Response::empty_204().with_status_code(202))
 }
@@ -1034,7 +1043,7 @@ fn queue_draft_copy(
     account: AccountId,
     draft: DraftId,
 ) -> Result<(), AppError> {
-    jobs::enqueue(conn, account, Job::SaveDraft { draft })?;
+    jobs::enqueue(conn, account, &Job::SaveDraft { draft })?;
     state.workers.wake(account);
     Ok(())
 }
@@ -1091,7 +1100,7 @@ fn discard_draft(
 ) -> Result<Response, AppError> {
     let (account, saved_id) = drafts::delete(conn, user, id)?;
     if let Some(message_id) = saved_id {
-        jobs::enqueue(conn, account, Job::DeleteDraftCopy { message_id })?;
+        jobs::enqueue(conn, account, &Job::DeleteDraftCopy { message_id })?;
         state.workers.wake(account);
     }
     Ok(Response::empty_204())
@@ -1113,8 +1122,8 @@ fn send_draft(
 ) -> Result<Response, AppError> {
     let tx = conn.transaction()?;
     let account = drafts::queue_send(&tx, user, id)?;
-    let run_at = sync::unix_now() + drafts::UNDO_SECS + 1;
-    jobs::enqueue_at(&tx, account, Job::Send { draft: id }, run_at)?;
+    let run_at = sync::unix_now().saturating_add(drafts::UNDO_SECS + 1);
+    jobs::enqueue_at(&tx, account, &Job::Send { draft: id }, run_at)?;
     tx.commit()?;
     // The worker sets its timer for the send.
     state.workers.wake(account);
@@ -1137,7 +1146,7 @@ fn undo_send(conn: &mut Connection, user: UserId, id: DraftId) -> Result<Respons
 /// The name an uploaded file is attached under: its last path segment, without control
 /// characters, cut to [`MAX_FILENAME_CHARS`].
 fn upload_name(header: Option<&str>) -> String {
-    let decoded = header.map(display::percent_decode).unwrap_or_default();
+    let decoded = header.map_or_default(display::percent_decode);
     let base = decoded.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = base
         .chars()
@@ -1207,6 +1216,135 @@ fn live(state: &AppState, user: UserId, request: &Request) -> Result<Response, A
     Ok(response)
 }
 
+/// The user's settings.
+fn settings_api(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let cipher = &state.services.cipher;
+    router!(request,
+        (GET) (/api/settings) => {
+            Ok(Response::json(&settings::get(conn, user)?))
+        },
+        (PUT) (/api/settings) => {
+            let input: SettingsInput = json_input(request)?;
+            Ok(Response::json(&settings::save(conn, cipher, user, &input)?))
+        },
+        (POST) (/api/settings/trusted-senders) => {
+            let input: TrustInput = json_input(request)?;
+            settings::trust_sender(conn, user, &input.sender)?;
+            Ok(Response::empty_204())
+        },
+        (PUT) (/api/settings/list-density) => {
+            let input: DensityInput = json_input(request)?;
+            settings::set_density(conn, user, input.list_density)?;
+            Ok(Response::empty_204())
+        },
+        (POST) (/api/settings/ntfy-test) => {
+            // The push goes out on the notifier thread; the result arrives as a live event.
+            state.services.notifier.send(Notice::Test { user });
+            Ok(Response::empty_204().with_status_code(202))
+        },
+        _ => Err(AppError::NotFound)
+    )
+}
+
+/// Writing mail, and whatever [`settings_api`] answers.
+fn draft_api(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    router!(request,
+        (POST) (/api/drafts) => {
+            create_draft(conn, user, request)
+        },
+        (GET) (/api/drafts/{id: DraftId}) => {
+            Ok(Response::json(&drafts::get(conn, user, id)?.ok_or(AppError::NotFound)?))
+        },
+        (PUT) (/api/drafts/{id: DraftId}) => {
+            update_draft(state, conn, user, id, request)
+        },
+        (DELETE) (/api/drafts/{id: DraftId}) => {
+            discard_draft(state, conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/close) => {
+            close_draft(state, conn, user, id, request)
+        },
+        (POST) (/api/drafts/{id: DraftId}/send) => {
+            send_draft(state, conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/undo) => {
+            undo_send(conn, user, id)
+        },
+        (POST) (/api/drafts/{id: DraftId}/files) => {
+            attach_file(state, conn, user, id, request)
+        },
+        (DELETE) (/api/drafts/{id: DraftId}/files/{file: FileId}) => {
+            drafts::remove_file(conn, user, id, file)?;
+            Ok(Response::empty_204())
+        },
+        (POST) (/api/markdown) => {
+            let input: MarkdownInput = json_input(request)?;
+            Ok(Response::json(&Preview { html: compose::preview(&input.text) }))
+        },
+        (GET) (/api/contacts) => {
+            Ok(Response::json(&drafts::contacts(conn, user)?))
+        },
+        _ => settings_api(state, conn, user, request)
+    )
+}
+
+/// Reading and filing messages, and whatever [`draft_api`] answers.
+fn message_api(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    router!(request,
+        (GET) (/api/messages/{id: MessageId}) => {
+            get_message(state, conn, user, id)
+        },
+        (PUT) (/api/messages/{id: MessageId}/flags) => {
+            set_flags(state, conn, user, id, request)
+        },
+        (POST) (/api/messages/{id: MessageId}/move) => {
+            let input: MoveInput = json_input(request)?;
+            relocate(state, conn, user, id, input.from, Some(input.to))
+        },
+        (POST) (/api/messages/{id: MessageId}/delete) => {
+            let input: DeleteInput = json_input(request)?;
+            relocate(state, conn, user, id, input.from, None)
+        },
+        (GET) (/api/messages/{id: MessageId}/body) => {
+            message_html(state, conn, user, id, request)
+        },
+        (POST) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
+            prepare_attachment(state, conn, user, id, &section)
+        },
+        (GET) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
+            download_attachment(state, conn, user, id, &section)
+        },
+        (POST) (/api/messages/{id: MessageId}/headers) => {
+            message_headers(state, conn, user, id)
+        },
+        (POST) (/api/messages/{id: MessageId}/unsubscribe) => {
+            request_unsubscribe(state, conn, user, id)
+        },
+        (POST) (/api/messages/{id: MessageId}/edit) => {
+            let draft = drafts::for_message(conn, user, id, sync::unix_now())?;
+            Ok(Response::json(&draft))
+        },
+        _ => draft_api(state, conn, user, request)
+    )
+}
+
+/// Routes a request to the function that answers it. The routes are split by subject; each
+/// part hands on what it does not know.
 fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
     let mut conn = state.services.pool.get()?;
     let user = auth::user(request, &state.config, &conn)?;
@@ -1249,100 +1387,10 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         (POST) (/api/folders/{id: FolderId}/empty) => {
             empty_folder(state, &mut conn, user, id)
         },
-        (GET) (/api/messages/{id: MessageId}) => {
-            get_message(state, &conn, user, id)
-        },
-        (PUT) (/api/messages/{id: MessageId}/flags) => {
-            set_flags(state, &mut conn, user, id, request)
-        },
-        (POST) (/api/messages/{id: MessageId}/move) => {
-            let input: MoveInput = json_input(request)?;
-            relocate(state, &mut conn, user, id, input.from, Some(input.to))
-        },
-        (POST) (/api/messages/{id: MessageId}/delete) => {
-            let input: DeleteInput = json_input(request)?;
-            relocate(state, &mut conn, user, id, input.from, None)
-        },
-        (GET) (/api/messages/{id: MessageId}/body) => {
-            message_html(state, &conn, user, id, request)
-        },
-        (POST) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
-            prepare_attachment(state, &conn, user, id, &section)
-        },
-        (GET) (/api/messages/{id: MessageId}/attachments/{section: String}) => {
-            download_attachment(state, &conn, user, id, &section)
-        },
-        (POST) (/api/messages/{id: MessageId}/headers) => {
-            message_headers(state, &conn, user, id)
-        },
-        (POST) (/api/messages/{id: MessageId}/unsubscribe) => {
-            request_unsubscribe(state, &conn, user, id)
-        },
-        (POST) (/api/messages/{id: MessageId}/edit) => {
-            let draft = drafts::for_message(&conn, user, id, sync::unix_now())?;
-            Ok(Response::json(&draft))
-        },
-        (POST) (/api/drafts) => {
-            create_draft(&conn, user, request)
-        },
-        (GET) (/api/drafts/{id: DraftId}) => {
-            Ok(Response::json(&drafts::get(&conn, user, id)?.ok_or(AppError::NotFound)?))
-        },
-        (PUT) (/api/drafts/{id: DraftId}) => {
-            update_draft(state, &conn, user, id, request)
-        },
-        (DELETE) (/api/drafts/{id: DraftId}) => {
-            discard_draft(state, &conn, user, id)
-        },
-        (POST) (/api/drafts/{id: DraftId}/close) => {
-            close_draft(state, &mut conn, user, id, request)
-        },
-        (POST) (/api/drafts/{id: DraftId}/send) => {
-            send_draft(state, &mut conn, user, id)
-        },
-        (POST) (/api/drafts/{id: DraftId}/undo) => {
-            undo_send(&mut conn, user, id)
-        },
-        (POST) (/api/drafts/{id: DraftId}/files) => {
-            attach_file(state, &conn, user, id, request)
-        },
-        (DELETE) (/api/drafts/{id: DraftId}/files/{file: FileId}) => {
-            drafts::remove_file(&conn, user, id, file)?;
-            Ok(Response::empty_204())
-        },
-        (POST) (/api/markdown) => {
-            let input: MarkdownInput = json_input(request)?;
-            Ok(Response::json(&Preview { html: compose::preview(&input.text) }))
-        },
-        (GET) (/api/contacts) => {
-            Ok(Response::json(&drafts::contacts(&conn, user)?))
-        },
-        (GET) (/api/settings) => {
-            Ok(Response::json(&settings::get(&conn, user)?))
-        },
-        (PUT) (/api/settings) => {
-            let input: SettingsInput = json_input(request)?;
-            Ok(Response::json(&settings::save(&conn, cipher, user, &input)?))
-        },
-        (POST) (/api/settings/trusted-senders) => {
-            let input: TrustInput = json_input(request)?;
-            settings::trust_sender(&conn, user, &input.sender)?;
-            Ok(Response::empty_204())
-        },
-        (PUT) (/api/settings/list-density) => {
-            let input: DensityInput = json_input(request)?;
-            settings::set_density(&conn, user, input.list_density)?;
-            Ok(Response::empty_204())
-        },
-        (POST) (/api/settings/ntfy-test) => {
-            // The push goes out on the notifier thread; the result arrives as a live event.
-            state.services.notifier.send(Notice::Test { user });
-            Ok(Response::empty_204().with_status_code(202))
-        },
         (GET) (/api/live) => {
             live(state, user, request)
         },
-        _ => Err(AppError::NotFound)
+        _ => message_api(state, &mut conn, user, request)
     )
 }
 
@@ -1437,9 +1485,7 @@ mod tests {
         if body.is_some() {
             headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
         }
-        let body = body
-            .map(|body| body.to_string().into_bytes())
-            .unwrap_or_default();
+        let body = body.map_or_default(|body| body.to_string().into_bytes());
         let request = Request::fake_http_from(
             PROXY.parse().expect("valid peer"),
             method,
@@ -2121,9 +2167,9 @@ mod tests {
 
     /// Waits for a live event of joe's that contains every one of `parts`.
     fn wait_for_event(tab: &std::sync::mpsc::Receiver<Arc<str>>, parts: &[&str]) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let started = Instant::now();
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = std::time::Duration::from_secs(5).saturating_sub(started.elapsed());
             let event = tab.recv_timeout(left).expect("the event arrives");
             if parts.iter().all(|part| event.contains(part)) {
                 return event.to_string();
@@ -2322,7 +2368,7 @@ mod tests {
             json!({ "method": "link", "url": "https://news.example/u?id=7", "host": "news.example" })
         );
         assert_eq!(asked.status_code, 409);
-        assert!(queued_jobs(&state).is_empty());
+        assert_eq!(queued_jobs(&state).first(), None);
     }
 
     #[test]

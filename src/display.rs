@@ -58,7 +58,7 @@ fn tag_len(rest: &str) -> usize {
     for (index, byte) in rest.bytes().enumerate().skip(1) {
         match byte {
             b'"' => quoted = !quoted,
-            b'>' if !quoted => return index + 1,
+            b'>' if !quoted => return index.saturating_add(1),
             _ => {}
         }
     }
@@ -98,11 +98,13 @@ fn size_px(word: &str) -> Option<(f64, usize)> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(core.len());
     let number: f64 = core.get(..digits)?.parse().ok()?;
-    match &core[digits..] {
-        "px" => Some((number, digits + 2)),
-        "pt" => Some((number * PX_PER_PT, digits + 2)),
-        _ => None,
-    }
+    let px = match &core[digits..] {
+        "px" => number,
+        "pt" => number * PX_PER_PT,
+        _ => return None,
+    };
+    // Number and unit: all of it.
+    Some((px, core.len()))
 }
 
 /// The span of the size in a `font-size` value, or in a `font` shorthand value, when it is
@@ -115,12 +117,13 @@ fn small_size(lower: &str, value: Range<usize>, shorthand: bool, min: u32) -> Op
     {
         // Where `word` starts within `lower`: both are slices of one string, so the
         // difference of their addresses is the offset.
-        let start = value.start + (word.as_ptr() as usize - text.as_ptr() as usize);
+        let within = (word.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+        let start = value.start.saturating_add(within);
         // In the shorthand, `12px/1.5` is the size, then the line height.
         let size = word.split('/').next().unwrap_or(word);
         if let Some((px, len)) = size_px(size) {
             let small = (HIDDEN_BELOW_PX..f64::from(min)).contains(&px);
-            return small.then_some(start..start + len);
+            return small.then_some(start..start.saturating_add(len));
         }
         if !shorthand {
             return None;
@@ -137,16 +140,16 @@ fn raise_in_css(css: &str, min: u32) -> Cow<'_, str> {
     let mut edits = Vec::new();
     let mut from = 0;
     while let Some(found) = lower[from..].find("font") {
-        let at = from + found;
-        from = at + 4;
+        let at = from.saturating_add(found);
+        from = at.saturating_add("font".len());
         // Part of a longer name, such as `x-font`?
         if lower[..at].chars().next_back().is_some_and(is_name_char) {
             continue;
         }
         let (shorthand, name_end) = if lower[at..].starts_with("font-size") {
-            (false, at + 9)
+            (false, at.saturating_add("font-size".len()))
         } else {
-            (true, at + 4)
+            (true, from)
         };
         // `font-family`, `font-weight` and the like.
         if shorthand && lower[name_end..].chars().next().is_some_and(is_name_char) {
@@ -155,10 +158,10 @@ fn raise_in_css(css: &str, min: u32) -> Cow<'_, str> {
         let Some(value) = lower[name_end..].trim_start().strip_prefix(':') else {
             continue;
         };
-        let value_start = lower.len() - value.len();
+        let value_start = lower.len().saturating_sub(value.len());
         let value_end = value
             .find([';', '}'])
-            .map_or(lower.len(), |end| value_start + end);
+            .map_or(lower.len(), |end| value_start.saturating_add(end));
         if let Some(span) = small_size(&lower, value_start..value_end, shorthand, min) {
             edits.push(span);
         }
@@ -167,7 +170,8 @@ fn raise_in_css(css: &str, min: u32) -> Cow<'_, str> {
     if edits.is_empty() {
         return Cow::Borrowed(css);
     }
-    let mut raised = String::with_capacity(css.len() + 4 * edits.len());
+    let added = edits.len().saturating_mul(4);
+    let mut raised = String::with_capacity(css.len().saturating_add(added));
     let mut copied = 0;
     for span in edits {
         raised.push_str(&css[copied..span.start]);
@@ -184,16 +188,20 @@ fn raise_in_tag(tag: &str, min: u32) -> Cow<'_, str> {
     const STYLE: &str = "style=\"";
     let mut quoted = false;
     for (index, byte) in tag.bytes().enumerate() {
+        // Where an attribute after this byte has its name, and its value.
+        let name = index.saturating_add(1);
+        let start = name.saturating_add(STYLE.len());
         if byte == b'"' {
             quoted = !quoted;
         } else if !quoted
             && byte.is_ascii_whitespace()
             && tag
-                .get(index + 1..index + 1 + STYLE.len())
+                .get(name..start)
                 .is_some_and(|name| name.eq_ignore_ascii_case(STYLE))
         {
-            let start = index + 1 + STYLE.len();
-            let end = tag[start..].find('"').map_or(tag.len(), |end| start + end);
+            let end = tag[start..]
+                .find('"')
+                .map_or(tag.len(), |end| start.saturating_add(end));
             return match raise_in_css(&tag[start..end], min) {
                 Cow::Owned(css) => Cow::Owned(format!("{}{css}{}", &tag[..start], &tag[end..])),
                 Cow::Borrowed(_) => Cow::Borrowed(tag),
@@ -203,27 +211,29 @@ fn raise_in_tag(tag: &str, min: u32) -> Cow<'_, str> {
     Cow::Borrowed(tag)
 }
 
+/// Where the bytes of `text` that are `wanted` end, looking from `from` on.
+fn skip_while<P>(text: &str, from: usize, wanted: P) -> usize
+where
+    P: Fn(u8) -> bool,
+{
+    text.bytes()
+        .enumerate()
+        .skip(from)
+        .find(|(_, byte)| !wanted(*byte))
+        .map_or(text.len(), |(index, _)| index)
+}
+
 /// The spans of the values of a tag's attributes named in `names`. In the cleaner's output
 /// every value is double-quoted, so a value runs from `="` to the next `"`.
 fn attribute_values(tag: &str, names: &[&str]) -> Vec<Range<usize>> {
-    let bytes = tag.as_bytes();
     let mut spans = Vec::new();
     // Past `<` and the element name.
-    let mut index = 1;
-    while index < bytes.len() && !bytes[index].is_ascii_whitespace() && bytes[index] != b'>' {
-        index += 1;
-    }
+    let mut index = skip_while(tag, 1, |byte| !byte.is_ascii_whitespace() && byte != b'>');
     loop {
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        let name_start = index;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && !matches!(bytes[index], b'=' | b'>' | b'/')
-        {
-            index += 1;
-        }
+        let name_start = skip_while(tag, index, |byte| byte.is_ascii_whitespace());
+        index = skip_while(tag, name_start, |byte| {
+            !byte.is_ascii_whitespace() && !matches!(byte, b'=' | b'>' | b'/')
+        });
         if index == name_start {
             return spans;
         }
@@ -231,42 +241,38 @@ fn attribute_values(tag: &str, names: &[&str]) -> Vec<Range<usize>> {
         if !tag[index..].starts_with("=\"") {
             continue;
         }
-        let value_start = index + 2;
+        let value_start = index.saturating_add("=\"".len());
         let value_end = tag[value_start..]
             .find('"')
-            .map_or(tag.len(), |end| value_start + end);
+            .map_or(tag.len(), |end| value_start.saturating_add(end));
         if names
             .iter()
             .any(|name| tag[name_start..index].eq_ignore_ascii_case(name))
         {
             spans.push(value_start..value_end);
         }
-        index = value_end + 1;
+        index = value_end.saturating_add(1);
     }
 }
 
 /// Decodes `%xx` escapes, as in the ID part of a `cid:` URL or a file name the browser
 /// encoded with `encodeURIComponent`. Bytes that are not UTF-8 become U+FFFD.
 pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let escaped = (bytes[index] == b'%')
-            .then(|| bytes.get(index + 1..index + 3))
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        // The byte the escape stands for, and what follows its two digits.
+        let escaped = (byte == b'%')
+            .then(|| after.split_first_chunk::<2>())
             .flatten()
-            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
-        match escaped {
-            Some(byte) => {
-                decoded.push(byte);
-                index += 3;
-            }
-            None => {
-                decoded.push(bytes[index]);
-                index += 1;
-            }
-        }
+            .filter(|(hex, _)| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|(hex, after)| {
+                let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                Some((byte, after))
+            });
+        let (byte, after) = escaped.unwrap_or((byte, after));
+        decoded.push(byte);
+        rest = after;
     }
     String::from_utf8_lossy(&decoded).into_owned()
 }
@@ -289,8 +295,8 @@ where
 {
     let mut offset = 0;
     while let Some(found) = html[offset..].find('<') {
-        let start = offset + found;
-        let end = start + tag_len(&html[start..]);
+        let start = offset.saturating_add(found);
+        let end = start.saturating_add(tag_len(&html[start..]));
         visit(start, &html[start..end]);
         offset = end;
     }
@@ -326,7 +332,7 @@ fn css_urls(html: &str) -> impl Iterator<Item = &str> {
     const QUOTES: [&str; 4] = ["&quot;", "&#39;", "\"", "'"];
     let mut rest = html;
     std::iter::from_fn(move || {
-        let start = find_ignore_case(rest, "url(")? + "url(".len();
+        let start = find_ignore_case(rest, "url(")?.saturating_add("url(".len());
         rest = &rest[start..];
         let mut url = rest.trim_start();
         if let Some(quote) = QUOTES.iter().find(|quote| url.starts_with(**quote)) {
@@ -369,7 +375,9 @@ where
     for_each_tag(html, |start, tag| {
         for span in attribute_values(tag, &IMAGE_ATTRIBUTES) {
             if let Some(url) = cid_target(&tag[span.clone()]).and_then(|id| image(&id)) {
-                edits.push((start + span.start..start + span.end, url));
+                let from = start.saturating_add(span.start);
+                let to = start.saturating_add(span.end);
+                edits.push((from..to, url));
             }
         }
     });
@@ -377,7 +385,7 @@ where
         return Cow::Borrowed(html);
     }
     let added: usize = edits.iter().map(|(_, url)| url.len()).sum();
-    let mut embedded = String::with_capacity(html.len() + added);
+    let mut embedded = String::with_capacity(html.len().saturating_add(added));
     let mut copied = 0;
     for (span, url) in edits {
         embedded.push_str(&html[copied..span.start]);
@@ -411,9 +419,9 @@ fn push_raised<'a>(
 ///
 /// The body to put in the page.
 pub fn prepare(html: &str, options: Options) -> String {
-    let mut out = String::with_capacity(html.len() + 256);
+    let mut out = String::with_capacity(html.len().saturating_add(256));
     let mut rest = html;
-    let mut depth = 0;
+    let mut depth: u32 = 0;
     // Whether a quote was collapsed: its end closes the `<details>` too.
     let mut collapsed_at = None;
     while let Some(start) = rest.find('<') {
@@ -423,7 +431,7 @@ pub fn prepare(html: &str, options: Options) -> String {
         let (name, closing) = tag_name(tag);
         let quote = name.eq_ignore_ascii_case("blockquote");
         if quote && !closing {
-            depth += 1;
+            depth = depth.saturating_add(1);
             if collapsed_at.is_none() && options.quote_levels.is_some_and(|levels| depth > levels) {
                 out.push_str(QUOTE_OPEN);
                 collapsed_at = Some(depth);
@@ -466,8 +474,8 @@ fn fit_css(css: &str) -> Cow<'_, str> {
     let mut copied = 0;
     let mut from = 0;
     while let Some(found) = lower[from..].find("width") {
-        let at = from + found;
-        from = at + 5;
+        let at = from.saturating_add(found);
+        from = at.saturating_add("width".len());
         let before = &lower[..at];
         let (name_start, flexible) = match before.strip_suffix("min-") {
             Some(before) => (before, "0"),
@@ -480,10 +488,10 @@ fn fit_css(css: &str) -> Cow<'_, str> {
         let Some(value) = lower[from..].trim_start().strip_prefix(':') else {
             continue;
         };
-        let start = lower.len() - value.len();
+        let start = lower.len().saturating_sub(value.len());
         let end = value
             .find([';', '}'])
-            .map_or(lower.len(), |end| start + end);
+            .map_or(lower.len(), |end| start.saturating_add(end));
         if !too_wide(&lower[start..end]) {
             continue;
         }

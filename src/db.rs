@@ -17,7 +17,7 @@ pub type Pool = r2d2::Pool<SqliteConnectionManager>;
 /// Schema migrations, applied in order. `PRAGMA user_version` stores how many have run, so a
 /// released migration must never be edited: append a new one instead.
 const MIGRATIONS: &[&str] = &[
-    r#"
+    r"
 CREATE TABLE users (
     id       INTEGER PRIMARY KEY,
     username TEXT NOT NULL UNIQUE
@@ -48,7 +48,7 @@ CREATE TABLE jobs (
     payload    TEXT NOT NULL
 ) STRICT;
 CREATE INDEX jobs_by_account ON jobs (account_id, id);
-"#,
+",
     r#"
 -- IMAP folders as last seen on the server.
 CREATE TABLE folders (
@@ -130,7 +130,7 @@ CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
     DELETE FROM messages_fts WHERE rowid = old.id;
 END;
 "#,
-    r#"
+    r"
 -- The server's HIGHESTMODSEQ after the last sync (CONDSTORE servers only): flags that
 -- changed since then can be fetched alone.
 ALTER TABLE folders ADD COLUMN highest_modseq INTEGER;
@@ -151,8 +151,8 @@ CREATE TABLE user_settings (
     -- 'full' shows sender and subject in the push; 'count' only how many arrived.
     ntfy_detail    TEXT NOT NULL DEFAULT 'full' CHECK (ntfy_detail IN ('full', 'count'))
 ) STRICT;
-"#,
-    r#"
+",
+    r"
 -- Display and reading preferences, shared by all of a user's accounts. A user without a
 -- row gets the same defaults from the code.
 -- Times: 'auto' follows the browser's locale.
@@ -181,8 +181,8 @@ CREATE TABLE trusted_senders (
     pattern TEXT NOT NULL,
     PRIMARY KEY (user_id, pattern)
 ) STRICT, WITHOUT ROWID;
-"#,
-    r#"
+",
+    r"
 -- Images sent with a message and shown by its HTML (cid: URLs) are embedded in the body,
 -- not listed as files. content_id is the part's Content-ID as mime::content_id gives it.
 ALTER TABLE attachments ADD COLUMN content_id TEXT;
@@ -204,7 +204,7 @@ CREATE TRIGGER messages_fts_update AFTER UPDATE OF subject, from_name, from_addr
     VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr,
             new.to_addrs || ' ' || new.cc_addrs, coalesce(new.text_body, ''));
 END;
-"#,
+",
     r#"
 -- Added to new messages and replies, in Markdown.
 ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT '';
@@ -263,24 +263,24 @@ CREATE TABLE draft_files (
 ) STRICT;
 CREATE INDEX draft_files_by_draft ON draft_files (draft_id);
 "#,
-    r#"
+    r"
 -- What tapping a push opens: 'rsmail' (the web app), 'mail' (Apple Mail, at the message
 -- when the push is about one), or 'gmail' (the Gmail app).
 ALTER TABLE user_settings ADD COLUMN ntfy_open TEXT NOT NULL DEFAULT 'rsmail'
     CHECK (ntfy_open IN ('rsmail', 'mail', 'gmail'));
-"#,
-    r#"
+",
+    r"
 -- How tall the message list's rows are: 'compact' (sender, date and subject) or
 -- 'comfortable' (also a preview, the start of the message).
 ALTER TABLE user_settings ADD COLUMN list_density TEXT NOT NULL DEFAULT 'compact'
     CHECK (list_density IN ('compact', 'comfortable'));
-"#,
-    r#"
+",
+    r"
 -- A message's whole header block, as the server sent it. Downloaded when the user asks to
 -- see it, so NULL until then.
 ALTER TABLE messages ADD COLUMN headers BLOB;
-"#,
-    r#"
+",
+    r"
 -- Search moves to a tantivy index next to the database (search.rs), so SQLite's own
 -- full-text index goes.
 DROP TRIGGER messages_fts_insert;
@@ -318,8 +318,8 @@ END;
 CREATE TRIGGER search_attachment_insert AFTER INSERT ON attachments BEGIN
     INSERT INTO search_queue (message_id) VALUES (new.message_id);
 END;
-"#,
-    r#"
+",
+    r"
 -- The text inside an attachment (a PDF, a calendar invitation...), read in the background
 -- for search; NULL when the attachment had none or could not be read.
 ALTER TABLE attachments ADD COLUMN text TEXT;
@@ -332,14 +332,14 @@ CREATE TRIGGER search_attachment_text AFTER UPDATE OF text ON attachments
     WHEN new.text IS NOT NULL BEGIN
     INSERT INTO search_queue (message_id) VALUES (new.message_id);
 END;
-"#,
-    r#"
+",
+    r"
 -- How full the mailbox is, in bytes, as its IMAP server last reported it (QUOTA). Both
 -- NULL when the server reports no storage limit, or has not been asked yet.
 ALTER TABLE accounts ADD COLUMN quota_used INTEGER;
 ALTER TABLE accounts ADD COLUMN quota_limit INTEGER;
-"#,
-    r#"
+",
+    r"
 -- A message's List-Unsubscribe header (RFC 2369), unfolded: '' when it has none, NULL for a
 -- message stored before the header was kept (it is read when the header block is next
 -- downloaded, as opening the message does).
@@ -354,7 +354,7 @@ CREATE TABLE unsubscribes (
     asked_at   INTEGER NOT NULL,
     PRIMARY KEY (account_id, sender)
 ) STRICT;
-"#,
+",
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

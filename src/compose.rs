@@ -88,7 +88,7 @@ fn split_entries(text: &str) -> Vec<&str> {
             ',' | ';' if !quoted && !angle => {
                 entries.push(&text[start..index]);
                 // Both separators are one byte long.
-                start = index + 1;
+                start = index.saturating_add(1);
             }
             _ => {}
         }
@@ -114,12 +114,10 @@ impl Recipient {
     /// Reads `Name <address>`, `"Name" <address>` or a bare address.
     fn parse(entry: &str) -> Self {
         let entry = entry.trim();
-        let (name, address) = match entry.rfind('<') {
-            Some(open) if entry.ends_with('>') => {
-                (&entry[..open], &entry[open + 1..entry.len() - 1])
-            }
-            _ => ("", entry),
-        };
+        let (name, address) = entry
+            .strip_suffix('>')
+            .and_then(|entry| entry.rsplit_once('<'))
+            .unwrap_or(("", entry));
         let name = name.trim();
         let name = name
             .strip_prefix('"')
@@ -205,11 +203,11 @@ fn mailboxes(text: &str, lenient: bool) -> Result<Vec<Mailbox>, ComposeError> {
 /// Returns `ComposeError::BadAddress` for an entry that is not an address, and
 /// `ComposeError::NoRecipients` if there are none.
 pub fn check_recipients(to: &str, cc: &str, bcc: &str) -> Result<(), ComposeError> {
-    let mut count = 0;
+    let mut found = false;
     for field in [to, cc, bcc] {
-        count += mailboxes(field, false)?.len();
+        found |= !mailboxes(field, false)?.is_empty();
     }
-    if count == 0 {
+    if !found {
         return Err(ComposeError::NoRecipients);
     }
     Ok(())

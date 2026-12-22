@@ -33,7 +33,7 @@ use crate::unsubscribe::{self, Method, UnsubscribeMail};
 
 /// How long a worker keeps its IMAP session after the last sync. A watcher's ping or a
 /// refresh within this time reuses it instead of logging in again.
-const SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
+const SESSION_IDLE: Duration = Duration::from_mins(5);
 /// The folder watched for new mail. IMAP reserves the name (in any case) for the inbox.
 const INBOX: &str = "INBOX";
 /// Largest part (as sent, encoded) downloaded for the reader. It is held in memory while
@@ -174,7 +174,7 @@ pub enum Job {
 /// # Errors
 ///
 /// Returns an error if the job cannot be serialized or inserted.
-pub fn enqueue(conn: &Connection, account: AccountId, job: Job) -> anyhow::Result<()> {
+pub fn enqueue(conn: &Connection, account: AccountId, job: &Job) -> anyhow::Result<()> {
     enqueue_at(conn, account, job, 0)
 }
 
@@ -186,10 +186,10 @@ pub fn enqueue(conn: &Connection, account: AccountId, job: Job) -> anyhow::Resul
 pub fn enqueue_at(
     conn: &Connection,
     account: AccountId,
-    job: Job,
+    job: &Job,
     run_at: i64,
 ) -> anyhow::Result<()> {
-    let payload = serde_json::to_string(&job)?;
+    let payload = serde_json::to_string(job)?;
     conn.prepare_cached(
         "INSERT INTO jobs (account_id, payload, run_at) SELECT ?1, ?2, ?3 \
          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE account_id = ?1 AND payload = ?2)",
@@ -236,7 +236,7 @@ pub fn enqueue_flag(
     })?;
     conn.prepare_cached("DELETE FROM jobs WHERE account_id = ?1 AND payload = ?2")?
         .execute(params![account, opposite])?;
-    enqueue(conn, account, Job::SetFlag { message, flag, on })
+    enqueue(conn, account, &Job::SetFlag { message, flag, on })
 }
 
 /// Queues a flag change on many messages, already made locally, in jobs of at most
@@ -256,7 +256,7 @@ pub fn enqueue_flags(
         enqueue(
             conn,
             account,
-            Job::SetFlags {
+            &Job::SetFlags {
                 messages: batch.to_vec(),
                 flag,
                 on,
@@ -282,7 +282,7 @@ pub fn enqueue_empty(
         enqueue(
             conn,
             account,
-            Job::Empty {
+            &Job::Empty {
                 folder,
                 messages: batch.to_vec(),
             },
@@ -308,7 +308,10 @@ fn next_due(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result
     let run_at: Option<i64> = conn
         .prepare_cached("SELECT min(run_at) FROM jobs WHERE account_id = ?1")?
         .query_row([account], |row| row.get(0))?;
-    Ok(run_at.map(|run_at| Duration::from_secs(u64::try_from(run_at - now).unwrap_or(0))))
+    Ok(run_at.map(|run_at| {
+        let left = run_at.saturating_sub(now);
+        Duration::from_secs(u64::try_from(left).unwrap_or(0))
+    }))
 }
 
 /// Saves the result of a login and tells the owner's open tabs.
@@ -429,7 +432,7 @@ impl<'a> Worker<'a> {
                     enqueue(
                         &*self.services.pool.get()?,
                         self.account,
-                        Job::CheckConnection,
+                        &Job::CheckConnection,
                     )?;
                     self.imap_failed = false;
                 }
@@ -574,10 +577,10 @@ impl<'a> Worker<'a> {
             },
         );
         match outcome {
-            Ok(true) => enqueue(&*self.services.pool.get()?, account, Job::Sync),
+            Ok(true) => enqueue(&*self.services.pool.get()?, account, &Job::Sync),
             // Synced: new mail may bring attachments to read.
             Ok(false) if !self.services.readable.is_empty() => {
-                enqueue(&*self.services.pool.get()?, account, Job::ReadAttachments)
+                enqueue(&*self.services.pool.get()?, account, &Job::ReadAttachments)
             }
             Ok(false) => Ok(()),
             Err(error) => {
@@ -633,7 +636,7 @@ impl<'a> Worker<'a> {
     fn resync(&self, folders: &[FolderId]) -> anyhow::Result<()> {
         let conn = self.services.pool.get()?;
         mailbox::recheck_flags(&conn, folders)?;
-        enqueue(&conn, self.account, Job::Sync)
+        enqueue(&conn, self.account, &Job::Sync)
     }
 
     /// Copies a flag change to every folder that holds the message.
@@ -756,8 +759,8 @@ impl<'a> Worker<'a> {
             Ok(()) if to.is_some() => {
                 // The sync finds the message in its new folder and links it; the purge
                 // after it forgets the message if it found nothing to link.
-                enqueue(&conn, self.account, Job::Sync)?;
-                enqueue(&conn, self.account, Job::Purge { message })
+                enqueue(&conn, self.account, &Job::Sync)?;
+                enqueue(&conn, self.account, &Job::Purge { message })
             }
             Ok(()) => Ok(mailbox::delete_orphans(&conn, &[message])?),
         }
@@ -981,20 +984,20 @@ impl<'a> Worker<'a> {
         let mut left = extract::DAILY_BYTES.saturating_sub(spent);
         let mut fitting = Vec::new();
         for item in &batch {
-            if item.size > left {
+            let Some(rest) = left.checked_sub(item.size) else {
                 break;
-            }
-            left -= item.size;
+            };
+            left = rest;
             fitting.push(item.clone());
         }
         if fitting.is_empty() {
             if !batch.is_empty() {
                 // It grows again a day after the first download it counts.
-                let at = first.unwrap_or(now) + extract::DAY;
+                let at = first.unwrap_or(now).saturating_add(extract::DAY);
                 enqueue_at(
                     &*self.services.pool.get()?,
                     self.account,
-                    Job::ReadAttachments,
+                    &Job::ReadAttachments,
                     at,
                 )?;
             }
@@ -1020,7 +1023,7 @@ impl<'a> Worker<'a> {
             let texts = texts.unwrap_or_default();
             for (index, item) in group.iter().enumerate() {
                 let text = texts.get(index).cloned().flatten();
-                with_text += usize::from(text.is_some());
+                with_text = usize::from(text.is_some()).saturating_add(with_text);
                 extract::save(
                     &conn,
                     item.message,
@@ -1029,7 +1032,7 @@ impl<'a> Worker<'a> {
                     sync::unix_now(),
                 )?;
             }
-            read += group.len();
+            read = group.len().saturating_add(read);
             if let Some(error) = failed {
                 anyhow::bail!("reading attachments: {error}");
             }
@@ -1041,7 +1044,7 @@ impl<'a> Worker<'a> {
             enqueue(
                 &*self.services.pool.get()?,
                 self.account,
-                Job::ReadAttachments,
+                &Job::ReadAttachments,
             )?;
         }
         Ok(more)
@@ -1102,7 +1105,7 @@ impl<'a> Worker<'a> {
 
     /// Asks the sender of a list's message to stop sending the account mail, then tells
     /// the user's tabs how it went.
-    fn unsubscribe(&mut self, message: MessageId) -> anyhow::Result<()> {
+    fn unsubscribe(&self, message: MessageId) -> anyhow::Result<()> {
         let outcome = self.ask_to_unsubscribe(message);
         let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
         if let Some(owner) = accounts::owner(&*self.services.pool.get()?, self.account)? {
@@ -1119,7 +1122,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Unsubscribes as the message offers, and records that the account asked its sender.
-    fn ask_to_unsubscribe(&mut self, message: MessageId) -> anyhow::Result<()> {
+    fn ask_to_unsubscribe(&self, message: MessageId) -> anyhow::Result<()> {
         let found = mailbox::subscription(&*self.services.pool.get()?, message)?
             .context("the message was deleted")?;
         let method = found
@@ -1361,7 +1364,7 @@ impl<'a> Worker<'a> {
             })?;
         }
         // The sync finds the copy in Sent, and the draft's copy gone from Drafts.
-        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
+        enqueue(&*self.services.pool.get()?, self.account, &Job::Sync)
     }
 
     /// Copies a draft's latest version to the Drafts folder, then deletes the copy before
@@ -1402,7 +1405,7 @@ impl<'a> Worker<'a> {
         if let Some(stale) = stale {
             self.delete_copy(&folder, &stale)?;
         }
-        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
+        enqueue(&*self.services.pool.get()?, self.account, &Job::Sync)
     }
 
     /// Deletes the messages with Message-ID `message_id` from `folder`.
@@ -1420,7 +1423,7 @@ impl<'a> Worker<'a> {
             return Ok(());
         };
         self.delete_copy(&folder, message_id)?;
-        enqueue(&*self.services.pool.get()?, self.account, Job::Sync)
+        enqueue(&*self.services.pool.get()?, self.account, &Job::Sync)
     }
 
     fn run_job(&mut self, job: Job) -> anyhow::Result<()> {
@@ -1479,7 +1482,7 @@ impl<'a> Worker<'a> {
             let Some(payload) = next else {
                 return Ok(ran);
             };
-            ran += 1;
+            ran = ran.saturating_add(1);
             match serde_json::from_str(&payload) {
                 Ok(job) => {
                     if let Err(error) = self.run_job(job) {
@@ -1568,10 +1571,10 @@ struct Timing {
 }
 
 const LIVE_TIMING: Timing = Timing {
-    idle: Duration::from_secs(5 * 60),
-    poll: Duration::from_secs(2 * 60),
+    idle: Duration::from_mins(5),
+    poll: Duration::from_mins(2),
     retry_min: Duration::from_secs(5),
-    retry_max: Duration::from_secs(5 * 60),
+    retry_max: Duration::from_mins(5),
 };
 
 /// Whether the watcher was told to stop. Any message, or a dropped sender, means stop.
@@ -1672,7 +1675,7 @@ fn queue_sync(
     let Some(workers) = workers.upgrade() else {
         return Ok(false);
     };
-    enqueue(&*services.pool.get()?, account, Job::Sync)?;
+    enqueue(&*services.pool.get()?, account, &Job::Sync)?;
     workers.wake(account);
     Ok(true)
 }
@@ -1701,7 +1704,7 @@ fn run_watcher(
         if !matches!(stop.recv_timeout(retry), Err(RecvTimeoutError::Timeout)) {
             return;
         }
-        retry = (retry * 2).min(timing.retry_max);
+        retry = retry.saturating_mul(2).min(timing.retry_max);
     }
 }
 
@@ -1850,16 +1853,16 @@ impl Workers {
             .collect::<Result<_, _>>()?;
         let tx = conn.transaction()?;
         for &account in &accounts {
-            enqueue(&tx, account, Job::CheckConnection)?;
-            enqueue(&tx, account, Job::Sync)?;
+            enqueue(&tx, account, &Job::CheckConnection)?;
+            enqueue(&tx, account, &Job::Sync)?;
         }
         // Sends whose job was lost go now; drafts with changes not yet copied get copied.
         let recovered = drafts::recover(&tx)?;
         for (account, draft) in recovered.queued {
-            enqueue(&tx, account, Job::Send { draft })?;
+            enqueue(&tx, account, &Job::Send { draft })?;
         }
         for (account, draft) in recovered.unsaved {
-            enqueue(&tx, account, Job::SaveDraft { draft })?;
+            enqueue(&tx, account, &Job::SaveDraft { draft })?;
         }
         tx.commit()?;
         drop(conn);
@@ -2034,7 +2037,7 @@ pub(crate) mod tests {
     fn queue(services: &Services, account: AccountId, jobs: &[Job]) {
         let conn = services.pool.get().expect("connection");
         for job in jobs {
-            enqueue(&conn, account, job.clone()).expect("queued");
+            enqueue(&conn, account, job).expect("queued");
         }
     }
 
@@ -2077,7 +2080,7 @@ pub(crate) mod tests {
                 .any(|event| event.contains(r#""state":"connected""#)),
             "{events:?}"
         );
-        assert!(pending(&services).is_empty());
+        assert_eq!(pending(&services).first(), None);
     }
 
     #[test]
@@ -2223,7 +2226,7 @@ pub(crate) mod tests {
 
         drain(&services, account).expect("queue drains");
 
-        assert!(pending(&services).is_empty());
+        assert_eq!(pending(&services).first(), None);
     }
 
     #[test]
@@ -2521,7 +2524,7 @@ pub(crate) mod tests {
         let unlinked = mailbox::unlink(&conn, user, message, folder)
             .expect("unlinked")
             .expect("found");
-        enqueue(&conn, unlinked.account, job(message, unlinked.uid)).expect("queued");
+        enqueue(&conn, unlinked.account, &job(message, unlinked.uid)).expect("queued");
     }
 
     fn links(services: &Services, folder: FolderId) -> i64 {
@@ -3020,7 +3023,7 @@ pub(crate) mod tests {
                     && event.contains("not on the public internet")),
             "{events:?}"
         );
-        assert!(test.outbox.lock().expect("outbox lock").sent.is_empty());
+        assert_eq!(test.outbox.lock().expect("outbox lock").sent.first(), None);
         assert_eq!(unsubscribed_at(services, user, message), Value::Null);
     }
 
@@ -3197,7 +3200,7 @@ pub(crate) mod tests {
     fn queue_send(services: &Services, user: UserId, draft: DraftId) {
         let conn = services.pool.get().expect("connection");
         let account = drafts::queue_send(&conn, user, draft).expect("queued");
-        enqueue(&conn, account, Job::Send { draft }).expect("send queued");
+        enqueue(&conn, account, &Job::Send { draft }).expect("send queued");
     }
 
     fn folder_messages(test: &TestServices, name: &str) -> Vec<FakeMessage> {
@@ -3206,8 +3209,7 @@ pub(crate) mod tests {
             .folders
             .iter()
             .find(|folder| folder.name == name)
-            .map(|folder| folder.messages.clone())
-            .unwrap_or_default()
+            .map_or_default(|folder| folder.messages.clone())
     }
 
     #[test]
@@ -3307,8 +3309,8 @@ pub(crate) mod tests {
             enqueue_at(
                 &conn,
                 account,
-                Job::Send { draft: id },
-                sync::unix_now() + 10,
+                &Job::Send { draft: id },
+                sync::unix_now().saturating_add(10),
             )
             .expect("send queued");
             let due = next_due(&conn, account, sync::unix_now())
@@ -3325,7 +3327,7 @@ pub(crate) mod tests {
         drop(conn);
         drain(services, account).expect("nothing to do");
 
-        assert!(test.outbox.lock().expect("outbox lock").sent.is_empty());
+        assert_eq!(test.outbox.lock().expect("outbox lock").sent.first(), None);
     }
 
     #[test]
@@ -3371,7 +3373,7 @@ pub(crate) mod tests {
         enqueue(
             &conn,
             account,
-            Job::DeleteDraftCopy {
+            &Job::DeleteDraftCopy {
                 message_id: saved_id.expect("copied"),
             },
         )

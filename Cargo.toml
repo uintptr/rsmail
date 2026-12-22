@@ -42,7 +42,9 @@ mail-parser = { version = "1.0", features = ["full_encoding"] }
 # Text of PDF attachments for search, read in a child process (extract.rs).
 pdf-extract = "0.12"
 # Turns the Markdown of composed mail into its HTML part and the preview.
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = [
+    "html",
+] }
 # Text of Office and OpenDocument attachments (zip files of XML), for search.
 quick-xml = "0.42"
 # Connection pool for request threads.
@@ -57,7 +59,11 @@ rouille = { version = "3.6", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 # TLS for IMAP, same version and crypto provider (aws-lc-rs, with post-quantum key
 # exchange) as lettre.
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "aws-lc-rs",
+    "std",
+    "tls12",
+] }
 # Names cached attachment files by the SHA-256 of their content.
 sha2 = "0.10"
 # Keeps passwords and keys out of Debug output and zeroes them on drop.
@@ -79,8 +85,37 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Mozilla root certificates, so the runtime image needs no CA bundle.
 webpki-roots = "1.0"
 # Office and OpenDocument files are zip archives; only reading deflated entries is needed.
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+] }
 
 [dev-dependencies]
 # Throwaway directories for the attachment cache in tests.
 tempfile = "3"
+
+[lints.clippy]
+arithmetic_side_effects = "warn"
+# Correctness lints
+clone_on_ref_ptr = "warn"  # Avoid unnecessary clones of Arc/Rc
+# Code quality lints
+dbg_macro = "warn"  # Catch debug macros before commit
+exit = "warn"  # Prefer proper error handling over process::exit
+expect_used = "warn"
+filetype_is_file = "warn"  # Catch misuse of is_file()
+indexing_slicing = "warn"  # Prevent potential panics from indexing
+# Performance lints
+inefficient_to_string = "warn"  # Use more efficient string conversion
+large_enum_variant = "warn"  # Optimize enum memory layout
+lossy_float_literal = "warn"  # Catch precision loss in float literals
+manual_ok_or = "warn"  # Use ok_or_else for lazy evaluation
+mem_forget = "warn"  # Catch potential memory leaks
+missing_errors_doc = "allow"
+needless_pass_by_ref_mut = "warn"
+or_fun_call = "warn"  # Use unwrap_or_else instead of unwrap_or
+# Security-related lints
+panic = "warn"  # Avoid panics in production code
+pedantic = { level = "warn", priority = -1 }
+todo = "warn"  # Catch unfinished code before release
+unimplemented = "warn"  # Catch placeholder implementations
+unwrap_used = "warn"
+use_debug = "warn"  # Catch Debug formatting in production

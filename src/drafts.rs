@@ -1061,10 +1061,10 @@ pub fn contacts(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Contact
                 i64::MIN,
             )
         });
-        entry.1 += score;
+        entry.1 = entry.1.saturating_add(score);
         // The latest name wins: people fix how their name is spelled.
         if date >= entry.2 && !name.trim().is_empty() {
-            entry.0.name = name.trim().to_owned();
+            name.trim().clone_into(&mut entry.0.name);
             entry.2 = date;
         }
     };

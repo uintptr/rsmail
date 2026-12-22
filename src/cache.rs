@@ -21,7 +21,7 @@ use crate::db::{AccountId, MessageId, UserId};
 
 /// A file nothing refers to is kept this long after it was written or reused, because a
 /// worker may have stored it and not yet recorded it.
-const SWEEP_GRACE: Duration = Duration::from_secs(10 * 60);
+const SWEEP_GRACE: Duration = Duration::from_mins(10);
 /// Ending of a file still being written.
 const PARTIAL: &str = ".partial";
 
@@ -167,7 +167,7 @@ impl PartCache {
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let now = SystemTime::now();
-        let mut deleted = 0;
+        let mut deleted: usize = 0;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -184,7 +184,7 @@ impl PartCache {
                 .unwrap_or_default();
             if age >= SWEEP_GRACE {
                 fs::remove_file(entry.path())?;
-                deleted += 1;
+                deleted = deleted.saturating_add(1);
             }
         }
         Ok(deleted)
@@ -368,12 +368,12 @@ pub fn evict(conn: &Connection, limit: u64) -> rusqlite::Result<usize> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut total: u64 = 0;
-    let mut forgotten = 0;
+    let mut forgotten: usize = 0;
     for (key, size) in files {
         total = total.saturating_add(u64::try_from(size).unwrap_or(0));
         if total > limit {
             forget(conn, &key)?;
-            forgotten += 1;
+            forgotten = forgotten.saturating_add(1);
         }
     }
     Ok(forgotten)

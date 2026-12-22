@@ -326,13 +326,13 @@ pub fn apply_flag_changes(
     conn: &Connection,
     folder: FolderId,
     known: &HashMap<u32, Flags>,
-    changes: &[(u32, Flags)],
+    reported: &[(u32, Flags)],
 ) -> rusqlite::Result<bool> {
     let mut update = conn.prepare_cached(
         "UPDATE folder_messages SET flags = ?3 WHERE folder_id = ?1 AND uid = ?2",
     )?;
     let mut changed = false;
-    for (uid, flags) in changes {
+    for (uid, flags) in reported {
         if known.get(uid).is_some_and(|stored| stored != flags) {
             update.execute(params![folder, uid, flags])?;
             changed = true;
@@ -692,6 +692,15 @@ impl fmt::Display for PageCursor {
     }
 }
 
+/// Whether a message is read and starred, as shown in the list and in the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Marks {
+    /// Read.
+    seen: bool,
+    /// Flagged (starred).
+    flagged: bool,
+}
+
 /// A row of the message list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageRow {
@@ -701,8 +710,9 @@ pub struct MessageRow {
     from_name: String,
     from_addr: String,
     snippet: String,
-    seen: bool,
-    flagged: bool,
+    // `flatten` puts its fields at the top level of the JSON object.
+    #[serde(flatten)]
+    marks: Marks,
     answered: bool,
     has_attachments: bool,
 }
@@ -724,8 +734,10 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
         from_name: row.get(3)?,
         from_addr: row.get(4)?,
         snippet: row.get(5)?,
-        seen: flags.contains(Flags::SEEN),
-        flagged: flags.contains(Flags::FLAGGED),
+        marks: Marks {
+            seen: flags.contains(Flags::SEEN),
+            flagged: flags.contains(Flags::FLAGGED),
+        },
         answered: flags.contains(Flags::ANSWERED),
         has_attachments: row.get(7)?,
     })
@@ -950,21 +962,17 @@ pub struct MessageView {
     cc: String,
     text_body: Option<String>,
     has_html: bool,
-    /// Read in every folder that holds it.
-    seen: bool,
-    /// Flagged (starred) in some folder that holds it.
-    flagged: bool,
+    /// Read in every folder that holds it; flagged in some folder that holds it.
+    #[serde(flatten)]
+    marks: Marks,
     /// Stored before Content-IDs were kept: it is being read again from the server, and a
     /// `message_changed` event follows.
     refreshing: bool,
     attachments: Vec<AttachmentView>,
-    /// Its List-Unsubscribe value; `None` for a message stored before it was kept. The web
-    /// layer turns it into the way to unsubscribe that the reader offers.
+    /// Its List-Unsubscribe fields; `None` for a message stored before they were kept. The
+    /// web layer turns them into the way to unsubscribe that the reader offers.
     #[serde(skip)]
-    list_unsubscribe: Option<String>,
-    /// Whether its List-Unsubscribe-Post offers one-click requests.
-    #[serde(skip)]
-    one_click: bool,
+    list: Option<ListHeader>,
     /// When the account last asked the sender to stop sending it mail (Unix time).
     unsubscribed_at: Option<i64>,
 }
@@ -988,10 +996,7 @@ impl MessageView {
     /// What its List-Unsubscribe fields say; `None` if they were not kept when it was
     /// stored.
     pub fn list_header(&self) -> Option<ListHeader> {
-        self.list_unsubscribe.as_ref().map(|value| ListHeader {
-            value: value.clone(),
-            one_click: self.one_click,
-        })
+        self.list.clone()
     }
 }
 
@@ -1024,6 +1029,8 @@ pub fn get_message(
              WHERE m.id = ?1 AND a.user_id = ?2",
         )?
         .query_row(params![id, user], |row| {
+            let list: Option<String> = row.get(13)?;
+            let one_click = row.get(14)?;
             Ok(MessageView {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
@@ -1035,12 +1042,13 @@ pub fn get_message(
                 cc: row.get(7)?,
                 text_body: row.get(8)?,
                 has_html: row.get(9)?,
-                seen: row.get(10)?,
-                flagged: row.get(11)?,
+                marks: Marks {
+                    seen: row.get(10)?,
+                    flagged: row.get(11)?,
+                },
                 refreshing: row.get(12)?,
                 attachments: Vec::new(),
-                list_unsubscribe: row.get(13)?,
-                one_click: row.get(14)?,
+                list: list.map(|value| ListHeader { value, one_click }),
                 unsubscribed_at: row.get(15)?,
             })
         })
@@ -1646,12 +1654,12 @@ mod tests {
         for number in 0..count {
             // Pairs of messages share a date, so the id must break ties.
             let message = NewMessage {
-                date: 1_000 + number / 2,
+                date: (number / 2).saturating_add(1_000),
                 subject: number.to_string(),
                 ..NewMessage::default()
             };
             let id = insert_message(conn, account, &message).expect("inserted");
-            let uid = u32::try_from(number + 1).expect("small");
+            let uid = u32::try_from(number.saturating_add(1)).expect("small");
             link(conn, folder, uid, id, message.date, Flags::default()).expect("linked");
         }
         (user, folder)
@@ -1940,7 +1948,7 @@ mod tests {
                 folders: Vec::new()
             })
         );
-        assert!(shown.seen);
+        assert!(shown.marks.seen);
         assert_eq!(stranger, None);
         assert_eq!(unmarked.map(|change| change.folders), Some(vec![folder]));
         assert_eq!(unread(), 2);

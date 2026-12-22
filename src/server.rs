@@ -1,11 +1,11 @@
 //! The HTTP server: rouille's request loop, on a listening socket with Nagle's algorithm off.
 //!
-//! rouille's own server (tiny_http underneath) sends a response in pieces of at most 1 KiB.
+//! rouille's own server (`tiny_http` underneath) sends a response in pieces of at most 1 KiB.
 //! With Nagle's algorithm on, a piece waits until the client acknowledges the one before,
 //! and on a connection kept open between requests the client delays that acknowledgement
 //! by up to 40 ms, hoping to send it with something else: a response over 1 KiB then
 //! arrives 40 ms late. rouille can only make its own socket, so this module makes one with
-//! the option set (connections accepted from it inherit it), hands it to tiny_http, and
+//! the option set (connections accepted from it inherit it), hands it to `tiny_http`, and
 //! does what rouille's loop does: one thread per request, the request turned into rouille's
 //! type, the handler called, its response sent back.
 
@@ -44,7 +44,7 @@ fn listen(address: SocketAddr) -> io::Result<TcpListener> {
     Ok(socket.into())
 }
 
-/// Turns tiny_http's request into rouille's, calls `handler` and sends its response.
+/// Turns `tiny_http`'s request into rouille's, calls `handler` and sends its response.
 fn respond<F>(mut request: tiny_http::Request, handler: &F)
 where
     F: Fn(&Request) -> Response,
@@ -211,9 +211,7 @@ mod tests {
             if let Some(mut data) = request.data() {
                 data.read_to_string(&mut body).expect("body");
             }
-            if request.url() == "/panic" {
-                panic!("handler failed");
-            }
+            assert!(request.url() != "/panic", "handler failed");
             let echo = format!(
                 "{} {} {} {}",
                 request.method(),

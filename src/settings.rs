@@ -697,7 +697,7 @@ mod tests {
             (TapOpens::Mail, TapOpens::Mail)
         );
         assert_eq!(
-            target.token.as_ref().map(|token| token.expose_secret()),
+            target.token.as_ref().map(ExposeSecret::expose_secret),
             Some("tk_secret")
         );
     }

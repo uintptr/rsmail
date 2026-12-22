@@ -6,7 +6,7 @@
 //! (`--attachment-text`).
 //!
 //! Text-like parts (plain text, CSV, HTML, calendar invitations, attached messages) are
-//! decoded here, the way message bodies are. PDF, Office and OpenDocument files need real
+//! decoded here, the way message bodies are. PDF, Office and `OpenDocument` files need real
 //! parsers, which a malformed or hostile file could crash, hang, or make allocate without
 //! end. Those are read by a child process (rsmail run as `rsmail extract-text <format>`)
 //! with a time limit, a memory limit and an empty environment, so a bad file can neither
@@ -14,6 +14,7 @@
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -48,7 +49,7 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The child process's address space: plenty for one 10 MiB file, and a cap on a
 /// decompression bomb.
 const CHILD_MEMORY: u64 = 1 << 30;
-/// Most bytes read from one file inside an Office or OpenDocument archive.
+/// Most bytes read from one file inside an Office or `OpenDocument` archive.
 const MAX_ENTRY_BYTES: u64 = 64 << 20;
 /// The argument rsmail is run with to read one file in a child process.
 pub const CHILD_COMMAND: &str = "extract-text";
@@ -60,9 +61,9 @@ pub enum TextKind {
     Pdf,
     /// Plain text, CSV, HTML, calendar invitations and attached messages.
     Text,
-    /// Word, Excel and PowerPoint documents (.docx, .xlsx, .pptx).
+    /// Word, Excel and `PowerPoint` documents (.docx, .xlsx, .pptx).
     Office,
-    /// LibreOffice documents (.odt, .ods, .odp).
+    /// `LibreOffice` documents (.odt, .ods, .odp).
     Opendocument,
     /// Read no attachment.
     None,
@@ -85,9 +86,9 @@ pub enum Format {
     Docx,
     /// An Excel workbook.
     Xlsx,
-    /// A PowerPoint presentation.
+    /// A `PowerPoint` presentation.
     Pptx,
-    /// An OpenDocument text, spreadsheet or presentation.
+    /// An `OpenDocument` text, spreadsheet or presentation.
     OpenDocument,
 }
 
@@ -369,7 +370,7 @@ pub fn spent(
          FROM attachments a JOIN messages m ON m.id = a.message_id \
          WHERE m.account_id = ?1 AND a.text_read_at > ?2",
     )?
-    .query_row(params![account, now - DAY], |row| {
+    .query_row(params![account, now.saturating_sub(DAY)], |row| {
         let bytes: i64 = row.get(0)?;
         Ok((u64::try_from(bytes).unwrap_or_default(), row.get(1)?))
     })
@@ -441,10 +442,10 @@ fn calendar_text(ics: &str) -> String {
         .filter_map(|line| {
             // The name ends at the first `;` (parameters, such as an attendee's name) or
             // `:` (the value).
-            let end = line.find([';', ':'])?;
-            let name = line[..end].to_ascii_uppercase();
+            let (name, value) = line.split_once([';', ':'])?;
+            let name = name.to_ascii_uppercase();
             SEARCHED.contains(&name.as_str()).then(|| {
-                line[end + 1..]
+                value
                     .replace("\\n", " ")
                     .replace("\\N", " ")
                     .replace("\\,", ",")
@@ -470,7 +471,7 @@ fn message_text(raw: &[u8]) -> Option<String> {
     Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
 }
 
-/// Elements after which an Office or OpenDocument file's text breaks: paragraphs,
+/// Elements after which an Office or `OpenDocument` file's text breaks: paragraphs,
 /// headings, table cells, shared strings, line breaks, tabs and spaces. Without a break,
 /// the words of neighbouring ones would run together.
 const BREAKS: [&str; 10] = [
@@ -519,7 +520,7 @@ where
     Ok(())
 }
 
-/// The text of the XML files in a zip archive (an Office or OpenDocument file) for which
+/// The text of the XML files in a zip archive (an Office or `OpenDocument` file) for which
 /// `wanted` holds, in the archive's order.
 fn zip_text<F>(content: &[u8], wanted: F) -> anyhow::Result<String>
 where
@@ -541,7 +542,14 @@ where
     Ok(text)
 }
 
-/// Reads a PDF, Office or OpenDocument file. Runs in the child process.
+/// Whether a file inside an archive is XML, by its name.
+fn is_xml(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+}
+
+/// Reads a PDF, Office or `OpenDocument` file. Runs in the child process.
 fn binary_text(format: Format, content: &[u8]) -> anyhow::Result<String> {
     match format {
         Format::Pdf => Ok(pdf_extract::extract_text_from_mem(content)?),
@@ -551,12 +559,12 @@ fn binary_text(format: Format, content: &[u8]) -> anyhow::Result<String> {
                 || name == "word/footnotes.xml"
                 || name == "word/endnotes.xml"
                 || (name.starts_with("word/header") || name.starts_with("word/footer"))
-                    && name.ends_with(".xml")
+                    && is_xml(name)
         }),
         // Cells' text is kept once for the whole workbook; numbers are not searched.
         Format::Xlsx => zip_text(content, |name| name == "xl/sharedStrings.xml"),
         Format::Pptx => zip_text(content, |name| {
-            name.starts_with("ppt/slides/slide") && name.ends_with(".xml")
+            name.starts_with("ppt/slides/slide") && is_xml(name)
         }),
         Format::OpenDocument => zip_text(content, |name| name == "content.xml"),
         Format::Plain | Format::Html | Format::Calendar | Format::Message => {
@@ -591,7 +599,7 @@ pub fn run_child() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads a PDF, Office or OpenDocument file in a child process, and stops it after
+/// Reads a PDF, Office or `OpenDocument` file in a child process, and stops it after
 /// `CHILD_TIMEOUT`.
 #[cfg(not(test))]
 fn read_in_child(format: Format, content: Vec<u8>) -> anyhow::Result<String> {
@@ -643,7 +651,7 @@ fn read_in_child(format: Format, content: Vec<u8>) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// Reads a PDF, Office or OpenDocument file. Tests read it here: their executable is the
+/// Reads a PDF, Office or `OpenDocument` file. Tests read it here: their executable is the
 /// test runner, which cannot act as the child process.
 #[cfg(not(test))]
 fn read_binary(format: Format, content: Vec<u8>) -> anyhow::Result<String> {
@@ -652,7 +660,10 @@ fn read_binary(format: Format, content: Vec<u8>) -> anyhow::Result<String> {
 
 #[cfg(test)]
 fn read_binary(format: Format, content: Vec<u8>) -> anyhow::Result<String> {
-    binary_text(format, &content)
+    let text = binary_text(format, &content);
+    // Takes the content like the one above, which hands it to a thread.
+    drop(content);
+    text
 }
 
 /// The text of an attachment as fetched from the server.
@@ -697,7 +708,7 @@ mod tests {
 
     const PDF: &[u8] = include_bytes!("../tests/fixtures/survey.pdf");
 
-    /// A zip archive holding `files` (name, content), as Office and OpenDocument files are.
+    /// A zip archive holding `files` (name, content), as Office and `OpenDocument` files are.
     fn archive(files: &[(&str, &str)]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
         let stored =

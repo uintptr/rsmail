@@ -703,7 +703,8 @@ starts.
   dependencies in their own cached layer) into `debian:trixie-slim`: the same Debian
   release, so the same glibc, with a shell for troubleshooting (`docker compose exec
   rsmail bash`). An unprivileged user (65532) unless compose says otherwise. GitHub Actions checks every push
-  and pull request (fmt, clippy, tests). The version in `Cargo.toml` decides releases:
+  and pull request (fmt, clippy, tests), and a clippy warning fails it: `Cargo.toml` lists
+  the lints, `clippy.toml` exempts tests from those against panicking. The version in `Cargo.toml` decides releases:
   a push to `main` whose version has no `v<version>` tag yet publishes
   `ghcr.io/uintptr/rsmail:<version>`, `:<major>.<minor>` and `:latest`, then creates the
   tag. Other pushes publish nothing. Images are for linux/arm64 only for now, the

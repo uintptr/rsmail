@@ -1,6 +1,7 @@
 //! New-mail pushes through ntfy. One background thread sends them, so a slow or
 //! unreachable ntfy server never holds up a sync.
 
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -25,8 +26,8 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
-    Duration::from_secs(2 * 60),
-    Duration::from_secs(10 * 60),
+    Duration::from_mins(2),
+    Duration::from_mins(10),
 ];
 /// Most pushes waiting for another try; a failure past this is dropped. Syncs send at most
 /// one push per account and pass, so only a long ntfy outage gets near it.
@@ -165,7 +166,8 @@ fn message_link(message_id: &str) -> String {
         if byte.is_ascii_alphanumeric() || b"-._~@".contains(&byte) {
             link.push(char::from(byte));
         } else {
-            link.push_str(&format!("%{byte:02X}"));
+            // Writing to a `String` cannot fail.
+            let _ = write!(link, "%{byte:02X}");
         }
     }
     link.push_str("%3E");
@@ -222,8 +224,9 @@ fn compose(notice: &Notice, detail: Detail) -> (String, String) {
                     )
                 })
                 .collect();
-            if count > LISTED {
-                lines.push(format!("and {} more", count - LISTED));
+            let more = count.saturating_sub(LISTED);
+            if more > 0 {
+                lines.push(format!("and {more} more"));
             }
             (
                 format!("{count} new messages in {}", clip(account)),
@@ -361,17 +364,18 @@ impl Pusher<'_> {
             Err(error) => match self.delays.get(failures) {
                 Some(delay) if self.waiting.len() < MAX_WAITING => {
                     tracing::warn!(?user, "push failed, trying again in {delay:?}: {error}");
+                    let now = Instant::now();
                     self.waiting.push(Retry {
                         notice,
-                        failures: failures + 1,
-                        due: Instant::now() + *delay,
+                        failures: failures.saturating_add(1),
+                        due: now.checked_add(*delay).unwrap_or(now),
                     });
                 }
                 Some(_) => {
                     tracing::warn!(?user, "push failed with too many waiting, dropped: {error}");
                 }
                 None => {
-                    let tries = failures + 1;
+                    let tries = failures.saturating_add(1);
                     tracing::warn!(?user, tries, "push failed every try, dropped: {error}");
                 }
             },

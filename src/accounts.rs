@@ -552,8 +552,10 @@ mod tests {
             "smtp_host": "smtp.gmail.com",
             "smtp_port": 465
         });
-        if let (Some(form), Some(overrides)) = (form.as_object_mut(), overrides.as_object()) {
-            form.extend(overrides.clone());
+        if let (Some(form), serde_json::Value::Object(overrides)) =
+            (form.as_object_mut(), overrides)
+        {
+            form.extend(overrides);
         }
         serde_json::from_value(form).expect("form deserializes")
     }
@@ -637,7 +639,7 @@ mod tests {
             .expect("created")
             .id();
 
-        assert!(list(&conn, anna).expect("listed").is_empty());
+        assert_eq!(list(&conn, anna).expect("listed").first(), None);
         assert!(matches!(
             update(&conn, &cipher(), anna, id, &input(json!({}))),
             Err(AccountError::NotFound)
@@ -659,7 +661,7 @@ mod tests {
 
         delete(&conn, owner, id).expect("deleted");
 
-        assert!(list(&conn, owner).expect("listed").is_empty());
+        assert_eq!(list(&conn, owner).expect("listed").first(), None);
         assert!(matches!(
             credentials(&conn, &cipher(), id),
             Err(AccountError::NotFound)

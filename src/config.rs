@@ -131,7 +131,7 @@ fn parse_origin(raw: &str) -> Result<String, String> {
 )]
 pub struct Args {
     /// File holding the secret key in base64, e.g. a Docker secret. Replaces
-    /// RSMAIL_SECRET_KEY.
+    /// `RSMAIL_SECRET_KEY`.
     #[arg(short = 'k', long, env = "RSMAIL_SECRET_KEY_FILE", value_name = "PATH")]
     key_file: Option<PathBuf>,
 
@@ -202,7 +202,7 @@ pub struct Args {
     )]
     trusted_proxies: Vec<Proxy>,
 
-    /// The URL the browser uses, e.g. https://mail.example.com. Requests that change
+    /// The URL the browser uses, e.g. <https://mail.example.com>. Requests that change
     /// something must come from it.
     #[arg(long = "public-url", env = "RSMAIL_PUBLIC_URL", value_name = "URL", value_parser = parse_origin)]
     public_origin: String,
@@ -352,14 +352,13 @@ impl Config {
         F: FnOnce() -> io::Result<String>,
     {
         // A key file wins over the variable, like flags win over variables.
-        let secret_key = match &args.key_file {
-            Some(path) => read_key_file(path)?,
-            None => {
-                let raw = key_variable
-                    .filter(|key| !key.expose_secret().trim().is_empty())
-                    .ok_or(ConfigError::MissingKey)?;
-                decode_key(raw.expose_secret()).map_err(ConfigError::InvalidKey)?
-            }
+        let secret_key = if let Some(path) = &args.key_file {
+            read_key_file(path)?
+        } else {
+            let raw = key_variable
+                .filter(|key| !key.expose_secret().trim().is_empty())
+                .ok_or(ConfigError::MissingKey)?;
+            decode_key(raw.expose_secret()).map_err(ConfigError::InvalidKey)?
         };
         Ok(Self {
             secret_key,
@@ -560,7 +559,7 @@ eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
             .lines()
             .enumerate()
             .filter(|(number, _)| *number != 1)
-            .map(|(_, line)| format!("{line}\n"))
+            .flat_map(|(_, line)| [line, "\n"])
             .collect();
 
         let no_route = proxies("gateway", Ok(&header_and_local_network));

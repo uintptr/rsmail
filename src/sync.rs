@@ -104,11 +104,11 @@ fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
         .map(|folder| {
             let segments = folder.segments();
             let delimiter = folder.delimiter.as_deref().unwrap_or_default();
-            // The listed ancestors, outermost first, and whether each is a special folder.
-            let ancestors: Vec<Option<Role>> = (1..segments.len())
-                .filter_map(|length| roles.get(segments[..length].join(delimiter).as_str()))
-                .copied()
-                .collect();
+            // The role of the ancestor the first `length` segments name, if it is listed.
+            let ancestor = |length: usize| {
+                let name = segments.get(..length)?.join(delimiter);
+                roles.get(name.as_str()).copied()
+            };
             let decoded: Vec<String> = segments
                 .iter()
                 .map(|segment| mime::decode_folder_name(segment))
@@ -118,15 +118,14 @@ fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
             } else {
                 // Levels up to and including the innermost special ancestor are dropped.
                 let skip = (1..segments.len())
-                    .filter(|length| {
-                        roles
-                            .get(segments[..*length].join(delimiter).as_str())
-                            .is_some_and(Option::is_some)
-                    })
+                    .filter(|length| ancestor(*length).flatten().is_some())
                     .max()
                     .unwrap_or(0);
-                let depth = ancestors.iter().filter(|role| role.is_none()).count();
-                (depth, decoded[skip..].to_vec())
+                let depth = (1..segments.len())
+                    .filter_map(ancestor)
+                    .filter(Option::is_none)
+                    .count();
+                (depth, decoded.iter().skip(skip).cloned().collect())
             };
             let display_name = match folder.role {
                 Some(Role::Inbox) => "Inbox".to_owned(),
@@ -254,12 +253,11 @@ fn build_message(
     // Images the HTML shows by Content-ID belong in the body, not in the list of files.
     let shown: HashSet<String> = html
         .as_deref()
-        .map(display::cid_references)
-        .unwrap_or_default()
+        .map_or_default(display::cid_references)
         .into_iter()
         .collect();
     let date = match (envelope.date, summary.internal_date) {
-        (Some(sent), Some(received)) if sent > received + MAX_CLOCK_SKEW => received,
+        (Some(sent), Some(received)) if sent > received.saturating_add(MAX_CLOCK_SKEW) => received,
         (Some(sent), _) => sent,
         (None, received) => received.unwrap_or(0),
     };
@@ -274,7 +272,7 @@ fn build_message(
         reply_to: envelope.reply_to,
         references: envelope.references,
         list: envelope.list,
-        snippet: text.as_deref().map(mime::snippet).unwrap_or_default(),
+        snippet: text.as_deref().map_or_default(mime::snippet),
         text_body: text,
         html_body: html,
         size: summary.size,
@@ -459,18 +457,18 @@ fn update_flags(
         return Ok(changed);
     };
 
-    let changes = store.changed_flags(highest, since)?;
+    let reported = store.changed_flags(highest, since)?;
     let mut changed = {
         let mut conn = pool.get()?;
         let tx = conn.transaction()?;
-        let changed = mailbox::apply_flag_changes(&tx, folder, known, &changes)?;
+        let changed = mailbox::apply_flag_changes(&tx, folder, known, &reported)?;
         tx.commit()?;
         changed
     };
     // CHANGEDSINCE does not report expunged messages. When more messages are stored than
     // the server can still hold, find out which are gone.
     let server_count = usize::try_from(status.messages).unwrap_or(usize::MAX);
-    if known.len() + unstored > server_count {
+    if known.len().saturating_add(unstored) > server_count {
         let present: HashSet<u32> = store.uids_after(0)?.into_iter().collect();
         let gone: Vec<u32> = known
             .keys()
@@ -483,6 +481,64 @@ fn update_flags(
         }
     }
     Ok(changed)
+}
+
+/// Stores a folder's new messages batch by batch, reporting each batch as it is there.
+///
+/// # Arguments
+///
+/// * `new` - The UIDs to store, in order
+/// * `renumbered` - Whether this is the folder's first sync, or the first since the server
+///   gave its messages new UIDs
+fn store_new(
+    pool: &Pool,
+    store: &mut dyn MailStore,
+    account: AccountId,
+    folder: &SyncFolder,
+    new: &[u32],
+    renumbered: bool,
+    on_event: &mut dyn FnMut(SyncEvent),
+) -> Result<(), SyncError> {
+    // Only mail that arrived since an earlier pass is news; the first sync is not.
+    let inbox = folder.role == Some(Role::Inbox);
+    let announce = inbox && folder.synced_uid > 0 && !renumbered;
+    // For the log: what became of the inbox's new mail.
+    let (mut news, mut already_read) = (0_usize, 0_usize);
+    for batch in new.chunks(BATCH) {
+        let linked = store_batch(pool, store, account, folder.id, batch)?;
+        mailbox::recount(&*pool.get()?, folder.id)?;
+        on_event(SyncEvent::FolderChanged(folder.id));
+        let (read, arrived): (Vec<_>, Vec<_>) = linked
+            .into_iter()
+            .filter(|(uid, _, _)| announce && *uid > folder.synced_uid)
+            .partition(|(_, _, flags)| flags.contains(Flags::SEEN));
+        already_read = already_read.saturating_add(read.len());
+        news = news.saturating_add(arrived.len());
+        if !arrived.is_empty() {
+            let arrived = arrived.into_iter().map(|(_, message, _)| message).collect();
+            on_event(SyncEvent::NewMail(folder.id, arrived));
+        }
+    }
+    if inbox && !new.is_empty() {
+        if announce {
+            // Already read on arrival (e.g. sent from this address to itself, by some
+            // servers) is not news; older mail filled in by a long backfill neither.
+            tracing::info!(
+                ?account,
+                stored = new.len(),
+                news,
+                already_read,
+                "new messages in the inbox"
+            );
+        } else {
+            tracing::info!(
+                ?account,
+                stored = new.len(),
+                "inbox filled in; a first sync is not news"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Syncs one folder.
@@ -549,50 +605,10 @@ fn sync_folder(
     new.sort_unstable_by(|a, b| b.cmp(a));
     let backlog = new.len() > PASS_LIMIT;
     new.truncate(PASS_LIMIT);
-    // Only mail that arrived since an earlier pass is news; the first sync is not.
-    let inbox = folder.role == Some(Role::Inbox);
-    let announce = inbox && folder.synced_uid > 0 && !renumbered;
-    // For the log: what became of the inbox's new mail.
-    let (mut news, mut already_read) = (0, 0);
-    for batch in new.chunks(BATCH) {
-        let linked = store_batch(pool, store, account, folder.id, batch)?;
-        mailbox::recount(&*pool.get()?, folder.id)?;
-        on_event(SyncEvent::FolderChanged(folder.id));
+    store_new(pool, store, account, folder, &new, renumbered, on_event)?;
+    if !new.is_empty() {
+        // Told batch by batch already.
         changed = false;
-        let arrived: Vec<MessageId> = linked
-            .iter()
-            .filter(|(uid, _, flags)| {
-                let fresh = announce && *uid > folder.synced_uid;
-                if fresh && flags.contains(Flags::SEEN) {
-                    already_read += 1;
-                }
-                fresh && !flags.contains(Flags::SEEN)
-            })
-            .map(|(_, message, _)| *message)
-            .collect();
-        news += arrived.len();
-        if !arrived.is_empty() {
-            on_event(SyncEvent::NewMail(folder.id, arrived));
-        }
-    }
-    if inbox && !new.is_empty() {
-        if announce {
-            // Already read on arrival (e.g. sent from this address to itself, by some
-            // servers) is not news; older mail filled in by a long backfill neither.
-            tracing::info!(
-                ?account,
-                stored = new.len(),
-                news,
-                already_read,
-                "new messages in the inbox"
-            );
-        } else {
-            tracing::info!(
-                ?account,
-                stored = new.len(),
-                "inbox filled in; a first sync is not news"
-            );
-        }
     }
 
     {
@@ -825,9 +841,9 @@ mod tests {
         messages.push(FakeMessage::text(3, "c@x", "Third", "three"));
         let (_, changed) = sync(&pool, &mut store, account);
 
-        assert!(unchanged.is_empty());
+        assert_eq!(unchanged.first(), None);
         assert_eq!(store.section_fetches, downloads + 1);
-        assert!(!changed.is_empty());
+        assert_ne!(changed.first(), None);
         assert_eq!(stored_subjects(&pool, "INBOX"), ["Second", "Third"]);
         assert_eq!(counts(&pool, "INBOX"), (2, 1));
         assert_eq!(message_count(&pool), 2);
@@ -960,10 +976,10 @@ mod tests {
         store.folders[0].deliver(FakeMessage::text(2, "b@x", "Second", "two"));
         let (_, events) = sync_at(&pool, &mut store, account, T0 + 120);
 
-        assert!(quiet.is_empty());
+        assert_eq!(quiet.first(), None);
         assert_eq!(after_quiet, opened);
         assert_eq!(store.examines, opened + 1);
-        assert!(!events.is_empty());
+        assert_ne!(events.first(), None);
         assert_eq!(stored_subjects(&pool, "INBOX"), ["First", "Second"]);
     }
 
@@ -1034,7 +1050,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(new_mail(&first).is_empty());
+        assert_eq!(new_mail(&first).first(), None);
         assert_eq!(new_mail(&second), [1]);
     }
 

@@ -1,0 +1,7 @@
+# The lints themselves are in Cargo.toml. In tests a panic is how a failure shows, so the
+# ones against panicking apply to the program only.
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true

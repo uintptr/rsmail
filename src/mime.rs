@@ -118,7 +118,7 @@ pub fn parse_envelope(header: &[u8]) -> Envelope {
             .map(str::to_owned),
         date: message
             .date()
-            .filter(|date| date.is_valid())
+            .filter(mail_parser::DateTime::is_valid)
             .map(|date| date.to_timestamp()),
         subject: message.subject().unwrap_or_default().trim().to_owned(),
         from_name: sender
@@ -132,15 +132,12 @@ pub fn parse_envelope(header: &[u8]) -> Envelope {
         to: format_addresses(message.to()),
         cc: format_addresses(message.cc()),
         reply_to: format_addresses(message.reply_to()),
-        references: message
-            .references()
-            .map(|ids| {
-                ids.iter()
-                    .map(|id| format!("<{id}>"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default(),
+        references: message.references().map_or_default(|ids| {
+            ids.iter()
+                .map(|id| format!("<{id}>"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
         list,
     }
 }
@@ -168,14 +165,15 @@ fn header_safe(value: &str) -> String {
 pub fn decode_part(part: &Part, content: &[u8]) -> Option<String> {
     // The content arrives without the part's own header, so give mail-parser one built from
     // the BODYSTRUCTURE values. It then handles every encoding and charset.
-    let mut header = format!("Content-Type: {}", header_safe(&part.mime_type));
-    if let Some(charset) = &part.charset {
-        header.push_str(&format!("; charset=\"{}\"", header_safe(charset)));
-    }
-    header.push_str(&format!(
-        "\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+    let charset = part
+        .charset
+        .as_ref()
+        .map_or_default(|charset| format!("; charset=\"{}\"", header_safe(charset)));
+    let header = format!(
+        "Content-Type: {}{charset}\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+        header_safe(&part.mime_type),
         header_safe(&part.encoding)
-    ));
+    );
     let mut raw = header.into_bytes();
     raw.extend_from_slice(content);
     let message = MessageParser::new().parse(&raw)?;
@@ -206,10 +204,10 @@ pub fn decode_binary(encoding: &str, content: &[u8]) -> Vec<u8> {
     );
     let mut raw = header.into_bytes();
     raw.extend_from_slice(content);
-    MessageParser::new()
-        .parse(&raw)
-        .map(|message| message.root_part().decoded().into_owned())
-        .unwrap_or_else(|| content.to_vec())
+    MessageParser::new().parse(&raw).map_or_else(
+        || content.to_vec(),
+        |message| message.root_part().decoded().into_owned(),
+    )
 }
 
 /// The form a Content-ID is stored and compared in: no angle brackets or surrounding
@@ -323,22 +321,21 @@ fn decode_utf7_run(encoded: &str) -> Option<String> {
 pub fn decode_folder_name(name: &str) -> String {
     let mut decoded = String::with_capacity(name.len());
     let mut rest = name;
-    while let Some(start) = rest.find('&') {
-        decoded.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('-') else {
-            decoded.push_str(&rest[start..]);
+    while let Some((plain, encoded)) = rest.split_once('&') {
+        decoded.push_str(plain);
+        let Some((run, after)) = encoded.split_once('-') else {
+            decoded.push('&');
+            decoded.push_str(encoded);
             return decoded;
         };
-        let run = &after[..end];
         if run.is_empty() {
             decoded.push('&');
         } else if let Some(text) = decode_utf7_run(run) {
             decoded.push_str(&text);
         } else {
-            decoded.push_str(&rest[start..start + end + 2]);
+            decoded.extend(["&", run, "-"]);
         }
-        rest = &after[end + 1..];
+        rest = after;
     }
     decoded.push_str(rest);
     decoded

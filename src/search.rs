@@ -405,8 +405,9 @@ fn column_values(
 /// How much more a match counts for being recent: twice for today's mail, 1.5 times for
 /// last month's, barely more for last year's.
 fn recency(date: i64, now: i64) -> f32 {
-    // A ranking boost needs no precision, hence the plain `as` conversion to a float.
-    let days = (now - date).max(0) as f32 / 86_400.0;
+    // A date in the future counts as today.
+    let age = u64::try_from(now.saturating_sub(date)).unwrap_or(0);
+    let days = Duration::from_secs(age).as_secs_f32() / 86_400.0;
     1.0 + 1.0 / (1.0 + days / 30.0)
 }
 
@@ -525,7 +526,7 @@ fn within_one_edit(a: &str, b: &str) -> bool {
     );
     let after = |slice: &[char], n: usize| slice.get(n..).unwrap_or_default().to_vec();
     match (a.len(), b.len()) {
-        (0, 0) | (1, 0) | (0, 1) => true,
+        (0 | 1, 0) | (0, 1) => true,
         (left, right) if left == right => {
             let replaced = after(a, 1) == after(b, 1);
             let swapped = left >= 2
@@ -534,8 +535,8 @@ fn within_one_edit(a: &str, b: &str) -> bool {
                 && after(a, 2) == after(b, 2);
             replaced || swapped
         }
-        (left, right) if left == right + 1 => after(a, 1) == b,
-        (left, right) if left + 1 == right => a == after(b, 1),
+        (left, right) if left.saturating_sub(right) == 1 => after(a, 1) == b,
+        (left, right) if right.saturating_sub(left) == 1 => a == after(b, 1),
         _ => false,
     }
 }
@@ -545,7 +546,7 @@ fn within_one_edit(a: &str, b: &str) -> bool {
 fn prefix_within_one_edit(token: &str, word: &str) -> bool {
     let length = word.chars().count();
     let token_length = token.chars().count();
-    (length.saturating_sub(1)..=length + 1)
+    (length.saturating_sub(1)..=length.saturating_add(1))
         .filter(|count| *count <= token_length)
         .any(|count| {
             let end = token
@@ -612,7 +613,7 @@ pub fn excerpt(body: &str, search: &SearchText) -> Option<Vec<String>> {
         .and_then(|(lead, _)| {
             scanned[lead..first]
                 .find(char::is_whitespace)
-                .map(|space| lead + space)
+                .map(|space| lead.saturating_add(space))
         })
         .unwrap_or(0);
     let mut text = String::with_capacity(EXCERPT_CHARS + 3);
@@ -865,7 +866,7 @@ pub fn spawn_indexer(services: Arc<Services>) -> anyhow::Result<()> {
                         if backlog == 0 {
                             since = Instant::now();
                         }
-                        backlog += handled;
+                        backlog = backlog.saturating_add(handled);
                         if since.elapsed() >= SHOW_AFTER
                             && reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY)
                         {
@@ -1246,7 +1247,7 @@ mod tests {
         assert_eq!(in_inbox, 0);
         assert_eq!(in_archive, ids(&[id]));
         assert_eq!(renamed, (0, ids(&[id])));
-        assert!(mail.find("holidays").is_empty());
+        assert_eq!(mail.find("holidays").first(), None);
     }
 
     #[test]
@@ -1265,7 +1266,7 @@ mod tests {
         index_now(&mail.services);
 
         assert!(queued > 0, "the cascade queues the account's messages");
-        assert!(mail.find("budget").is_empty());
+        assert_eq!(mail.find("budget").first(), None);
     }
 
     #[test]

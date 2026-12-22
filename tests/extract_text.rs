@@ -42,6 +42,6 @@ fn a_broken_file_or_an_unknown_format_fails() {
     let unknown = read("exe", b"");
 
     assert!(!broken.status.success());
-    assert!(broken.stdout.is_empty());
+    assert_eq!(broken.stdout, b"");
     assert!(!unknown.status.success());
 }

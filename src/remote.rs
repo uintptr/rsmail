@@ -556,25 +556,16 @@ fn uid_set(uids: &[u32]) -> String {
     let mut sorted = uids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut set = String::new();
-    let mut index = 0;
-    while let Some(&start) = sorted.get(index) {
-        let mut end = start;
-        while sorted.get(index + 1) == Some(&(end + 1)) {
-            end += 1;
-            index += 1;
-        }
-        if !set.is_empty() {
-            set.push(',');
-        }
-        if start == end {
-            set.push_str(&start.to_string());
-        } else {
-            set.push_str(&format!("{start}:{end}"));
-        }
-        index += 1;
-    }
-    set
+    // One slice per run of UIDs without a gap.
+    sorted
+        .chunk_by(|a, b| a.checked_add(1) == Some(*b))
+        .filter_map(|run| match run {
+            [] => None,
+            [only] => Some(only.to_string()),
+            [first, .., last] => Some(format!("{first}:{last}")),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Finds a parameter by name, ignoring case (Gmail sends `NAME`, Dovecot `name`).
@@ -695,6 +686,31 @@ fn fill_missing_roles(folders: &mut [RemoteFolder]) {
     }
 }
 
+/// An IMAP extension rsmail uses where the server has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extension {
+    /// The server reports changes as they happen (IDLE).
+    Idle,
+    /// Folders report HIGHESTMODSEQ and FETCH takes CHANGEDSINCE, once enabled.
+    Condstore,
+    /// Moves messages in one command; otherwise a move is COPY, then delete.
+    Move,
+    /// UID EXPUNGE can remove chosen messages only.
+    Uidplus,
+    /// The server can tell how full the mailbox is.
+    Quota,
+}
+
+/// The capabilities a server lists for each extension.
+const EXTENSIONS: &[(Extension, &[&str])] = &[
+    (Extension::Idle, &["IDLE"]),
+    (Extension::Condstore, &["CONDSTORE", "ENABLE"]),
+    (Extension::Move, &["MOVE"]),
+    (Extension::Uidplus, &["UIDPLUS"]),
+    // RFC 9208 servers list QUOTA=RES-STORAGE and the like as well; every one lists QUOTA.
+    (Extension::Quota, &["QUOTA"]),
+];
+
 /// A [`MailStore`] over a logged-in IMAP session.
 ///
 /// Generic over the connection `S` (a TLS stream in production, a scripted one in tests).
@@ -703,16 +719,8 @@ where
     S: Read + Write + SetReadTimeout,
 {
     session: imap::Session<S>,
-    /// The server supports IDLE.
-    idle: bool,
-    /// CONDSTORE is enabled: folders report HIGHESTMODSEQ and FETCH takes CHANGEDSINCE.
-    condstore: bool,
-    /// The server has MOVE; otherwise a move is COPY, then delete.
-    moves: bool,
-    /// The server has UIDPLUS, so UID EXPUNGE can remove chosen messages only.
-    uidplus: bool,
-    /// The server has QUOTA, so it can tell how full the mailbox is.
-    quota: bool,
+    /// What the server supports; CONDSTORE is enabled if it does.
+    extensions: Vec<Extension>,
     /// The folder opened by the last EXAMINE.
     selected: Option<String>,
 }
@@ -729,28 +737,27 @@ where
     /// Returns the IMAP failure.
     pub fn start(mut session: imap::Session<S>) -> Result<Self, MailError> {
         let capabilities = session.capabilities()?;
-        let idle = capabilities.has_str("IDLE");
-        let condstore = capabilities.has_str("CONDSTORE") && capabilities.has_str("ENABLE");
-        let moves = capabilities.has_str("MOVE");
-        let uidplus = capabilities.has_str("UIDPLUS");
-        // RFC 9208 servers list QUOTA=RES-STORAGE and the like as well; every one lists QUOTA.
-        let quota = capabilities.has_str("QUOTA");
-        tracing::debug!(idle, condstore, moves, uidplus, quota, "IMAP capabilities");
+        let extensions: Vec<Extension> = EXTENSIONS
+            .iter()
+            .filter(|(_, names)| names.iter().all(|name| capabilities.has_str(name)))
+            .map(|(extension, _)| *extension)
+            .collect();
+        tracing::debug!(?extensions, "IMAP capabilities");
         drop(capabilities);
-        if condstore {
+        if extensions.contains(&Extension::Condstore) {
             session.run_command_and_check_ok("ENABLE CONDSTORE")?;
         }
         let mut store = Self {
             session,
-            idle,
-            condstore,
-            moves,
-            uidplus,
-            quota,
+            extensions,
             selected: None,
         };
         store.discard_unsolicited();
         Ok(store)
+    }
+
+    fn has(&self, extension: Extension) -> bool {
+        self.extensions.contains(&extension)
     }
 
     /// Drops status updates the server sent on its own (EXISTS, EXPUNGE, ...). The sync
@@ -830,7 +837,7 @@ where
             self.session.close()?;
             self.selected = None;
         }
-        let items = if self.condstore {
+        let items = if self.has(Extension::Condstore) {
             "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
         } else {
             "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
@@ -840,12 +847,13 @@ where
             .status(folder, items)
             .map_err(|error| unavailable(folder, error))?;
         self.discard_unsolicited();
+        let condstore = self.has(Extension::Condstore);
         Ok(FolderStatus {
             uid_validity: mailbox.uid_validity.unwrap_or(0),
             uid_next: mailbox.uid_next,
             messages: mailbox.exists,
             unseen: mailbox.unseen,
-            highest_modseq: mailbox.highest_mod_seq.filter(|_| self.condstore),
+            highest_modseq: mailbox.highest_mod_seq.filter(|_| condstore),
         })
     }
 
@@ -856,13 +864,14 @@ where
             .map_err(|error| unavailable(folder, error))?;
         self.selected = Some(folder.to_owned());
         self.discard_unsolicited();
+        let condstore = self.has(Extension::Condstore);
         Ok(FolderStatus {
             uid_validity: mailbox.uid_validity.unwrap_or(0),
             uid_next: mailbox.uid_next,
             messages: mailbox.exists,
             // EXAMINE's UNSEEN is the first unread message's number, not a count.
             unseen: None,
-            highest_modseq: mailbox.highest_mod_seq.filter(|_| self.condstore),
+            highest_modseq: mailbox.highest_mod_seq.filter(|_| condstore),
         })
     }
 
@@ -918,7 +927,7 @@ where
                     flags: Flags::from_imap(fetch.flags()),
                     internal_date: fetch.internal_date().map(|date| date.timestamp()),
                     size: fetch.size.unwrap_or(0),
-                    header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+                    header: fetch.header().map_or_default(<[u8]>::to_vec),
                     parts,
                 })
             })
@@ -979,7 +988,8 @@ where
             return Ok(());
         }
         let set = uid_set(uids);
-        let (moves, uidplus) = (self.moves, self.uidplus);
+        let moves = self.has(Extension::Move);
+        let uidplus = self.has(Extension::Uidplus);
         self.write(folder, |session| {
             if moves {
                 return session.uid_mv(&set, to);
@@ -994,7 +1004,7 @@ where
             return Ok(());
         }
         let set = uid_set(uids);
-        let uidplus = self.uidplus;
+        let uidplus = self.has(Extension::Uidplus);
         self.write(folder, |session| delete_set(session, &set, uidplus))
     }
 
@@ -1026,7 +1036,7 @@ where
     }
 
     fn wait_for_change(&mut self, folder: &str, timeout: Duration) -> Result<Change, MailError> {
-        if !self.idle {
+        if !self.has(Extension::Idle) {
             return Ok(Change::Unsupported);
         }
         if self.selected.as_deref() != Some(folder) {
@@ -1066,7 +1076,7 @@ where
     }
 
     fn quota(&mut self) -> Result<Option<Quota>, MailError> {
-        if !self.quota {
+        if !self.has(Extension::Quota) {
             return Ok(None);
         }
         let quota = match self.session.get_quota_root("INBOX") {
@@ -1208,7 +1218,7 @@ pub(crate) mod fake {
 
         /// Changes a message's flags the way a server would: the mod-sequence grows.
         pub(crate) fn set_flags(&mut self, uid: u32, flags: Flags) {
-            self.modseq += 1;
+            self.modseq = self.modseq.saturating_add(1);
             if let Some(message) = self.messages.iter_mut().find(|message| message.uid == uid) {
                 message.flags = flags;
                 message.modseq = self.modseq;
@@ -1217,28 +1227,27 @@ pub(crate) mod fake {
 
         /// Delivers a message: the mod-sequence grows.
         pub(crate) fn deliver(&mut self, mut message: FakeMessage) {
-            self.modseq += 1;
+            self.modseq = self.modseq.saturating_add(1);
             message.modseq = self.modseq;
             self.messages.push(message);
         }
 
+        /// The UID the next message gets.
+        fn next_uid(&self) -> u32 {
+            let highest = self.messages.iter().map(|message| message.uid).max();
+            highest.unwrap_or(0).saturating_add(1)
+        }
+
         /// Expunges a message: the mod-sequence grows.
         pub(crate) fn expunge(&mut self, uid: u32) {
-            self.modseq += 1;
+            self.modseq = self.modseq.saturating_add(1);
             self.messages.retain(|message| message.uid != uid);
         }
 
         fn status(&self, condstore: bool) -> FolderStatus {
             FolderStatus {
                 uid_validity: self.uid_validity,
-                uid_next: Some(
-                    self.messages
-                        .iter()
-                        .map(|message| message.uid)
-                        .max()
-                        .unwrap_or(0)
-                        + 1,
-                ),
+                uid_next: Some(self.next_uid()),
                 messages: u32::try_from(self.messages.len()).unwrap_or(u32::MAX),
                 unseen: Some(
                     u32::try_from(
@@ -1297,7 +1306,7 @@ pub(crate) mod fake {
                     reason: "NO Mailbox is read-only".to_owned(),
                 });
             }
-            self.writes += 1;
+            self.writes = self.writes.saturating_add(1);
             Ok(index)
         }
 
@@ -1346,7 +1355,7 @@ pub(crate) mod fake {
         fn examine(&mut self, name: &str) -> Result<FolderStatus, MailError> {
             let index = self.find(name)?;
             self.open = Some(index);
-            self.examines += 1;
+            self.examines = self.examines.saturating_add(1);
             Ok(FolderStatus {
                 unseen: None,
                 ..self.folders[index].status(self.condstore)
@@ -1354,7 +1363,7 @@ pub(crate) mod fake {
         }
 
         fn flags(&mut self, upto: u32) -> Result<Vec<(u32, Flags)>, MailError> {
-            self.flag_fetches += 1;
+            self.flag_fetches = self.flag_fetches.saturating_add(1);
             Ok(self
                 .open_messages()
                 .iter()
@@ -1423,7 +1432,7 @@ pub(crate) mod fake {
                     (message.uid, data)
                 })
                 .collect();
-            self.section_fetches += 1;
+            self.section_fetches = self.section_fetches.saturating_add(1);
             Ok(contents)
         }
 
@@ -1462,13 +1471,7 @@ pub(crate) mod fake {
             for message in moved {
                 self.folders[from].expunge(message.uid);
                 let target = &mut self.folders[to];
-                let uid = target
-                    .messages
-                    .iter()
-                    .map(|message| message.uid)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                let uid = target.next_uid();
                 target.deliver(FakeMessage { uid, ..message });
             }
             Ok(())
@@ -1487,13 +1490,7 @@ pub(crate) mod fake {
             let text = String::from_utf8_lossy(content);
             let (header, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
             let folder = &mut self.folders[index];
-            let uid = folder
-                .messages
-                .iter()
-                .map(|message| message.uid)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let uid = folder.next_uid();
             // The whole body as one text part: enough for a sync to store it.
             let mut message = FakeMessage::text(uid, "", "", body);
             message.header = format!("{header}\r\n\r\n");
@@ -2035,13 +2032,19 @@ mod tests {
 
     /// Answers to SELECT, one command, and EXAMINE: the shape of every write.
     fn write_answers(first_tag: u32, commands: usize) -> String {
-        let mut answers = format!("a{first_tag} OK [READ-WRITE] Selected.\r\n");
-        for tag in first_tag + 1..=first_tag + u32::try_from(commands).expect("few") {
-            answers.push_str(&format!("a{tag} OK Done\r\n"));
-        }
-        let examine = first_tag + u32::try_from(commands).expect("few") + 1;
-        answers.push_str(&format!("a{examine} OK [READ-ONLY] Selected.\r\n"));
-        answers
+        let mut tags = first_tag..;
+        let select = tags
+            .next()
+            .map(|tag| format!("a{tag} OK [READ-WRITE] Selected.\r\n"));
+        let done = tags
+            .by_ref()
+            .take(commands)
+            .map(|tag| format!("a{tag} OK Done\r\n"));
+        let done: Vec<String> = done.collect();
+        let examine = tags
+            .next()
+            .map(|tag| format!("a{tag} OK [READ-ONLY] Selected.\r\n"));
+        select.into_iter().chain(done).chain(examine).collect()
     }
 
     #[test]

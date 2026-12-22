@@ -66,7 +66,8 @@ impl SecretCipher {
     pub fn encrypt(&self, plaintext: &[u8], context: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let nonce = XNonce::try_generate().map_err(|_| CryptoError::Random)?;
         // One allocation: the nonce, then the plaintext (encrypted in place), then the tag.
-        let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
+        let length = plaintext.len().saturating_add(NONCE_LEN + TAG_LEN);
+        let mut sealed = Vec::with_capacity(length);
         sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(plaintext);
         let (_, body) = sealed.split_at_mut(NONCE_LEN);
