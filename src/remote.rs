@@ -17,8 +17,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::idle::IdleOrder;
-use crate::mail::{MailError, TlsStream};
+use crate::mail::{ImapStream, MailError};
 use crate::mime;
 
 /// What every summary fetch asks for. `BODY.PEEK` reads without marking messages as seen.
@@ -714,7 +713,7 @@ const EXTENSIONS: &[(Extension, &[&str])] = &[
 /// A [`MailStore`] over a logged-in IMAP session.
 ///
 /// Generic over the connection `S` (a TLS stream in production, a scripted one in tests).
-pub struct ImapStore<S = IdleOrder<TlsStream>>
+pub struct ImapStore<S = ImapStream>
 where
     S: Read + Write + SetReadTimeout,
 {
@@ -1067,9 +1066,9 @@ where
         tracing::debug!(folder, ?outcome, ?ended_by, "IDLE ended");
         match (outcome, ended_by) {
             // The server is closing the connection; the caller reconnects.
-            (_, Some(UnsolicitedResponse::Bye { .. })) => {
-                Err(MailError::Imap(imap::Error::ConnectionLost))
-            }
+            (_, Some(UnsolicitedResponse::Bye { information, .. })) => Err(MailError::Goodbye(
+                information.unwrap_or_else(|| "no reason given".to_owned()),
+            )),
             (WaitOutcome::MailboxChanged, _) => Ok(Change::Changed),
             (WaitOutcome::TimedOut, _) => Ok(Change::TimedOut),
         }
@@ -1630,6 +1629,8 @@ mod tests {
     use imap_proto::types::{AttributeValue, Response};
 
     use super::*;
+    use crate::idle::IdleOrder;
+    use crate::traced::{Connections, Purpose, Traced};
 
     /// A connection that plays back a server's side of a session and records the commands.
     struct Script {
@@ -1661,6 +1662,9 @@ mod tests {
         }
     }
 
+    /// A store on a scripted connection, wrapped like a real one.
+    type ScriptedStore = ImapStore<IdleOrder<Traced<Script>>>;
+
     /// The answers to the login (a1), CAPABILITY (a2) and ENABLE CONDSTORE (a3) of a
     /// server that has IDLE and CONDSTORE.
     const MODERN_START: &str = concat!(
@@ -1678,16 +1682,15 @@ mod tests {
     /// # Returns
     ///
     /// The store, and the log of what it sent.
-    fn scripted_store(
-        start: &str,
-        responses: &str,
-    ) -> (ImapStore<IdleOrder<Script>>, Arc<Mutex<Vec<u8>>>) {
+    fn scripted_store(start: &str, responses: &str) -> (ScriptedStore, Arc<Mutex<Vec<u8>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let script = Script {
             server: Cursor::new(format!("{start}{responses}").into_bytes()),
             client: Arc::clone(&sent),
         };
-        let session = imap::Client::new(IdleOrder::new(script))
+        let account = "1".parse().expect("an id");
+        let connection = Arc::new(Connections::default()).add(account, Purpose::Work);
+        let session = imap::Client::new(IdleOrder::new(Traced::new(script, connection)))
             .login("joe", "secret")
             .map_err(|(error, _)| error)
             .expect("scripted login succeeds");
@@ -1965,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_ignores_status_chatter_and_reports_a_goodbye_as_lost() {
+    fn idle_ignores_status_chatter_and_reports_a_goodbye() {
         let (mut store, _) = scripted_store(
             MODERN_START,
             concat!(
@@ -1985,9 +1988,9 @@ mod tests {
         let second = store.wait_for_change("INBOX", Duration::from_secs(1));
 
         assert_eq!(first.expect("waited"), Change::Changed);
-        assert!(
-            matches!(second, Err(MailError::Imap(imap::Error::ConnectionLost))),
-            "{second:?}"
+        assert_eq!(
+            second.expect_err("the server left").to_string(),
+            "the IMAP server ended the connection: Server shutting down"
         );
     }
 

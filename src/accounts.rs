@@ -204,6 +204,8 @@ fn quota_from_columns(used: Option<i64>, limit: Option<i64>) -> Option<Quota> {
 /// What a worker needs to log in to an account's servers.
 #[derive(Debug)]
 pub struct Credentials {
+    /// The account they belong to.
+    pub account: AccountId,
     /// IMAP and SMTP user name.
     pub login: String,
     /// Decrypted password; redacted in `Debug` output and zeroed when dropped.
@@ -438,6 +440,7 @@ pub fn credentials(
         .query_row([id], |row| {
             let sealed: Vec<u8> = row.get(0)?;
             let credentials = Credentials {
+                account: id,
                 login: row.get(1)?,
                 password: SecretString::default(),
                 imap_host: row.get(2)?,

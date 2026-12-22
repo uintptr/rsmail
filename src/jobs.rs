@@ -29,6 +29,7 @@ use crate::notify::Notice;
 use crate::remote::{Change, Flags, MailStore, Section, Summary};
 use crate::services::Services;
 use crate::sync::{self, SyncError, SyncEvent};
+use crate::traced::Purpose;
 use crate::unsubscribe::{self, Method, UnsubscribeMail};
 
 /// How long a worker keeps its IMAP session after the last sync. A watcher's ping or a
@@ -351,6 +352,7 @@ fn load_credentials(
         Ok(credentials) => Ok(Some(credentials)),
         Err(AccountError::NotFound) => Ok(None),
         Err(AccountError::Crypto(error)) => {
+            tracing::warn!(?account, "cannot use the account's password: {error}");
             record_status(services, account, Some(&error.to_string()))?;
             Ok(None)
         }
@@ -370,6 +372,11 @@ fn check_connection(services: &Services, account: AccountId) -> anyhow::Result<b
     };
     let error = services.connector.check(&credentials).err();
     let message = error.as_ref().map(ToString::to_string);
+    if let Some(message) = &message {
+        tracing::warn!(?account, "connection check failed: {message}");
+    } else {
+        tracing::info!(?account, "connection check passed: IMAP and SMTP work");
+    }
     record_status(services, account, message.as_deref())?;
     Ok(error.is_some_and(|error| !error.is_smtp()))
 }
@@ -389,6 +396,35 @@ fn outgoing<'a>(pending: &'a Pending, files: &'a [OutgoingFile]) -> anyhow::Resu
     })
 }
 
+/// Failures in a row of something that is tried again and again, so the log can say when
+/// it works again, and after how long.
+#[derive(Debug, Default)]
+struct Outage {
+    failures: u32,
+    /// The first failure.
+    since: Option<Instant>,
+}
+
+impl Outage {
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Ends the outage and logs that `what` works again; does nothing without one.
+    fn end(&mut self, account: AccountId, what: &str) {
+        if let Some(since) = self.since.take() {
+            let minutes = since.elapsed().as_secs_f64() / 60.0;
+            tracing::info!(
+                ?account,
+                failures = self.failures,
+                "{what} works again after {minutes:.1} min"
+            );
+            self.failures = 0;
+        }
+    }
+}
+
 /// One account's worker: runs its jobs one after another, keeping the IMAP session open
 /// between syncs so a burst of syncs logs in once.
 struct Worker<'a> {
@@ -400,6 +436,8 @@ struct Worker<'a> {
     /// that works then checks the connection again, so the account does not go on
     /// showing a failure that has passed.
     imap_failed: bool,
+    /// The syncs that failed since the last one that worked.
+    sync_outage: Outage,
     /// Whether the user's status bar shows that attachments are being read, so it is told
     /// when reading stops.
     reading_shown: bool,
@@ -412,6 +450,7 @@ impl<'a> Worker<'a> {
             account,
             session: None,
             imap_failed: false,
+            sync_outage: Outage::default(),
             reading_shown: false,
         }
     }
@@ -424,8 +463,16 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn log_replaced(&self, error: &MailError) {
+        tracing::info!(
+            account = ?self.account,
+            "the kept IMAP session failed, trying again on a new one: {error}"
+        );
+    }
+
     fn open_session(&mut self, credentials: &Credentials) -> anyhow::Result<Box<dyn MailStore>> {
-        match self.services.connector.open_store(credentials) {
+        let connector = &self.services.connector;
+        match connector.open_store(credentials, Purpose::Work) {
             Ok(store) => {
                 if self.imap_failed {
                     // A full check, not just "connected": this login says nothing about SMTP.
@@ -514,9 +561,10 @@ impl<'a> Worker<'a> {
             None => self.open_session(credentials)?,
         };
         let mut outcome = self.pass(store.as_mut(), owner);
-        if reused && matches!(outcome, Err(SyncError::Mail(_))) {
+        if reused && let Err(SyncError::Mail(error)) = &outcome {
             // The server may have dropped the kept session meanwhile: one more try on a
             // new one.
+            self.log_replaced(error);
             store = self.open_session(credentials)?;
             outcome = self.pass(store.as_mut(), owner);
         }
@@ -576,6 +624,11 @@ impl<'a> Worker<'a> {
                 error: error.as_deref(),
             },
         );
+        if outcome.is_ok() {
+            self.sync_outage.end(account, "syncing");
+        } else {
+            self.sync_outage.failed();
+        }
         match outcome {
             Ok(true) => enqueue(&*self.services.pool.get()?, account, &Job::Sync),
             // Synced: new mail may bring attachments to read.
@@ -620,7 +673,8 @@ impl<'a> Worker<'a> {
             None => self.open_session(&credentials)?,
         };
         let mut outcome = work(store.as_mut());
-        if reused && outcome.is_err() {
+        if reused && let Err(error) = &outcome {
+            self.log_replaced(error);
             store = self.open_session(&credentials)?;
             outcome = work(store.as_mut());
         }
@@ -1582,6 +1636,22 @@ fn stop_requested(stop: &Receiver<()>) -> bool {
     !matches!(stop.try_recv(), Err(TryRecvError::Empty))
 }
 
+/// How a watcher that lost its connection goes about getting it back.
+struct Backoff {
+    /// The wait before the next try.
+    delay: Duration,
+    outage: Outage,
+}
+
+impl Backoff {
+    fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            outage: Outage::default(),
+        }
+    }
+}
+
 /// Watches the inbox on a connection of its own until told to stop, calling
 /// `request_sync` whenever mail may have changed. That callback returns `false` once the
 /// watcher is no longer wanted.
@@ -1596,7 +1666,7 @@ fn watch<F>(
     account: AccountId,
     timing: &Timing,
     stop: &Receiver<()>,
-    retry: &mut Duration,
+    backoff: &mut Backoff,
     mut request_sync: F,
 ) -> anyhow::Result<()>
 where
@@ -1605,7 +1675,7 @@ where
     let Some(credentials) = load_credentials(services, account)? else {
         return Ok(());
     };
-    let mut store = match services.connector.open_store(&credentials) {
+    let mut store = match services.connector.open_store(&credentials, Purpose::Watch) {
         Ok(store) => store,
         Err(MailError::LoginRefused(reason)) => {
             tracing::warn!(
@@ -1616,7 +1686,8 @@ where
         }
         Err(error) => return Err(error.into()),
     };
-    *retry = timing.retry_min;
+    backoff.delay = timing.retry_min;
+    backoff.outage.end(account, "watching for new mail");
     tracing::debug!(?account, "watcher connected");
     // Mail may have arrived while the watcher was not connected.
     if !request_sync()? {
@@ -1687,24 +1758,29 @@ fn run_watcher(
     stop: &Receiver<()>,
 ) {
     let timing = LIVE_TIMING;
-    let mut retry = timing.retry_min;
+    let mut backoff = Backoff::new(timing.retry_min);
     loop {
-        let outcome = watch(services, account, &timing, stop, &mut retry, || {
+        let outcome = watch(services, account, &timing, stop, &mut backoff, || {
             queue_sync(services, workers, account)
         });
         match outcome {
             Ok(()) => return,
             Err(error) => {
+                backoff.outage.failed();
                 tracing::warn!(
                     ?account,
-                    "watching for new mail failed, retrying in {retry:?}: {error:#}"
+                    "watching for new mail failed, retrying in {:?}: {error:#}",
+                    backoff.delay
                 );
             }
         }
-        if !matches!(stop.recv_timeout(retry), Err(RecvTimeoutError::Timeout)) {
+        if !matches!(
+            stop.recv_timeout(backoff.delay),
+            Err(RecvTimeoutError::Timeout)
+        ) {
             return;
         }
-        retry = retry.saturating_mul(2).min(timing.retry_max);
+        backoff.delay = backoff.delay.saturating_mul(2).min(timing.retry_max);
     }
 }
 
@@ -1893,6 +1969,7 @@ pub(crate) mod tests {
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
     use crate::remote::{Flags, Quota, Role};
     use crate::search::SearchIndex;
+    use crate::traced::tests::logged;
 
     /// Accepts the password "right" and refuses anything else, without any network. Each
     /// session works on a copy of `server`, which starts with one message in the inbox.
@@ -1934,7 +2011,11 @@ pub(crate) mod tests {
             }
         }
 
-        fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError> {
+        fn open_store(
+            &self,
+            credentials: &Credentials,
+            _: Purpose,
+        ) -> Result<Box<dyn MailStore>, MailError> {
             self.answer()?;
             if credentials.password.expose_secret() != "right" {
                 return Err(MailError::LoginRefused("Invalid credentials".to_owned()));
@@ -2161,7 +2242,7 @@ pub(crate) mod tests {
             assert_eq!(
                 status_of(&test.services, user),
                 Some(AccountStatus::Failed {
-                    message: "the IMAP server did not answer in time".to_owned()
+                    message: "the IMAP server did not answer a command in time".to_owned()
                 })
             );
 
@@ -2176,13 +2257,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_log_says_once_when_syncing_works_again() {
+        let test = test_services();
+        let (_, account) = account_with_password(&test.services, "right");
+        let mut worker = Worker::new(&test.services, account);
+        let mut sync = |silent: bool| {
+            logged(|| {
+                test.silent.store(silent, Ordering::SeqCst);
+                queue(&test.services, account, &[Job::Sync]);
+                worker.drain().expect("queue drains");
+            })
+        };
+
+        let failing = sync(true) + &sync(true);
+        let recovered = sync(false);
+        let working = sync(false);
+
+        assert_eq!(failing.matches("sync failed").count(), 2, "{failing}");
+        assert!(recovered.contains("syncing works again"), "{recovered}");
+        assert!(recovered.contains("failures=2"), "{recovered}");
+        assert!(!working.contains("works again"), "{working}");
+    }
+
+    #[test]
     fn a_working_imap_login_does_not_hide_an_smtp_failure() {
         let test = test_services();
         let (user, account) = account_with_password(&test.services, "right");
         test.outbox.lock().expect("outbox lock").refuse_mail = true;
 
-        queue(&test.services, account, &[Job::CheckConnection, Job::Sync]);
-        drain(&test.services, account).expect("queue drains");
+        let log = logged(|| {
+            queue(&test.services, account, &[Job::CheckConnection, Job::Sync]);
+            drain(&test.services, account).expect("queue drains");
+        });
 
         assert_eq!(
             status_of(&test.services, user),
@@ -2190,6 +2296,8 @@ pub(crate) mod tests {
                 message: "SMTP server did not respond".to_owned()
             })
         );
+        let line = "connection check failed: SMTP server did not respond";
+        assert!(log.contains(line), "{log}");
     }
 
     #[test]
@@ -2804,18 +2912,29 @@ pub(crate) mod tests {
         test.server.lock().expect("server lock").idle = vec![Change::Changed, Change::TimedOut];
         let (_, account) = account_with_password(&test.services, "right");
         let (_stop, stopped) = mpsc::channel::<()>();
-        let mut retry = Duration::from_secs(60);
+        let mut backoff = Backoff::new(Duration::from_secs(60));
+        backoff.outage.failed();
         let mut requests = 0;
 
-        watch(&test.services, account, &FAST, &stopped, &mut retry, || {
-            requests += 1;
-            // After connect, Changed, TimedOut and one poll: the watcher is not wanted.
-            Ok(requests < 4)
-        })
-        .expect("ends without error");
+        let log = logged(|| {
+            watch(
+                &test.services,
+                account,
+                &FAST,
+                &stopped,
+                &mut backoff,
+                || {
+                    requests += 1;
+                    // After connect, Changed, TimedOut and one poll: the watcher is not wanted.
+                    Ok(requests < 4)
+                },
+            )
+            .expect("ends without error");
+        });
 
         assert_eq!(requests, 4);
-        assert_eq!(retry, FAST.retry_min);
+        assert_eq!(backoff.delay, FAST.retry_min);
+        assert!(log.contains("watching for new mail works again"), "{log}");
     }
 
     #[test]
@@ -2823,13 +2942,20 @@ pub(crate) mod tests {
         let test = test_services();
         let (_, account) = account_with_password(&test.services, "wrong");
         let (_stop, stopped) = mpsc::channel::<()>();
-        let mut retry = FAST.retry_min;
+        let mut backoff = Backoff::new(FAST.retry_min);
         let mut requests = 0;
 
-        let outcome = watch(&test.services, account, &FAST, &stopped, &mut retry, || {
-            requests += 1;
-            Ok(true)
-        });
+        let outcome = watch(
+            &test.services,
+            account,
+            &FAST,
+            &stopped,
+            &mut backoff,
+            || {
+                requests += 1;
+                Ok(true)
+            },
+        );
 
         assert!(outcome.is_ok());
         assert_eq!(requests, 0);

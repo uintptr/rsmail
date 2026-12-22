@@ -87,6 +87,21 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
      starts a new one.
   5. Deleting the account drops the watcher's stop channel. A watcher blocked in IDLE
      notices at the end of that IDLE.
+- **What the log says about IMAP** (`traced.rs`). Every IMAP connection keeps track of the
+  command that is waiting for an answer, so a failure can be understood from the log at its
+  default level:
+  - No answer within the 60 s timeout (warn), an answer that took over 10 s to begin, and a
+    connection the server closed or that broke (info). Each line has the account, what the
+    connection is for (`watch`, `work` or `check`), its number and age, how many the
+    account has open in this process, the command, how long it has waited and the bytes
+    received since. Servers limit the connections per account, and some leave the extra
+    ones without an answer: then `step` is `LOGIN`.
+  - The error itself, which the page shows too, names the command.
+  - A connection check that passed or failed, a kept session that had to be replaced, and
+    when syncing or watching works again, after how long and how many failures.
+  - With `rsmail=trace`, every command with the time until the next one.
+  - Commands are logged by name, from a fixed list, never with their arguments: those hold
+    the password, folder names and addresses.
 - **Notifier**. One thread receives new-mail notices over a channel and posts each to the
   owner's ntfy topic with `ureq` (10 s timeout), so a slow ntfy server never holds up a
   sync.

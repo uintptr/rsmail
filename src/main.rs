@@ -24,6 +24,7 @@ mod server;
 mod services;
 mod settings;
 mod sync;
+mod traced;
 mod unsubscribe;
 mod web;
 

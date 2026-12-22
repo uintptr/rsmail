@@ -17,6 +17,7 @@ use thiserror::Error;
 use crate::accounts::Credentials;
 use crate::idle::IdleOrder;
 use crate::remote::{ImapStore, MailStore};
+use crate::traced::{Connections, Purpose, Silence, Traced};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,6 +30,17 @@ const SMTPS_PORT: u16 = 465;
 /// `SetReadTimeout` trait, which IDLE needs: Rust only allows implementing a trait for a type
 /// when either one is defined in this crate (the "orphan rule").
 pub struct TlsStream(StreamOwned<ClientConnection, TcpStream>);
+
+/// An IMAP connection as rsmail uses it: encrypted, tracked for the log, and with IDLE's
+/// answers put in order.
+pub type ImapStream = IdleOrder<Traced<TlsStream>>;
+
+impl TlsStream {
+    /// Sets up the encryption, which would otherwise happen on the first read.
+    fn handshake(&mut self) -> io::Result<()> {
+        self.0.conn.complete_io(&mut self.0.sock).map(drop)
+    }
+}
 
 impl Read for TlsStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -82,11 +94,15 @@ pub enum MailError {
     LoginRefused(String),
     /// The IMAP server went silent: a read or write ran into the I/O timeout. The system
     /// reports that as "Resource temporarily unavailable", which explains nothing.
-    #[error("the IMAP server did not answer in time")]
-    NoAnswer,
-    /// An IMAP command failed.
+    #[error(transparent)]
+    NoAnswer(Silence),
+    /// The IMAP server ended the connection, in its own words.
+    #[error("the IMAP server ended the connection: {0}")]
+    Goodbye(String),
+    /// An IMAP command failed. Not marked as the error's source: the message holds it
+    /// already, and the log would say it twice.
     #[error("IMAP: {0}")]
-    Imap(#[source] imap::Error),
+    Imap(imap::Error),
     /// The server refused to open a folder, e.g. because it was deleted meanwhile.
     #[error("cannot open folder {folder}: {reason}")]
     FolderUnavailable {
@@ -105,18 +121,11 @@ pub enum MailError {
 
 impl From<imap::Error> for MailError {
     fn from(error: imap::Error) -> Self {
-        match error {
-            // Unix reports a socket timeout as `WouldBlock`, Windows as `TimedOut`.
-            imap::Error::Io(io)
-                if matches!(
-                    io.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                Self::NoAnswer
-            }
-            other => Self::Imap(other),
-        }
+        let silence = match &error {
+            imap::Error::Io(io) => Silence::from_io(io),
+            _ => None,
+        };
+        silence.map_or_else(|| Self::Imap(error), Self::NoAnswer)
     }
 }
 
@@ -137,12 +146,22 @@ pub trait MailConnector: Send + Sync {
     /// Returns the first failure.
     fn check(&self, credentials: &Credentials) -> Result<(), MailError>;
 
-    /// Logs in to IMAP and returns the session for syncing.
+    /// Logs in to IMAP and returns the session.
+    ///
+    /// # Arguments
+    ///
+    /// * `credentials` - The account's login and IMAP server
+    /// * `purpose` - What the session is for; the log tells an account's connections apart
+    ///   by it
     ///
     /// # Errors
     ///
     /// Returns the connection or login failure.
-    fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError>;
+    fn open_store(
+        &self,
+        credentials: &Credentials,
+        purpose: Purpose,
+    ) -> Result<Box<dyn MailStore>, MailError>;
 
     /// Sends a message over SMTP.
     ///
@@ -214,6 +233,7 @@ fn connect_tls(tls: &Arc<ClientConfig>, host: &str, port: u16) -> Result<TlsStre
 /// Connects to the real servers.
 pub struct LiveConnector {
     tls: Arc<ClientConfig>,
+    connections: Arc<Connections>,
 }
 
 impl LiveConnector {
@@ -231,16 +251,24 @@ impl LiveConnector {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        Ok(Self { tls: Arc::new(tls) })
+        Ok(Self {
+            tls: Arc::new(tls),
+            connections: Arc::default(),
+        })
     }
 
     fn login(
         &self,
         credentials: &Credentials,
-    ) -> Result<imap::Session<IdleOrder<TlsStream>>, MailError> {
+        purpose: Purpose,
+    ) -> Result<imap::Session<ImapStream>, MailError> {
         let stream = connect_tls(&self.tls, &credentials.imap_host, credentials.imap_port)?;
+        let connection = self.connections.add(credentials.account, purpose);
+        let mut stream = Traced::new(stream, connection);
+        stream
+            .prepare("the TLS handshake", TlsStream::handshake)
+            .map_err(imap::Error::Io)?;
         let mut client = imap::Client::new(IdleOrder::new(stream));
-        // The TLS handshake runs here, on the first read.
         client.read_greeting()?;
         // On failure `login` also hands back the client (for a retry); it is not needed.
         client
@@ -279,12 +307,17 @@ impl LiveConnector {
 
 impl MailConnector for LiveConnector {
     fn check(&self, credentials: &Credentials) -> Result<(), MailError> {
-        self.login(credentials)?.logout()?;
+        self.login(credentials, Purpose::Check)?.logout()?;
         Self::check_smtp(credentials)
     }
 
-    fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError> {
-        Ok(Box::new(ImapStore::start(self.login(credentials)?)?))
+    fn open_store(
+        &self,
+        credentials: &Credentials,
+        purpose: Purpose,
+    ) -> Result<Box<dyn MailStore>, MailError> {
+        let session = self.login(credentials, purpose)?;
+        Ok(Box::new(ImapStore::start(session)?))
     }
 
     fn send(
@@ -310,6 +343,7 @@ mod tests {
 
     fn credentials(imap_port: u16) -> Credentials {
         Credentials {
+            account: "1".parse().expect("an id"),
             login: "joe".to_owned(),
             password: SecretString::from("secret"),
             imap_host: "localhost".to_owned(),
@@ -335,7 +369,11 @@ mod tests {
         for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
             let error = MailError::from(imap::Error::Io(kind.into()));
 
-            assert_eq!(error.to_string(), "the IMAP server did not answer in time");
+            assert!(matches!(error, MailError::NoAnswer(_)), "{error}");
+            assert_eq!(
+                error.to_string(),
+                "the IMAP server did not answer a command in time"
+            );
         }
         let reset = imap::Error::Io(io::ErrorKind::ConnectionReset.into());
         assert!(matches!(MailError::from(reset), MailError::Imap(_)));
@@ -366,7 +404,7 @@ mod tests {
         });
 
         let error = connector()
-            .open_store(&credentials(port))
+            .open_store(&credentials(port), Purpose::Work)
             .err()
             .expect("not TLS");
 

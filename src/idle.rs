@@ -148,32 +148,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-
     use super::*;
-
-    /// A server whose answers arrive in the given pieces; `None` is a read that times out.
-    struct Pieces(VecDeque<Option<&'static str>>);
-
-    impl Read for Pieces {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            match self.0.pop_front() {
-                Some(Some(piece)) => piece.as_bytes().read(buffer),
-                Some(None) => Err(io::ErrorKind::WouldBlock.into()),
-                None => Ok(0),
-            }
-        }
-    }
-
-    impl Write for Pieces {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
+    use crate::traced::tests::Pieces;
 
     fn after<const N: usize>(
         command: &str,

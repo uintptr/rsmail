@@ -66,6 +66,23 @@ whose text is searched (default `pdf,text`; also `office`, `opendocument`, or `n
 debug logs, add
 `RUST_LOG: info,rsmail=debug,html5ever=error` under `environment`.
 
+## When mail stops arriving
+
+```
+docker compose logs -t --since 6h rsmail | grep -E "WARN|ERROR|IMAP|works again"
+```
+
+A line such as this one says what went wrong:
+
+```
+WARN no answer from the IMAP server account=AccountId(1) purpose=work connection=7 open=2 age=61.6s step="LOGIN" waited=61.3s received=0
+```
+
+`step` is what the mail server left unanswered. If that is `LOGIN` again and again while
+another mail app works, the server may limit how many connections an account can have:
+`open` counts those of this rsmail, and every other mail app and rsmail adds its own. A
+line with `works again` marks the end of the trouble.
+
 ## Updating
 
 ```
