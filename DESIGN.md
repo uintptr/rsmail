@@ -73,7 +73,8 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
   the first one is due. Its IMAP session is kept between jobs and closed after 5 minutes
   without work. A kept session that fails is replaced once, at once. A
   connection check (it follows every save) closes the session, which may use an old
-  password.
+  password. After an IMAP failure is shown on the account, the next login that works queues
+  another check, so a failure that has passed does not stay on screen.
 - **Watcher**, one per account, with its own IMAP connection:
   1. Log in, queue a sync (mail may have arrived while it was away).
   2. IDLE on INBOX for up to 5 minutes. A change ends the IDLE at once; either way a Sync
@@ -757,6 +758,8 @@ starts.
   IMAP download cap.
 - **Provider quirks.** IDLE and CONDSTORE support vary, so every extension is optional and
   has a fallback. Hushmail has both (verified: two hours of IDLE without a drop, new mail
-  stored about a second after the server announced it). Other clients there mark a
+  stored about a second after the server announced it). When mail changed a moment ago it
+  answers IDLE with that change before the go-ahead (`+ idling`), which the `imap` crate
+  cannot handle; `idle.rs` puts the go-ahead first. Other clients there mark a
   message `\Deleted` before expunging it; rsmail keeps showing such a message until the
   expunge (milestone 4 may hide it).

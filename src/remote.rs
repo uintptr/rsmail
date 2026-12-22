@@ -17,6 +17,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::idle::IdleOrder;
 use crate::mail::{MailError, TlsStream};
 use crate::mime;
 
@@ -697,7 +698,7 @@ fn fill_missing_roles(folders: &mut [RemoteFolder]) {
 /// A [`MailStore`] over a logged-in IMAP session.
 ///
 /// Generic over the connection `S` (a TLS stream in production, a scripted one in tests).
-pub struct ImapStore<S = TlsStream>
+pub struct ImapStore<S = IdleOrder<TlsStream>>
 where
     S: Read + Write + SetReadTimeout,
 {
@@ -1680,13 +1681,16 @@ mod tests {
     /// # Returns
     ///
     /// The store, and the log of what it sent.
-    fn scripted_store(start: &str, responses: &str) -> (ImapStore<Script>, Arc<Mutex<Vec<u8>>>) {
+    fn scripted_store(
+        start: &str,
+        responses: &str,
+    ) -> (ImapStore<IdleOrder<Script>>, Arc<Mutex<Vec<u8>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let script = Script {
             server: Cursor::new(format!("{start}{responses}").into_bytes()),
             client: Arc::clone(&sent),
         };
-        let session = imap::Client::new(script)
+        let session = imap::Client::new(IdleOrder::new(script))
             .login("joe", "secret")
             .map_err(|(error, _)| error)
             .expect("scripted login succeeds");
@@ -1696,6 +1700,26 @@ mod tests {
 
     fn sent_commands(sent: &Arc<Mutex<Vec<u8>>>) -> String {
         String::from_utf8_lossy(&sent.lock().expect("log")).into_owned()
+    }
+
+    #[test]
+    fn an_update_sent_before_the_idle_go_ahead_ends_the_wait() {
+        let (mut store, sent) = scripted_store(
+            MODERN_START,
+            concat!(
+                "* 2 EXISTS\r\n",
+                "a4 OK [READ-ONLY] INBOX selected.\r\n",
+                // Hushmail reports a change made since the last command, then goes idle.
+                "* 1 FETCH (FLAGS (\\Seen))\r\n",
+                "+ idling\r\n",
+                "a5 OK IDLE terminated\r\n",
+            ),
+        );
+
+        let change = store.wait_for_change("INBOX", Duration::from_secs(1));
+
+        assert_eq!(change.expect("the wait ends normally"), Change::Changed);
+        assert!(sent_commands(&sent).ends_with("a5 IDLE\r\nDONE\r\n"));
     }
 
     #[test]

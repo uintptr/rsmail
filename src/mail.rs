@@ -15,6 +15,7 @@ use secrecy::ExposeSecret;
 use thiserror::Error;
 
 use crate::accounts::Credentials;
+use crate::idle::IdleOrder;
 use crate::remote::{ImapStore, MailStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,9 +80,13 @@ pub enum MailError {
     /// too many attempts can get an account locked.
     #[error("IMAP login refused: {0}")]
     LoginRefused(String),
+    /// The IMAP server went silent: a read or write ran into the I/O timeout. The system
+    /// reports that as "Resource temporarily unavailable", which explains nothing.
+    #[error("the IMAP server did not answer in time")]
+    NoAnswer,
     /// An IMAP command failed.
     #[error("IMAP: {0}")]
-    Imap(#[from] imap::Error),
+    Imap(#[source] imap::Error),
     /// The server refused to open a folder, e.g. because it was deleted meanwhile.
     #[error("cannot open folder {folder}: {reason}")]
     FolderUnavailable {
@@ -96,6 +101,30 @@ pub enum MailError {
     /// The SMTP server accepted the login but did not answer NOOP.
     #[error("SMTP server did not respond")]
     SmtpNoResponse,
+}
+
+impl From<imap::Error> for MailError {
+    fn from(error: imap::Error) -> Self {
+        match error {
+            // Unix reports a socket timeout as `WouldBlock`, Windows as `TimedOut`.
+            imap::Error::Io(io)
+                if matches!(
+                    io.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Self::NoAnswer
+            }
+            other => Self::Imap(other),
+        }
+    }
+}
+
+impl MailError {
+    /// Whether the SMTP server failed, rather than the IMAP server.
+    pub fn is_smtp(&self) -> bool {
+        matches!(self, Self::Smtp(_) | Self::SmtpNoResponse)
+    }
 }
 
 /// Opens connections to an account's servers. Workers depend on this trait, not on
@@ -205,9 +234,12 @@ impl LiveConnector {
         Ok(Self { tls: Arc::new(tls) })
     }
 
-    fn login(&self, credentials: &Credentials) -> Result<imap::Session<TlsStream>, MailError> {
+    fn login(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<imap::Session<IdleOrder<TlsStream>>, MailError> {
         let stream = connect_tls(&self.tls, &credentials.imap_host, credentials.imap_port)?;
-        let mut client = imap::Client::new(stream);
+        let mut client = imap::Client::new(IdleOrder::new(stream));
         // The TLS handshake runs here, on the first read.
         client.read_greeting()?;
         // On failure `login` also hands back the client (for a retry); it is not needed.
@@ -296,6 +328,17 @@ mod tests {
         assert_eq!(smtp_security(465), SmtpSecurity::ImplicitTls);
         assert_eq!(smtp_security(587), SmtpSecurity::StartTls);
         assert_eq!(smtp_security(25), SmtpSecurity::StartTls);
+    }
+
+    #[test]
+    fn a_silent_server_is_described_in_words() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let error = MailError::from(imap::Error::Io(kind.into()));
+
+            assert_eq!(error.to_string(), "the IMAP server did not answer in time");
+        }
+        let reset = imap::Error::Io(io::ErrorKind::ConnectionReset.into());
+        assert!(matches!(MailError::from(reset), MailError::Imap(_)));
     }
 
     #[test]

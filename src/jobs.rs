@@ -357,13 +357,18 @@ fn load_credentials(
 
 /// Logs in with the account's stored credentials, saves the result and tells the owner's
 /// open tabs. No pooled connection is held during the network round trips.
-fn check_connection(services: &Services, account: AccountId) -> anyhow::Result<()> {
+///
+/// # Returns
+///
+/// Whether the IMAP server was the reason the check failed.
+fn check_connection(services: &Services, account: AccountId) -> anyhow::Result<bool> {
     let Some(credentials) = load_credentials(services, account)? else {
-        return Ok(());
+        return Ok(false);
     };
-    let outcome = services.connector.check(&credentials);
-    let error = outcome.err().map(|error| error.to_string());
-    record_status(services, account, error.as_deref())
+    let error = services.connector.check(&credentials).err();
+    let message = error.as_ref().map(ToString::to_string);
+    record_status(services, account, message.as_deref())?;
+    Ok(error.is_some_and(|error| !error.is_smtp()))
 }
 
 /// The message a draft makes, with `files` attached.
@@ -388,6 +393,10 @@ struct Worker<'a> {
     account: AccountId,
     /// The session of the last sync, closed once it has been unused for [`SESSION_IDLE`].
     session: Option<Box<dyn MailStore>>,
+    /// Whether the account shows that its IMAP server could not be used. The next login
+    /// that works then checks the connection again, so the account does not go on
+    /// showing a failure that has passed.
+    imap_failed: bool,
     /// Whether the user's status bar shows that attachments are being read, so it is told
     /// when reading stops.
     reading_shown: bool,
@@ -399,6 +408,7 @@ impl<'a> Worker<'a> {
             services,
             account,
             session: None,
+            imap_failed: false,
             reading_shown: false,
         }
     }
@@ -411,11 +421,23 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn open_session(&self, credentials: &Credentials) -> anyhow::Result<Box<dyn MailStore>> {
+    fn open_session(&mut self, credentials: &Credentials) -> anyhow::Result<Box<dyn MailStore>> {
         match self.services.connector.open_store(credentials) {
-            Ok(store) => Ok(store),
+            Ok(store) => {
+                if self.imap_failed {
+                    // A full check, not just "connected": this login says nothing about SMTP.
+                    enqueue(
+                        &*self.services.pool.get()?,
+                        self.account,
+                        Job::CheckConnection,
+                    )?;
+                    self.imap_failed = false;
+                }
+                Ok(store)
+            }
             Err(error) => {
                 // A refused login also shows on the account, like a failed connection check.
+                self.imap_failed = true;
                 record_status(self.services, self.account, Some(&error.to_string()))?;
                 Err(error.into())
             }
@@ -1406,7 +1428,8 @@ impl<'a> Worker<'a> {
             Job::CheckConnection => {
                 // Checks follow a save: the kept session may use the old password.
                 self.close_session();
-                check_connection(self.services, self.account)
+                self.imap_failed = check_connection(self.services, self.account)?;
+                Ok(())
             }
             Job::Sync => self.sync(),
             Job::SetFlag { message, flag, on } => self.set_flag(message, flag, on),
@@ -1850,7 +1873,7 @@ impl Workers {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use secrecy::{ExposeSecret, SecretBox};
     use serde_json::{Value, json};
@@ -1870,10 +1893,12 @@ pub(crate) mod tests {
 
     /// Accepts the password "right" and refuses anything else, without any network. Each
     /// session works on a copy of `server`, which starts with one message in the inbox.
-    /// Sent mail is kept in `outbox`; with `refuse_mail` the SMTP server refuses it.
+    /// Sent mail is kept in `outbox`; with `refuse_mail` the SMTP server refuses it. While
+    /// `silent` is set, IMAP logins time out.
     pub(crate) struct FakeConnector {
         server: Arc<Mutex<FakeStore>>,
         opened: Arc<AtomicUsize>,
+        silent: Arc<AtomicBool>,
         outbox: Arc<Mutex<Outbox>>,
     }
 
@@ -1884,9 +1909,22 @@ pub(crate) mod tests {
         pub refuse_mail: bool,
     }
 
+    impl FakeConnector {
+        /// Fails the way a read on a silent connection does.
+        fn answer(&self) -> Result<(), MailError> {
+            if self.silent.load(Ordering::SeqCst) {
+                let timeout = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+                return Err(imap::Error::Io(timeout).into());
+            }
+            Ok(())
+        }
+    }
+
     impl MailConnector for FakeConnector {
         fn check(&self, credentials: &Credentials) -> Result<(), MailError> {
-            if credentials.password.expose_secret() == "right" {
+            self.answer()?;
+            let refuse_mail = self.outbox.lock().expect("outbox lock").refuse_mail;
+            if credentials.password.expose_secret() == "right" && !refuse_mail {
                 Ok(())
             } else {
                 Err(MailError::SmtpNoResponse)
@@ -1894,6 +1932,7 @@ pub(crate) mod tests {
         }
 
         fn open_store(&self, credentials: &Credentials) -> Result<Box<dyn MailStore>, MailError> {
+            self.answer()?;
             if credentials.password.expose_secret() != "right" {
                 return Err(MailError::LoginRefused("Invalid credentials".to_owned()));
             }
@@ -1919,12 +1958,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Test services, with a handle on the fake server, a count of sessions opened, and
-    /// the notices for the notifier thread.
+    /// Test services, with a handle on the fake server, a count of sessions opened, a
+    /// switch that makes the server stop answering, and the notices for the notifier thread.
     pub(crate) struct TestServices {
         pub services: Arc<Services>,
         pub server: Arc<Mutex<FakeStore>>,
         pub opened: Arc<AtomicUsize>,
+        pub silent: Arc<AtomicBool>,
         pub notices: Receiver<Notice>,
         pub outbox: Arc<Mutex<Outbox>>,
     }
@@ -1935,6 +1975,7 @@ pub(crate) mod tests {
             ..FakeFolder::new("INBOX", Some(Role::Inbox))
         }])));
         let opened = Arc::new(AtomicUsize::new(0));
+        let silent = Arc::new(AtomicBool::new(false));
         let outbox = Arc::new(Mutex::new(Outbox::default()));
         let (notifier, notices) = Notifier::new();
         let services = Arc::new(Services {
@@ -1944,6 +1985,7 @@ pub(crate) mod tests {
             connector: Box::new(FakeConnector {
                 server: Arc::clone(&server),
                 opened: Arc::clone(&opened),
+                silent: Arc::clone(&silent),
                 outbox: Arc::clone(&outbox),
             }),
             notifier,
@@ -1955,6 +1997,7 @@ pub(crate) mod tests {
             services,
             server,
             opened,
+            silent,
             notices,
             outbox,
         }
@@ -2100,6 +2143,49 @@ pub(crate) mod tests {
                 .iter()
                 .any(|event| event.contains("sync_finished") && event.contains("login refused")),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_login_that_works_again_clears_the_failure() {
+        let test = test_services();
+        let (user, account) = account_with_password(&test.services, "right");
+        let mut worker = Worker::new(&test.services, account);
+        for job in [Job::Sync, Job::CheckConnection] {
+            test.silent.store(true, Ordering::SeqCst);
+            queue(&test.services, account, &[job]);
+            worker.drain().expect("queue drains");
+            assert_eq!(
+                status_of(&test.services, user),
+                Some(AccountStatus::Failed {
+                    message: "the IMAP server did not answer in time".to_owned()
+                })
+            );
+
+            test.silent.store(false, Ordering::SeqCst);
+            queue(&test.services, account, &[Job::Sync]);
+            worker.drain().expect("queue drains");
+            assert_eq!(
+                status_of(&test.services, user),
+                Some(AccountStatus::Connected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_working_imap_login_does_not_hide_an_smtp_failure() {
+        let test = test_services();
+        let (user, account) = account_with_password(&test.services, "right");
+        test.outbox.lock().expect("outbox lock").refuse_mail = true;
+
+        queue(&test.services, account, &[Job::CheckConnection, Job::Sync]);
+        drain(&test.services, account).expect("queue drains");
+
+        assert_eq!(
+            status_of(&test.services, user),
+            Some(AccountStatus::Failed {
+                message: "SMTP server did not respond".to_owned()
+            })
         );
     }
 
