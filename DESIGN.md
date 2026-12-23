@@ -87,6 +87,16 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
      starts a new one.
   5. Deleting the account drops the watcher's stop channel. A watcher blocked in IDLE
      notices at the end of that IDLE.
+- **A server that says nothing** (`mail.rs`). Some connections are accepted and then get no
+  answer at all, not even to the TLS handshake, while the next one works at once.
+  - Until the server has begun to talk, rsmail waits 15 s rather than the usual 60 s, and
+    then tries once more on a new connection. This covers the TLS handshake (IMAP) and
+    everything up to EHLO (SMTP). Nothing after that is repeated here: a login can lock an
+    account, and a message could go out twice.
+  - A failed SMTP check runs again every 2 min until it passes, so the account does not go
+    on showing a failure that has passed: unlike IMAP, nothing else uses SMTP until the
+    user sends something. A refusal (a 5xx answer, such as a wrong password) is not
+    repeated.
 - **What the log says about IMAP** (`traced.rs`). Every IMAP connection keeps track of the
   command that is waiting for an answer, so a failure can be understood from the log at its
   default level:
@@ -96,6 +106,9 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
     account has open in this process, the command, how long it has waited and the bytes
     received since. Servers limit the connections per account, and some leave the extra
     ones without an answer: then `step` is `LOGIN`.
+  - When the TLS handshake gets no answer, whether the server received what was sent, from
+    `/proc/self/net/tcp` (warn): that tells packets lost on the way from a server that
+    ignores the connection.
   - The error itself, which the page shows too, names the command.
   - A connection check that passed or failed, a kept session that had to be replaced, and
     when syncing or watching works again, after how long and how many failures.

@@ -35,6 +35,8 @@ use crate::unsubscribe::{self, Method, UnsubscribeMail};
 /// How long a worker keeps its IMAP session after the last sync. A watcher's ping or a
 /// refresh within this time reuses it instead of logging in again.
 const SESSION_IDLE: Duration = Duration::from_mins(5);
+/// Seconds after a failed SMTP check until the next one.
+const SMTP_RECHECK: i64 = 120;
 /// The folder watched for new mail. IMAP reserves the name (in any case) for the inbox.
 const INBOX: &str = "INBOX";
 /// Largest part (as sent, encoded) downloaded for the reader. It is held in memory while
@@ -216,6 +218,17 @@ pub fn cancel(conn: &Connection, account: AccountId, job: &Job) -> anyhow::Resul
     Ok(deleted > 0)
 }
 
+/// Queues a connection check that runs at once, also if one is waiting for later (see
+/// [`SMTP_RECHECK`]), which [`enqueue`] alone would leave at its later time.
+///
+/// # Errors
+///
+/// Returns an error if the queue cannot be written.
+pub fn enqueue_check(conn: &Connection, account: AccountId) -> anyhow::Result<()> {
+    cancel(conn, account, &Job::CheckConnection)?;
+    enqueue(conn, account, &Job::CheckConnection)
+}
+
 /// Queues copying a flag change to the server. A waiting job for the opposite change is
 /// dropped first: only the latest choice matters, and the deduplication of [`enqueue`]
 /// would otherwise keep an older job that undoes it.
@@ -363,6 +376,10 @@ fn load_credentials(
 /// Logs in with the account's stored credentials, saves the result and tells the owner's
 /// open tabs. No pooled connection is held during the network round trips.
 ///
+/// An SMTP failure that may pass is checked again after [`SMTP_RECHECK`]: unlike IMAP, which
+/// is in use all the time, nothing else would notice that SMTP works again, and the account
+/// would go on showing the failure.
+///
 /// # Returns
 ///
 /// Whether the IMAP server was the reason the check failed.
@@ -378,6 +395,14 @@ fn check_connection(services: &Services, account: AccountId) -> anyhow::Result<b
         tracing::info!(?account, "connection check passed: IMAP and SMTP work");
     }
     record_status(services, account, message.as_deref())?;
+    if error.as_ref().is_some_and(MailError::smtp_may_recover) {
+        let conn = services.pool.get()?;
+        // The account may have been deleted meanwhile.
+        if accounts::owner(&conn, account)?.is_some() {
+            let later = sync::unix_now().saturating_add(SMTP_RECHECK);
+            enqueue_at(&conn, account, &Job::CheckConnection, later)?;
+        }
+    }
     Ok(error.is_some_and(|error| !error.is_smtp()))
 }
 
@@ -476,11 +501,7 @@ impl<'a> Worker<'a> {
             Ok(store) => {
                 if self.imap_failed {
                     // A full check, not just "connected": this login says nothing about SMTP.
-                    enqueue(
-                        &*self.services.pool.get()?,
-                        self.account,
-                        &Job::CheckConnection,
-                    )?;
+                    enqueue_check(&*self.services.pool.get()?, self.account)?;
                     self.imap_failed = false;
                 }
                 Ok(store)
@@ -1929,7 +1950,7 @@ impl Workers {
             .collect::<Result<_, _>>()?;
         let tx = conn.transaction()?;
         for &account in &accounts {
-            enqueue(&tx, account, &Job::CheckConnection)?;
+            enqueue_check(&tx, account)?;
             enqueue(&tx, account, &Job::Sync)?;
         }
         // Sends whose job was lost go now; drafts with changes not yet copied get copied.
@@ -2178,6 +2199,45 @@ pub(crate) mod tests {
                 message: "SMTP server did not respond".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn a_failed_smtp_check_is_repeated_until_it_passes() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        let run_at = || -> Vec<i64> {
+            let conn = services.pool.get().expect("connection");
+            conn.prepare("SELECT run_at FROM jobs")
+                .expect("query prepares")
+                .query_map([], |row| row.get(0))
+                .expect("query runs")
+                .collect::<Result<_, _>>()
+                .expect("rows read")
+        };
+        test.outbox.lock().expect("outbox lock").refuse_mail = true;
+        queue(services, account, &[Job::CheckConnection]);
+        let before = sync::unix_now();
+
+        drain(services, account).expect("queue drains");
+
+        assert!(matches!(
+            status_of(services, user),
+            Some(AccountStatus::Failed { .. })
+        ));
+        assert_eq!(pending(services), [r#"{"kind":"check_connection"}"#]);
+        assert!(run_at().iter().all(|&at| at >= before + SMTP_RECHECK));
+
+        // Saving the account checks at once, not at the later time.
+        test.outbox.lock().expect("outbox lock").refuse_mail = false;
+        let conn = services.pool.get().expect("connection");
+        enqueue_check(&conn, account).expect("queued");
+        drop(conn);
+        assert_eq!(run_at(), [0]);
+        drain(services, account).expect("queue drains");
+
+        assert_eq!(status_of(services, user), Some(AccountStatus::Connected));
+        assert_eq!(pending(services).first(), None, "nothing left to check");
     }
 
     #[test]

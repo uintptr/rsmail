@@ -232,7 +232,7 @@ where
     let input: AccountInput = json_input(request)?;
     let tx = conn.transaction()?;
     let account = save(&tx, &input)?;
-    jobs::enqueue(&tx, account.id(), &Job::CheckConnection)?;
+    jobs::enqueue_check(&tx, account.id())?;
     jobs::enqueue(&tx, account.id(), &Job::Sync)?;
     tx.commit()?;
     state.workers.account_saved(account.id());

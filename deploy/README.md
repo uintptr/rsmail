@@ -69,7 +69,7 @@ debug logs, add
 ## When mail stops arriving
 
 ```
-docker compose logs -t --since 6h rsmail | grep -E "WARN|ERROR|IMAP|works again"
+docker compose logs -t --since 6h rsmail | grep -E "WARN|ERROR|IMAP|SMTP|works again"
 ```
 
 A line such as this one says what went wrong:
@@ -82,6 +82,12 @@ WARN no answer from the IMAP server account=AccountId(1) purpose=work connection
 another mail app works, the server may limit how many connections an account can have:
 `open` counts those of this rsmail, and every other mail app and rsmail adds its own. A
 line with `works again` marks the end of the trouble.
+
+If `step` is `the TLS handshake`, the server accepted the connection and then said nothing,
+before rsmail told it which account it is for. rsmail tries again on a new connection by
+itself. The line before it in the log says where to look: `what was sent does not reach the
+server` is a problem of the network in between, and `the server received what was sent, and
+says nothing` one of the mail server.
 
 ## Updating
 

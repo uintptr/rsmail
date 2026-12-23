@@ -79,7 +79,7 @@ fn rounded(time: Duration) -> Duration {
 
 /// Whether a read or write ran into its timeout. Unix reports that as `WouldBlock`,
 /// Windows as `TimedOut`.
-fn timed_out(error: &io::Error) -> bool {
+pub fn timed_out(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -359,6 +359,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::VecDeque;
+    use std::sync::OnceLock;
 
     use super::*;
 
@@ -411,6 +412,19 @@ pub(crate) mod tests {
     where
         F: FnOnce(),
     {
+        // While only one subscriber exists, tracing decides whether a line is wanted by
+        // asking the thread that reaches it first, and remembers the answer: a test running
+        // beside this one, without a subscriber, would switch the line off here too. A
+        // second subscriber that is never dropped makes it ask them all.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(io::sink)
+                    .finish(),
+            )
+        });
         let lines = Lines::default();
         let writer = lines.clone();
         let subscriber = tracing_subscriber::fmt()
