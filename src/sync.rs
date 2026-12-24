@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use thiserror::Error;
 
 use crate::db::{AccountId, FolderId, MessageId, Pool};
@@ -16,6 +17,7 @@ use crate::mail::MailError;
 use crate::mailbox::{self, FolderPlan, FolderState, NewAttachment, NewMessage, SyncFolder};
 use crate::mime::{self, Envelope};
 use crate::remote::{Flags, FolderStatus, MailStore, Part, RemoteFolder, Role, Section, Summary};
+use crate::rules::{self, Filed, Incoming};
 
 /// Messages fetched per IMAP command.
 const BATCH: usize = 100;
@@ -63,7 +65,17 @@ pub enum SyncError {
     /// No database connection was available.
     #[error("database pool: {0}")]
     Pool(#[from] r2d2::Error),
+    /// The mail rules could not be run on new mail.
+    #[error("mail rules: {0:#}")]
+    Rules(anyhow::Error),
 }
+
+/// Carried from one pass over an account to the next: messages that arrived in All Mail
+/// (Gmail) before the inbox showed them, because they came after the pass had looked there.
+/// The next pass finds them stored already, and would otherwise take them for mail the user
+/// moved back to the inbox, which the rules leave alone.
+#[derive(Debug, Default)]
+pub struct EarlyMail(HashSet<MessageId>);
 
 /// Order in the sidebar: the special folders first, in a fixed order.
 fn display_rank(role: Option<Role>) -> u8 {
@@ -318,19 +330,76 @@ pub fn read_message(store: &mut dyn MailStore, uid: u32) -> Result<Option<NewMes
     Ok(Some(build_message(&summary, envelope, contents)))
 }
 
-/// Downloads and stores one batch of new messages of the open folder. A message whose
+/// Where a folder's new messages are stored, and which of them are news.
+struct Intake<'a> {
+    account: AccountId,
+    folder: &'a SyncFolder,
+    /// This is neither the folder's first sync, nor the first since the server gave its
+    /// messages new UIDs: only then are messages above `folder.synced_uid` new mail.
+    settled: bool,
+}
+
+impl Intake<'_> {
+    /// Whether the message `uid` arrived in the folder since the last pass, as opposed to
+    /// older mail that a first sync or a long backfill fills in.
+    fn arrived(&self, uid: u32) -> bool {
+        self.settled && uid > self.folder.synced_uid
+    }
+
+    /// Lets the mail rules file what arrived in the inbox. `unknown` holds the messages
+    /// rsmail had not seen before: one it had is there because the user moved it back, or
+    /// is another copy, and stays. In All Mail, notes the messages for the inbox's next
+    /// sync instead.
+    fn file(
+        &self,
+        conn: &Connection,
+        linked: &[(u32, MessageId, Flags)],
+        unknown: &HashSet<MessageId>,
+        early: &mut EarlyMail,
+    ) -> Result<Filed, SyncError> {
+        let arrived = linked
+            .iter()
+            .filter(|(uid, message, _)| self.arrived(*uid) && unknown.contains(message));
+        match self.folder.role {
+            Some(Role::Inbox) => {
+                let arrivals: Vec<Incoming> = arrived
+                    .map(|&(uid, message, flags)| Incoming {
+                        message,
+                        uid,
+                        seen: flags.contains(Flags::SEEN),
+                    })
+                    .collect();
+                rules::file_arrivals(conn, self.account, self.folder.id, &arrivals)
+                    .map_err(SyncError::Rules)
+            }
+            Some(Role::All) => {
+                early.0.extend(arrived.map(|(_, message, _)| *message));
+                Ok(Filed::default())
+            }
+            _ => Ok(Filed::default()),
+        }
+    }
+}
+
+/// A batch of new messages once stored.
+struct StoredBatch {
+    /// The UID, stored message and flags of each.
+    linked: Vec<(u32, MessageId, Flags)>,
+    /// What the mail rules did with them.
+    filed: Filed,
+}
+
+/// Downloads and stores one batch of new messages of the open folder, and lets the mail
+/// rules file those that just arrived in the inbox, in one transaction. A message whose
 /// Message-ID is already stored for the account is linked, not downloaded again.
-///
-/// # Returns
-///
-/// The UID, stored message and flags of every message now in the folder.
 fn store_batch(
     pool: &Pool,
     store: &mut dyn MailStore,
-    account: AccountId,
-    folder: FolderId,
+    intake: &Intake<'_>,
     uids: &[u32],
-) -> Result<Vec<(u32, MessageId, Flags)>, SyncError> {
+    early: &mut EarlyMail,
+) -> Result<StoredBatch, SyncError> {
+    let (account, folder) = (intake.account, intake.folder.id);
     let summaries = fetch_summaries(store, uids)?;
     let mut known: Vec<(u32, MessageId, i64, Flags)> = Vec::new();
     let mut fresh: Vec<(Summary, Envelope)> = Vec::new();
@@ -372,12 +441,17 @@ fn store_batch(
             inserted.insert(message_id, (id, message.date));
         }
     }
+    let mut unknown: HashSet<MessageId> = linked.iter().map(|(_, message, _)| *message).collect();
     for (uid, message, date, flags) in known {
         mailbox::link(&tx, folder, uid, message, date, flags)?;
         linked.push((uid, message, flags));
+        if early.0.contains(&message) {
+            unknown.insert(message);
+        }
     }
+    let filed = intake.file(&tx, &linked, &unknown, early)?;
     tx.commit()?;
-    Ok(linked)
+    Ok(StoredBatch { linked, filed })
 }
 
 /// A fingerprint of a STATUS answer, compared with the one stored at the last sync.
@@ -488,46 +562,50 @@ fn update_flags(
 /// # Arguments
 ///
 /// * `new` - The UIDs to store, in order
-/// * `renumbered` - Whether this is the folder's first sync, or the first since the server
-///   gave its messages new UIDs
 fn store_new(
     pool: &Pool,
     store: &mut dyn MailStore,
-    account: AccountId,
-    folder: &SyncFolder,
+    intake: &Intake<'_>,
     new: &[u32],
-    renumbered: bool,
+    early: &mut EarlyMail,
     on_event: &mut dyn FnMut(SyncEvent),
 ) -> Result<(), SyncError> {
-    // Only mail that arrived since an earlier pass is news; the first sync is not.
+    let (account, folder) = (intake.account, intake.folder);
     let inbox = folder.role == Some(Role::Inbox);
-    let announce = inbox && folder.synced_uid > 0 && !renumbered;
     // For the log: what became of the inbox's new mail.
-    let (mut news, mut already_read) = (0_usize, 0_usize);
+    let (mut news, mut already_read, mut filed) = (0_usize, 0_usize, 0_usize);
     for batch in new.chunks(BATCH) {
-        let linked = store_batch(pool, store, account, folder.id, batch)?;
+        let stored = store_batch(pool, store, intake, batch, early)?;
         mailbox::recount(&*pool.get()?, folder.id)?;
         on_event(SyncEvent::FolderChanged(folder.id));
-        let (read, arrived): (Vec<_>, Vec<_>) = linked
+        filed = filed.saturating_add(stored.filed.count);
+        let (read, arrived): (Vec<_>, Vec<_>) = stored
+            .linked
             .into_iter()
-            .filter(|(uid, _, _)| announce && *uid > folder.synced_uid)
+            .filter(|(uid, _, _)| inbox && intake.arrived(*uid))
             .partition(|(_, _, flags)| flags.contains(Flags::SEEN));
         already_read = already_read.saturating_add(read.len());
+        let arrived: Vec<MessageId> = arrived
+            .into_iter()
+            .map(|(_, message, _)| message)
+            .filter(|message| !stored.filed.quiet.contains(message))
+            .collect();
         news = news.saturating_add(arrived.len());
         if !arrived.is_empty() {
-            let arrived = arrived.into_iter().map(|(_, message, _)| message).collect();
             on_event(SyncEvent::NewMail(folder.id, arrived));
         }
     }
     if inbox && !new.is_empty() {
-        if announce {
+        if intake.settled {
             // Already read on arrival (e.g. sent from this address to itself, by some
-            // servers) is not news; older mail filled in by a long backfill neither.
+            // servers) is not news; older mail filled in by a long backfill neither, nor
+            // what a rule files without notifying.
             tracing::info!(
                 ?account,
                 stored = new.len(),
                 news,
                 already_read,
+                filed,
                 "new messages in the inbox"
             );
         } else {
@@ -552,6 +630,7 @@ fn sync_folder(
     account: AccountId,
     folder: &SyncFolder,
     now: i64,
+    early: &mut EarlyMail,
     on_event: &mut dyn FnMut(SyncEvent),
 ) -> Result<bool, SyncError> {
     // STATUS is one cheap round trip; an unchanged answer means nothing to do.
@@ -605,7 +684,12 @@ fn sync_folder(
     new.sort_unstable_by(|a, b| b.cmp(a));
     let backlog = new.len() > PASS_LIMIT;
     new.truncate(PASS_LIMIT);
-    store_new(pool, store, account, folder, &new, renumbered, on_event)?;
+    let intake = Intake {
+        account,
+        folder,
+        settled: folder.synced_uid > 0 && !renumbered,
+    };
+    store_new(pool, store, &intake, &new, early, on_event)?;
     if !new.is_empty() {
         // Told batch by batch already.
         changed = false;
@@ -642,6 +726,7 @@ fn sync_account_at<F>(
     store: &mut dyn MailStore,
     account: AccountId,
     now: i64,
+    early: &mut EarlyMail,
     mut on_event: F,
 ) -> Result<bool, SyncError>
 where
@@ -658,7 +743,11 @@ where
     };
     let mut backlog = false;
     for folder in &folders {
-        backlog |= sync_folder(pool, store, account, folder, now, &mut on_event)?;
+        backlog |= sync_folder(pool, store, account, folder, now, early, &mut on_event)?;
+        if folder.role == Some(Role::Inbox) {
+            // What the last pass found early is in the inbox by now, or was not headed there.
+            early.0.clear();
+        }
     }
     Ok(backlog)
 }
@@ -671,6 +760,7 @@ where
 /// * `pool` - Database connections; none is held during network round trips
 /// * `store` - The logged-in server session
 /// * `account` - The account being synced
+/// * `early` - What the account's last pass left, and what this one leaves for the next
 /// * `on_event` - Told about changed folders and new mail as the pass goes
 ///
 /// # Returns
@@ -684,12 +774,13 @@ pub fn sync_account<F>(
     pool: &Pool,
     store: &mut dyn MailStore,
     account: AccountId,
+    early: &mut EarlyMail,
     on_event: F,
 ) -> Result<bool, SyncError>
 where
     F: FnMut(SyncEvent),
 {
-    sync_account_at(pool, store, account, unix_now(), on_event)
+    sync_account_at(pool, store, account, unix_now(), early, on_event)
 }
 
 #[cfg(test)]
@@ -697,6 +788,7 @@ mod tests {
     use super::*;
     use crate::db::test_pool;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore};
+    use crate::rules::tests::add_rule;
 
     /// Subjects of the messages stored in a folder, by UID.
     fn stored_subjects(pool: &Pool, folder_name: &str) -> Vec<String> {
@@ -755,16 +847,30 @@ mod tests {
     /// The start of the test clock.
     const T0: i64 = 1_800_000_000;
 
+    /// Syncs, given what the last pass left in `early`.
+    fn sync_after(
+        pool: &Pool,
+        store: &mut FakeStore,
+        account: AccountId,
+        now: i64,
+        early: &mut EarlyMail,
+    ) -> (bool, Vec<SyncEvent>) {
+        let mut events = Vec::new();
+        let backlog = sync_account_at(pool, store, account, now, early, |event| {
+            events.push(event);
+        })
+        .expect("sync succeeds");
+        (backlog, events)
+    }
+
     fn sync_at(
         pool: &Pool,
         store: &mut FakeStore,
         account: AccountId,
         now: i64,
     ) -> (bool, Vec<SyncEvent>) {
-        let mut events = Vec::new();
-        let backlog = sync_account_at(pool, store, account, now, |event| events.push(event))
-            .expect("sync succeeds");
-        (backlog, events)
+        let mut early = EarlyMail::default();
+        sync_after(pool, store, account, now, &mut early)
     }
 
     /// Syncs, returning whether a backlog is left and the folders reported as changed.
@@ -1041,17 +1147,147 @@ mod tests {
 
         let (_, second) = sync_at(&pool, &mut store, account, T0 + 60);
 
-        let new_mail = |events: &[SyncEvent]| -> Vec<usize> {
-            events
-                .iter()
-                .filter_map(|event| match event {
-                    SyncEvent::NewMail(_, messages) => Some(messages.len()),
-                    SyncEvent::FolderChanged(_) => None,
-                })
-                .collect()
-        };
-        assert_eq!(new_mail(&first).first(), None);
-        assert_eq!(new_mail(&second), [1]);
+        assert_eq!(announced(&first).first(), None);
+        assert_eq!(announced(&second), [1]);
+    }
+
+    /// How many messages each announcement of new mail named.
+    fn announced(events: &[SyncEvent]) -> Vec<usize> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SyncEvent::NewMail(_, messages) => Some(messages.len()),
+                SyncEvent::FolderChanged(_) => None,
+            })
+            .collect()
+    }
+
+    /// Adds a rule that files mail whose subject contains `text`.
+    fn file_subjects(pool: &Pool, account: AccountId, text: &str, folder: &str, notify: bool) {
+        let form = serde_json::json!({
+            "conditions": [{ "field": "subject", "how": "contains", "text": text }],
+            "notify": notify
+        });
+        add_rule(&pool.get().expect("connection"), account, folder, &form);
+    }
+
+    fn queued_jobs(pool: &Pool) -> Vec<String> {
+        pool.get()
+            .expect("connection")
+            .prepare("SELECT payload FROM jobs ORDER BY id")
+            .expect("query prepares")
+            .query_map([], |row| row.get(0))
+            .expect("query runs")
+            .collect::<Result<_, _>>()
+            .expect("rows read")
+    }
+
+    #[test]
+    fn rules_file_new_mail_before_it_is_announced_and_leave_the_rest() {
+        let pool = test_pool();
+        let account = account(&pool);
+        let mut store = FakeStore::new(vec![
+            inbox(vec![FakeMessage::text(1, "a@x", "Old news", "x")]),
+            FakeFolder::new("News", None),
+        ]);
+        sync(&pool, &mut store, account);
+        file_subjects(&pool, account, "news", "News", false);
+        file_subjects(&pool, account, "alert", "News", true);
+        let mut read = FakeMessage::text(4, "d@x", "News read elsewhere", "x");
+        read.flags = Flags::SEEN;
+        for message in [
+            FakeMessage::text(2, "b@x", "Fresh news", "x"),
+            FakeMessage::text(3, "c@x", "Lunch?", "x"),
+            read,
+            FakeMessage::text(5, "e@x", "Alert", "x"),
+            // A second copy of the same message goes the same way.
+            FakeMessage::text(6, "b@x", "Fresh news", "x"),
+        ] {
+            store.folders[0].deliver(message);
+        }
+
+        let (_, events) = sync_at(&pool, &mut store, account, T0 + 60);
+
+        assert_eq!(stored_subjects(&pool, "INBOX"), ["Old news", "Lunch?"]);
+        assert_eq!(counts(&pool, "INBOX"), (2, 2));
+        assert_eq!(announced(&events), [2], "the lunch and the alert");
+        let jobs = queued_jobs(&pool);
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+    }
+
+    #[test]
+    fn rules_leave_the_first_sync_and_renumbered_folders_alone() {
+        let pool = test_pool();
+        let account = account(&pool);
+        let mut store = FakeStore::new(vec![FakeFolder::new("News", None)]);
+        sync(&pool, &mut store, account);
+        file_subjects(&pool, account, "news", "News", false);
+        store
+            .folders
+            .push(inbox(vec![FakeMessage::text(1, "a@x", "Old news", "x")]));
+
+        sync_at(&pool, &mut store, account, T0 + 60);
+        let first = stored_subjects(&pool, "INBOX");
+        store.folders[1].uid_validity = 2;
+        store.folders[1].messages = vec![FakeMessage::text(9, "b@x", "Other news", "y")];
+        sync_at(&pool, &mut store, account, T0 + 120);
+
+        assert_eq!(first, ["Old news"]);
+        assert_eq!(stored_subjects(&pool, "INBOX"), ["Other news"]);
+        assert_eq!(queued_jobs(&pool).first(), None);
+    }
+
+    #[test]
+    fn mail_the_user_moves_back_to_the_inbox_stays_there() {
+        let pool = test_pool();
+        let account = account(&pool);
+        let mut store = FakeStore::new(vec![
+            inbox(vec![FakeMessage::text(1, "a@x", "Hello", "x")]),
+            FakeFolder {
+                messages: vec![FakeMessage::text(1, "b@x", "Good news", "x")],
+                ..FakeFolder::new("News", None)
+            },
+        ]);
+        sync(&pool, &mut store, account);
+        file_subjects(&pool, account, "news", "News", false);
+
+        // Moved in another app: gone from News, and new in the inbox.
+        store.folders[1].expunge(1);
+        store.folders[0].deliver(FakeMessage::text(2, "b@x", "Good news", "x"));
+        sync_at(&pool, &mut store, account, T0 + 60);
+
+        assert_eq!(stored_subjects(&pool, "INBOX"), ["Hello", "Good news"]);
+        assert_eq!(queued_jobs(&pool).first(), None);
+    }
+
+    #[test]
+    fn mail_seen_in_all_mail_before_the_inbox_is_filed_all_the_same() {
+        let pool = test_pool();
+        let account = account(&pool);
+        let mut store = FakeStore::new(vec![
+            inbox(vec![FakeMessage::text(1, "a@x", "Hello", "x")]),
+            FakeFolder {
+                messages: vec![FakeMessage::text(1, "a@x", "Hello", "x")],
+                ..FakeFolder::new("[Gmail]/All Mail", Some(Role::All))
+            },
+            FakeFolder::new("News", None),
+        ]);
+        let mut early = EarlyMail::default();
+        sync_after(&pool, &mut store, account, T0, &mut early);
+        let after_first_sync = early.0.len();
+        file_subjects(&pool, account, "news", "News", false);
+
+        // It arrives between the pass's look at the inbox and its look at All Mail.
+        store.folders[1].deliver(FakeMessage::text(2, "b@x", "Good news", "x"));
+        sync_after(&pool, &mut store, account, T0 + 60, &mut early);
+        store.folders[0].deliver(FakeMessage::text(2, "b@x", "Good news", "x"));
+        let (_, events) = sync_after(&pool, &mut store, account, T0 + 120, &mut early);
+
+        assert_eq!(after_first_sync, 0, "a first sync is not news");
+        assert_eq!(stored_subjects(&pool, "INBOX"), ["Hello"]);
+        assert_eq!(announced(&events).first(), None);
+        assert_eq!(queued_jobs(&pool).len(), 1);
+        assert_eq!(early.0.len(), 0, "forgotten once the inbox was synced");
     }
 
     #[test]

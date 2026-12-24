@@ -37,6 +37,9 @@ a SQLite database, the attachment cache and an encryption key.
   stay blocked until you ask, or come from senders you trust. Deep quotes collapse.
 - **At home on a phone**: swipe a message to delete it or mark it read, Back goes back
   instead of leaving, and wide newsletters fit the screen.
+- **Mail rules.** File new mail in a folder as it arrives, by sender, recipient or subject,
+  marked read or not, with or without a notification. Make a rule from the message you
+  are reading. rsmail applies them itself, so they work with any IMAP server.
 - **One-click unsubscribe** from mailing lists that offer it, or by the mail they ask for,
   sent for you. rsmail remembers which senders you asked.
 - **The usual mail work:** folders, archive, delete, move (or drag a message onto a

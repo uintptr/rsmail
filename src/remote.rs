@@ -1280,6 +1280,8 @@ pub(crate) mod fake {
         pub writes: usize,
         /// Writes fail, as on a read-only mailbox.
         pub refuse_writes: bool,
+        /// Writes panic, to stand for rsmail being stopped in the middle of one.
+        pub crash_writes: bool,
         pub condstore: bool,
         pub idle: Vec<Change>,
         /// What the server reports as the mailbox's quota.
@@ -1299,6 +1301,7 @@ pub(crate) mod fake {
         /// refused.
         fn writable(&mut self, name: &str) -> Result<usize, MailError> {
             let index = self.find(name)?;
+            assert!(!self.crash_writes, "stopped in the middle of a write");
             if self.refuse_writes {
                 return Err(MailError::FolderUnavailable {
                     folder: name.to_owned(),

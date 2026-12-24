@@ -570,6 +570,388 @@ body {
   --pico-border-color: var(--rs-bad);
 }
 
+/* Mail rules: the form for one, and the list of an account's rules. */
+
+.phone-only {
+  display: none;
+}
+
+#rule-dialog,
+#rules-dialog {
+  --pico-form-element-spacing-vertical: 0.5rem;
+  --pico-form-element-spacing-horizontal: 0.75rem;
+}
+
+#rule-dialog article {
+  width: min(33rem, 100%);
+}
+
+#rule-form,
+#rule-form fieldset {
+  margin-bottom: 0;
+}
+
+#rule-form legend,
+.rule-target > span {
+  font-weight: 600;
+}
+
+/* The part, the comparison, the text and, with more than one condition, a button that
+   removes it. */
+.rule-condition {
+  display: grid;
+  grid-template-columns: 7rem 7.75rem minmax(0, 1fr);
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.several .rule-condition {
+  grid-template-columns: 7rem 7.75rem minmax(0, 1fr) auto;
+}
+
+/* Ids here and below, to outrank the margins Pico gives every field and button. */
+#rule-conditions input,
+#rule-conditions select,
+#rule-conditions button {
+  height: auto;
+  margin: 0;
+}
+
+.rule-condition select {
+  padding-right: 1.9rem;
+  background-position: center right 0.5rem;
+}
+
+.rule-remove {
+  align-self: center;
+}
+
+#rule-conditions:not(.several) .rule-remove {
+  display: none;
+}
+
+/* A label too long for its line must not squeeze the box. */
+#rule-form input[type="checkbox"] {
+  flex: none;
+}
+
+.rule-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0 0 0.75rem -0.5rem;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pico-primary);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.rule-add:hover {
+  color: var(--pico-primary-hover);
+}
+
+.rule-target {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.rule-target > span {
+  flex: none;
+}
+
+.rule-target select {
+  min-width: 0;
+  margin: 0;
+}
+
+/* The error comes last, so the form above it stays where it is. */
+#rule-error {
+  margin: 0.5rem 0 0;
+}
+
+#rule-dialog footer,
+#rules-dialog footer {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  justify-content: flex-end;
+}
+
+#rule-dialog footer button,
+#rules-dialog button,
+#rules-dialog footer p {
+  width: auto;
+  margin: 0;
+}
+
+.rule-manage {
+  display: flex;
+  flex: 1;
+  align-items: center;
+}
+
+.rule-manage[hidden] {
+  display: none;
+}
+
+/* Two ids, as for the account's Delete button. */
+#rule-dialog #rule-delete {
+  --pico-color: var(--rs-bad);
+  --pico-border-color: var(--rs-bad);
+}
+
+#rules-dialog article {
+  width: min(48rem, 100%);
+  max-width: none;
+}
+
+/* The title and New rule on one row, the explanation under them. */
+#rules-dialog header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.25rem 1rem;
+}
+
+#rules-dialog header p {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+#rules-dialog h2 {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#rules-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: auto;
+  margin: 0;
+}
+
+.rule-list {
+  margin: 0;
+  padding: 0;
+}
+
+.rule-list > li {
+  margin: 0;
+  list-style: none;
+}
+
+.rule {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--pico-muted-border-color);
+}
+
+.rule:first-child {
+  padding-top: 0;
+}
+
+.rule:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.rule-order,
+.rule-tools {
+  display: flex;
+  flex: none;
+}
+
+.rule-order button:disabled {
+  opacity: 0.3;
+}
+
+/* The rule itself opens the form too. It looks like text, not like a button. */
+.rule-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0.25rem 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--rs-text);
+  font-size: 0.92rem;
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.rule-text:hover,
+.rule-text:focus {
+  background: transparent;
+  color: var(--rs-text);
+}
+
+.rule-text strong {
+  font-weight: 600;
+}
+
+.rule-outcome,
+.rule.off .rule-text {
+  color: var(--pico-muted-color);
+}
+
+.rule.gone .rule-outcome {
+  color: var(--rs-bad);
+}
+
+/* The word next to the switch has room for the longest, so the switches line up. */
+.rule-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+
+.rule-switch input[role="switch"] {
+  margin: 0;
+}
+
+.rule-word {
+  min-width: 3.2rem;
+  color: var(--pico-muted-color);
+  font-size: 0.82rem;
+  text-align: right;
+}
+
+.rule-none {
+  padding: 2rem 0;
+  text-align: center;
+}
+
+/* One line, always there: what the last change did. */
+#rules-status {
+  flex: 1;
+  min-height: 1.5em;
+  text-align: left;
+}
+
+/* On a phone the form is a sheet from the bottom, and the list fills the screen. */
+@media (max-width: 576px) {
+  .phone-only {
+    display: revert;
+  }
+
+  .icon-button.phone-only {
+    display: inline-flex;
+  }
+
+  #rule-dialog {
+    align-items: flex-end;
+  }
+
+  #rule-dialog article {
+    width: 100%;
+    max-width: none;
+    max-height: 94dvh;
+    margin: 0;
+    padding-bottom: calc(var(--pico-block-spacing-vertical) + env(safe-area-inset-bottom));
+    border-radius: 1rem 1rem 0 0;
+  }
+
+  .rule-condition {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-bottom: 0.75rem;
+  }
+
+  .several .rule-condition {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  }
+
+  .rule-condition input {
+    grid-column: 1 / 3;
+  }
+
+  /* Its text takes one line or two as the count changes: room for two, always. */
+  #rule-form label:has(#rule-apply) {
+    min-height: 3.5rem;
+  }
+
+  .rule-target {
+    display: block;
+  }
+
+  .rule-target select {
+    margin-top: 0.4rem;
+  }
+
+  #rule-dialog footer {
+    flex-wrap: wrap;
+  }
+
+  #rule-dialog footer > button {
+    flex: 1;
+  }
+
+  .rule-manage {
+    flex: 1 0 100%;
+  }
+
+  #rule-dialog #rule-delete {
+    margin-left: auto;
+  }
+
+  #rules-dialog article {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+  }
+
+  #rules-dialog header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0.25rem;
+  }
+
+  #rules-new {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--pico-primary);
+    font-size: 1.15rem;
+  }
+
+  #rules-new > span,
+  #rules-close,
+  .rule-order,
+  .rule-tools,
+  .rule-word {
+    display: none;
+  }
+
+  .empty .rule-hint {
+    display: none;
+  }
+
+  .rule-hint {
+    flex: 1;
+    margin-top: 1rem;
+    font-size: 0.9rem;
+  }
+}
+
 /* Notification settings */
 
 #settings-dialog h3 {
@@ -2297,8 +2679,26 @@ body[data-resizing] iframe {
     padding-inline: 0.5rem;
   }
 
-  .compose-send {
+  .compose-send,
+  .rule-add,
+  #rules-new,
+  #rule-dialog footer button,
+  #rule-form label,
+  #rule-form select,
+  #rule-form input[type="text"] {
     min-height: 2.75rem;
+  }
+
+  #rule-form label:not(.rule-target) {
+    display: flex;
+    align-items: center;
+    margin: 0;
+  }
+
+  /* The switch is small: its label around it takes the tap. */
+  .rule-switch {
+    min-height: 2.75rem;
+    padding-inline: 0.5rem;
   }
 
   input:not([type="checkbox"], [type="radio"]),

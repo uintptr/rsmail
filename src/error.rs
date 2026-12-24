@@ -8,6 +8,7 @@ use thiserror::Error;
 use crate::accounts::AccountError;
 use crate::compose::ComposeError;
 use crate::drafts::DraftError;
+use crate::rules::RuleError;
 use crate::settings::SettingsError;
 
 /// Why a request failed. Every handler returns `Result<Response, AppError>`, and this one
@@ -84,6 +85,17 @@ impl From<DraftError> for AppError {
             ) => Self::BadRequest(error.to_string()),
             DraftError::Compose(error) => Self::Internal(error.into()),
             DraftError::Database(error) => error.into(),
+        }
+    }
+}
+
+impl From<RuleError> for AppError {
+    fn from(error: RuleError) -> Self {
+        match error {
+            RuleError::Invalid(message) => Self::BadRequest(message.to_owned()),
+            RuleError::NotFound => Self::NotFound,
+            RuleError::Database(error) => error.into(),
+            RuleError::Json(error) => Self::Internal(error.into()),
         }
     }
 }

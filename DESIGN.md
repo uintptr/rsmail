@@ -64,7 +64,8 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
   WebSocket upgrade has no body to read.
 - **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
   a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
-  MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, downloads of
+  MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, filing what the mail
+  rules matched (`File`, below), downloads of
   attachments and inline images (`FetchParts`), a message's whole header block
   (`FetchHeaders`), re-reading old messages (`Refresh`), unsubscribing from a list
   (`Unsubscribe`, below), sending (`Send`), copying drafts to the Drafts folder (`SaveDraft`,
@@ -222,10 +223,51 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
     message row. After a move, the destination folder's sync finds the new UID and links
     it to that row by Message-ID, so nothing is downloaded again; a `Purge` job then
     deletes the row only if no folder took it.
+  - A job that finishes such a change (`Move`, `Delete`, `Empty`, `File`) stays in the
+    queue while it runs, unlike other jobs: if rsmail stops in the middle, the next start
+    runs it again. Were it lost, the message would stay missing from its folder here, as
+    a sync only looks for messages newer than those it knows. Running it twice does no
+    harm: UIDs that already moved are gone.
+  - A move whose destination folder has gone meanwhile fails, and the message is put back.
   - If a write fails for any reason (login, password, server), the local change is undone
     (a moved message is put back), the folder's stored STATUS and flag-check time are
     cleared, and a sync is queued: the full flag check that follows puts the local copy
     back in line with the server.
+
+### Mail rules
+
+A rule files new mail in a folder as it arrives (`rules.rs`). rsmail applies the rules
+itself instead of asking the server to (Sieve), so they work with any IMAP server; the
+price is that they only run while rsmail does.
+
+- **A rule** belongs to an account, since folders do. It has one to ten conditions, all of
+  which must match, each comparing the sender, the recipients (To and Cc) or the subject
+  with a text: *contains*, or *is exactly* (for people, one's name or address; for a
+  subject, all of it). Upper and lower case are the same. It moves the message, and can
+  mark it read. It never deletes for good, and never forwards.
+- **The first match wins.** An account's rules (at most 100) are checked in their order,
+  which the user sets.
+- **When.** `store_batch` runs them in the transaction that stores a batch of the inbox's
+  new messages. A match is taken out of the inbox there and then, and a `File` job queued
+  to move it on the server, so it never shows in the inbox. Messages that go to the same
+  folder in the same way share a job (up to 500): one `UID STORE` if they are to be marked
+  read, one `UID MOVE`.
+- **What counts as new.** Messages above `synced_uid` in the inbox: not the first sync,
+  nor the first after the server renumbered the folder. And only messages rsmail had not
+  stored yet, in any folder. That is how a message the user moves back to the inbox, here
+  or in another app, stays there. It also means that a second copy delivered later under
+  the same Message-ID (from a list and to the user directly) stays in the inbox.
+- **Gmail** shows a new message in the inbox and in All Mail. If it arrives after a pass
+  looked at the inbox but before it looked at All Mail, the next pass finds it stored
+  already. The worker keeps such messages in memory from one pass to the next
+  (`EarlyMail`), and the rules still see them.
+- **Notifications.** Filed mail raises none, unless the rule says *Still notify me*. If a
+  move fails, its messages go back to the inbox like any refused move, and are announced
+  then: a rule can fail to file mail, but not hide it. It is not tried again.
+- **A folder that goes.** A rule remembers its folder by name, not by id. When the folder
+  is gone, the rule is paused and says so; if the folder comes back, it works again.
+- **Trash** as a target always marks the mail read, as deleting it does.
+- The log says how many messages were filed (`filed`), never what the rules look for.
 
 ### Data model (SQLite, WAL mode)
 
@@ -249,6 +291,8 @@ messages        (id, account_id, message_id, date, subject, from_name, from_addr
                  list_unsubscribe, one_click,  -- List-Unsubscribe; NULL if stored before
                  headers)        -- the whole header block, once the user asked for it
 unsubscribes    (account_id, sender, asked_at)  -- senders asked to stop, PK (account_id, sender)
+rules           (id, account_id, position, conditions (JSON), folder, folder_label,
+                 mark_read, notify, enabled)   -- folder: its name on the server
 folder_messages (folder_id, uid, message_id, date, flags)     -- PK (folder_id, uid)
 attachments     (message_id, section, filename, mime_type, size, content_id, inline,
                  cache_key, cache_size, used_at,     -- cache_*: the downloaded copy
@@ -494,8 +538,9 @@ Fonts and are chosen in the UI milestone.
   where it was.
 - **Reader.** A one-row toolbar above the message, its labels shown when the reader is
   wide enough: *Reply*, *Reply all*, *Forward*, *Archive* (to the Archive folder, or Gmail's All Mail), *Delete* (to
-  Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*,
-  then on the right *Unsubscribe* (a list's message), the remote images button,
+  Trash; *Delete forever*, with a confirmation, in Trash or without one), *Move to...*, a
+  funnel (*Make a rule from this message*, below; not on the user's own mail), then on the
+  right *Unsubscribe* (a list's message), the remote images button,
   *Mark read*/*Mark unread* and *Star* (`PUT /api/messages/{id}/flags`,
   `POST /api/messages/{id}/move`, `POST /api/messages/{id}/delete`). Keys: `r` reply,
   `a` reply all, `f` forward, `e` archive, `#` or Delete delete, `s` star, `u`
@@ -506,7 +551,7 @@ Fonts and are chosen in the UI milestone.
 - **Fitting the toolbar.** The row never wraps or scrolls. When it would overflow (a
   `ResizeObserver` watches its width), app.js first drops *Unsubscribe*'s label (only
   where a pointer can hover it for the tooltip; on a touch screen it folds instead), then
-  folds actions into a *More* menu one at a time: *Move to...*, *Star*, *Mark read*,
+  folds actions into a *More* menu one at a time: the funnel, *Move to...*, *Star*, *Mark read*,
   *Unsubscribe*, the images button. More lists what is folded, *Move to...* as the same
   select; it is a dropdown under its button, or a sheet from the bottom on a phone. This
   replaced a fixed toolbar that ran off a phone's screen.
@@ -532,6 +577,20 @@ Fonts and are chosen in the UI milestone.
   opened in a new tab (`noopener`, `noreferrer`). A message stored before these fields
   were kept reads them from its kept header block, or opening it queues `FetchHeaders`
   (`unsubscribe_pending`), and `headers_ready` updates the toolbar alone.
+- **Rules** (see *Mail rules* above). The funnel opens a form filled in from the open
+  message: *From contains* its sender's address. Choosing another part of the message
+  swaps in that part's text, unless the user wrote one. If the message was filed
+  somewhere already, that folder is chosen. *Also move the 3 matching messages in the
+  inbox* (ticked for a new rule) applies the rule to what is there; the number comes from
+  `POST /api/accounts/{id}/rules/matches` as the form changes. The account menu's *Rules*
+  lists an account's rules in their order, with arrows, a switch, *Edit* and *Delete*. On
+  a phone the form is a sheet from the bottom, and the list fills the screen with only
+  the switch on each rule: tapping one opens the form, which holds the rest.
+  - `GET`/`POST /api/accounts/{id}/rules`, `PUT`/`DELETE /api/rules/{id}`,
+    `PUT /api/rules/{id}/enabled`, and `POST /api/rules/{id}/shift` (`up` or `down`).
+    Creating or changing one answers the rule and the messages it moved (`moved`).
+  - `GET /api/messages/{id}` lists the folders that hold the message (`folders`): a
+    notification can open one that a rule filed in a folder that is not on screen.
 - **All headers.** A `<>` button under the date in the reader's header (not in the
   toolbar, which runs out of room on a phone) opens a dialog with the message's whole
   header block as the server sent it, with *Copy*. Sync reads the header block but keeps
@@ -777,6 +836,8 @@ starts.
    `--logout-url`).
 7. **Search (built, in testing).** The tantivy index, its indexer thread, the search box,
    and the text inside attachments, read in the background within a daily allowance.
+8. **Mail rules (built, in testing).** Filing new mail in folders as it arrives. rsmail
+   cannot create folders yet: a rule's folder has to exist.
 
 ## Risks
 

@@ -5,6 +5,7 @@
 //! row as it takes it. Jobs survive a restart because they are rows in SQLite.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
@@ -28,7 +29,7 @@ use crate::mime;
 use crate::notify::Notice;
 use crate::remote::{Change, Flags, MailStore, Section, Summary};
 use crate::services::Services;
-use crate::sync::{self, SyncError, SyncEvent};
+use crate::sync::{self, EarlyMail, SyncError, SyncEvent};
 use crate::traced::Purpose;
 use crate::unsubscribe::{self, Method, UnsubscribeMail};
 
@@ -46,9 +47,9 @@ const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
 const GMAIL_IMAP: &str = "imap.gmail.com";
 /// Most messages in one `SetFlags` job.
 const FLAG_BATCH: usize = 500;
-/// Messages per job when a folder is emptied: as with `FLAG_BATCH`, one job's UID list
-/// stays a short IMAP command.
-const EMPTY_BATCH: usize = 500;
+/// Messages per job when a folder is emptied, or when mail rules file mail: as with
+/// `FLAG_BATCH`, one job's UID list stays a short IMAP command.
+const MOVE_BATCH: usize = 500;
 
 /// A message's structure, and sections of it as fetched (`None` where the server sent
 /// nothing).
@@ -113,8 +114,23 @@ pub enum Job {
     Empty {
         /// The folder.
         folder: FolderId,
-        /// The messages, each with its UID in the folder; at most `EMPTY_BATCH` of them.
+        /// The messages, each with its UID in the folder; at most `MOVE_BATCH` of them.
         messages: Vec<(MessageId, u32)>,
+    },
+    /// Move messages that a mail rule matched, already taken out of `folder` locally, to
+    /// the folder `to`.
+    File {
+        /// The folder they are in on the server: the inbox.
+        folder: FolderId,
+        /// The messages, each with its UID there; at most `MOVE_BATCH` of them.
+        messages: Vec<(MessageId, u32)>,
+        /// Where they go.
+        to: FolderId,
+        /// Mark them read on the way.
+        mark_read: bool,
+        /// They are new, and the user was not notified because the rule files them. If they
+        /// cannot be moved they stay in the inbox, and the user is notified then.
+        quiet: bool,
     },
     /// Forget a moved message if no folder picked it up (the sync after a move links it
     /// to its new folder; a message without a Message-ID cannot be matched and was
@@ -122,6 +138,11 @@ pub enum Job {
     Purge {
         /// The message.
         message: MessageId,
+    },
+    /// The same for messages that moved together.
+    PurgeAll {
+        /// The messages.
+        messages: Vec<MessageId>,
     },
     /// Download parts of a message into the cache: a file the user opened, or the images
     /// its HTML shows. A `parts_ready` event reports the outcome.
@@ -169,6 +190,18 @@ pub enum Job {
         /// The message.
         message: MessageId,
     },
+}
+
+impl Job {
+    /// Whether the job finishes a change made here first, taking mail out of a folder that
+    /// still has it on the server. Were the job lost, the message would stay missing here:
+    /// a sync only looks for messages newer than those it knows.
+    fn finishes_a_move(&self) -> bool {
+        matches!(
+            self,
+            Self::Move { .. } | Self::Delete { .. } | Self::Empty { .. } | Self::File { .. }
+        )
+    }
 }
 
 /// Queues `job` for `account`, unless the same job is already waiting. Call
@@ -281,7 +314,7 @@ pub fn enqueue_flags(
 }
 
 /// Queues the deletion for good of the messages an emptied folder held, already taken out
-/// of it locally, in jobs of at most `EMPTY_BATCH` messages each.
+/// of it locally, in jobs of at most `MOVE_BATCH` messages each.
 ///
 /// # Errors
 ///
@@ -292,13 +325,58 @@ pub fn enqueue_empty(
     folder: FolderId,
     messages: &[(MessageId, u32)],
 ) -> anyhow::Result<()> {
-    for batch in messages.chunks(EMPTY_BATCH) {
+    for batch in messages.chunks(MOVE_BATCH) {
         enqueue(
             conn,
             account,
             &Job::Empty {
                 folder,
                 messages: batch.to_vec(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// How a mail rule files messages; see [`Job::File`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Filing {
+    /// The folder they go to.
+    pub to: FolderId,
+    /// Mark them read on the way.
+    pub mark_read: bool,
+    /// The user was not notified of them, and is if they cannot be moved.
+    pub quiet: bool,
+}
+
+/// Queues the move of messages a mail rule matched, already taken out of `folder` locally,
+/// in jobs of at most `MOVE_BATCH` messages each.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn enqueue_filing(
+    conn: &Connection,
+    account: AccountId,
+    folder: FolderId,
+    filing: Filing,
+    messages: &[(MessageId, u32)],
+) -> anyhow::Result<()> {
+    let Filing {
+        to,
+        mark_read,
+        quiet,
+    } = filing;
+    for batch in messages.chunks(MOVE_BATCH) {
+        enqueue(
+            conn,
+            account,
+            &Job::File {
+                folder,
+                messages: batch.to_vec(),
+                to,
+                mark_read,
+                quiet,
             },
         )?;
     }
@@ -466,6 +544,8 @@ struct Worker<'a> {
     /// Whether the user's status bar shows that attachments are being read, so it is told
     /// when reading stops.
     reading_shown: bool,
+    /// What the last sync pass leaves for the next one.
+    early: EarlyMail,
 }
 
 impl<'a> Worker<'a> {
@@ -477,6 +557,7 @@ impl<'a> Worker<'a> {
             imap_failed: false,
             sync_outage: Outage::default(),
             reading_shown: false,
+            early: EarlyMail::default(),
         }
     }
 
@@ -515,6 +596,17 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Tells the owner's tabs that a folder's messages or counts changed.
+    fn publish_change(&self, owner: UserId, folder: FolderId) {
+        self.services.events.publish(
+            owner,
+            &Event::MailboxChanged {
+                account_id: self.account,
+                folder_id: folder,
+            },
+        );
+    }
+
     /// Looks up new messages and tells the owner's tabs and phone about them.
     fn announce(
         &self,
@@ -548,26 +640,25 @@ impl<'a> Worker<'a> {
     }
 
     /// Runs one sync pass on `store`, telling the owner's tabs as folders change.
-    fn pass(&self, store: &mut dyn MailStore, owner: UserId) -> Result<bool, SyncError> {
-        sync::sync_account(
+    fn pass(&mut self, store: &mut dyn MailStore, owner: UserId) -> Result<bool, SyncError> {
+        // Out of `self` for the pass, since the closure below borrows all of `self`.
+        let mut early = mem::take(&mut self.early);
+        let outcome = sync::sync_account(
             &self.services.pool,
             store,
             self.account,
+            &mut early,
             |event| match event {
-                SyncEvent::FolderChanged(folder) => self.services.events.publish(
-                    owner,
-                    &Event::MailboxChanged {
-                        account_id: self.account,
-                        folder_id: folder,
-                    },
-                ),
+                SyncEvent::FolderChanged(folder) => self.publish_change(owner, folder),
                 SyncEvent::NewMail(folder, messages) => {
                     if let Err(error) = self.announce(owner, folder, &messages) {
                         tracing::warn!(account = ?self.account, "cannot announce new mail: {error:#}");
                     }
                 }
             },
-        )
+        );
+        self.early = early;
+        outcome
     }
 
     /// Runs one sync pass, on the kept session if there is one.
@@ -778,106 +869,90 @@ impl<'a> Worker<'a> {
         written
     }
 
-    /// Moves (`to` is a folder) or deletes (`to` is `None`) a message on the server. The
-    /// message was already taken out of `folder` locally; if the server refuses, it is put
-    /// back. With `mark_read`, a moved message is marked read first, where it still is: the
-    /// move keeps its flags, so it arrives read.
+    /// Moves (`to` is a folder) or deletes for good (`to` is `None`) messages on the server,
+    /// each given with its UID in `folder`, which they were already taken out of locally. If
+    /// the server refuses, they are put back and the folder is checked again. With
+    /// `mark_read`, messages that move are marked read first, where they still are: the move
+    /// keeps their flags, so they arrive read.
     fn relocate(
         &mut self,
-        message: MessageId,
         folder: FolderId,
-        uid: u32,
+        messages: &[(MessageId, u32)],
         to: Option<FolderId>,
         mark_read: bool,
     ) -> anyhow::Result<()> {
         let (from, target) = {
             let conn = self.services.pool.get()?;
-            let target = match to {
-                Some(to) => mailbox::folder_name(&conn, to)?,
-                None => None,
-            };
-            (mailbox::folder_name(&conn, folder)?, target)
+            let from = mailbox::folder_name(&conn, folder)?;
+            // `transpose` turns an `Option<Result<..>>` inside out, for the `?`. A target
+            // that is gone stays apart from no target at all, which deletes for good.
+            let target = to.map(|to| mailbox::folder_name(&conn, to)).transpose()?;
+            (from, target)
         };
         let Some(from) = from else {
-            // The folder is gone, and the message with it.
+            // The folder is gone, and its messages with it.
             return Ok(());
         };
-        let written = self
-            .on_server(|store| match &target {
-                Some(target) => {
+        let uids: Vec<u32> = messages.iter().map(|(_, uid)| *uid).collect();
+        let written = match target {
+            Some(None) => Err(anyhow::anyhow!("the folder to move to is gone")),
+            Some(Some(target)) => self
+                .on_server(|store| {
                     if mark_read {
-                        store.set_flags(&from, &[uid], Flags::SEEN, true)?;
+                        store.set_flags(&from, &uids, Flags::SEEN, true)?;
                     }
-                    store.move_messages(&from, &[uid], target)
-                }
-                None => store.delete_messages(&from, &[uid]),
-            })
-            .map(|_| ());
+                    store.move_messages(&from, &uids, &target)
+                })
+                .map(|_| ()),
+            None => self
+                .on_server(|store| store.delete_messages(&from, &uids))
+                .map(|_| ()),
+        };
         let conn = self.services.pool.get()?;
+        let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
         match written {
             Err(error) => {
-                // Whatever stopped it (login, password, server), the message is still there.
-                mailbox::relink(&conn, folder, uid, message)?;
+                // Whatever stopped it (login, password, server), the messages are still there.
+                mailbox::relink(&conn, folder, messages)?;
                 if let Some(owner) = accounts::owner(&conn, self.account)? {
-                    self.services.events.publish(
-                        owner,
-                        &Event::MailboxChanged {
-                            account_id: self.account,
-                            folder_id: folder,
-                        },
-                    );
+                    self.publish_change(owner, folder);
                 }
                 drop(conn);
                 self.resync(&[folder])?;
                 Err(error)
             }
             Ok(()) if to.is_some() => {
-                // The sync finds the message in its new folder and links it; the purge
-                // after it forgets the message if it found nothing to link.
+                // The sync finds the messages in their new folder and links them; the purge
+                // after it forgets those it found nothing to link for.
                 enqueue(&conn, self.account, &Job::Sync)?;
-                enqueue(&conn, self.account, &Job::Purge { message })
+                let purge = match ids.as_slice() {
+                    [message] => Job::Purge { message: *message },
+                    _ => Job::PurgeAll { messages: ids },
+                };
+                enqueue(&conn, self.account, &purge)
             }
-            Ok(()) => Ok(mailbox::delete_orphans(&conn, &[message])?),
+            Ok(()) => Ok(mailbox::delete_orphans(&conn, &ids)?),
         }
     }
 
-    /// Deletes for good, on the server, a batch of the messages an emptied folder held:
-    /// only their UIDs, so mail that arrived since stays. If the server refuses, they are
-    /// put back and the folder is checked again.
-    fn delete_emptied(
+    /// Moves messages a mail rule matched on the server. New mail the user was not told
+    /// about, since the rule takes it out of the inbox, is announced after all if it stays
+    /// there.
+    fn file(
         &mut self,
         folder: FolderId,
         messages: &[(MessageId, u32)],
+        filing: Filing,
     ) -> anyhow::Result<()> {
-        let Some(name) = mailbox::folder_name(&*self.services.pool.get()?, folder)? else {
-            // The folder is gone, and its messages with it.
-            return Ok(());
-        };
-        let uids: Vec<u32> = messages.iter().map(|(_, uid)| *uid).collect();
-        let written = self
-            .on_server(|store| store.delete_messages(&name, &uids))
-            .map(|_| ());
-        let conn = self.services.pool.get()?;
-        let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
-        let Err(error) = written else {
-            return Ok(mailbox::delete_orphans(&conn, &ids)?);
-        };
-        // Whatever stopped it (login, password, server), the messages are still there.
-        for (id, uid) in messages {
-            mailbox::relink(&conn, folder, *uid, *id)?;
+        let filed = self.relocate(folder, messages, Some(filing.to), filing.mark_read);
+        if filed.is_err() && filing.quiet {
+            let owner = accounts::owner(&*self.services.pool.get()?, self.account)?;
+            if let Some(owner) = owner {
+                let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
+                self.announce(owner, folder, &ids)?;
+            }
         }
-        if let Some(owner) = accounts::owner(&conn, self.account)? {
-            self.services.events.publish(
-                owner,
-                &Event::MailboxChanged {
-                    account_id: self.account,
-                    folder_id: folder,
-                },
-            );
-        }
-        drop(conn);
-        self.resync(&[folder])?;
-        Err(error)
+        filed
     }
 
     /// Fetches sections of the message at `place`, with its structure, which gives each
@@ -1501,6 +1576,27 @@ impl<'a> Worker<'a> {
         enqueue(&*self.services.pool.get()?, self.account, &Job::Sync)
     }
 
+    /// Forgets moved messages that no folder picked up.
+    fn purge(&self, messages: &[MessageId]) -> anyhow::Result<()> {
+        Ok(mailbox::delete_orphans(
+            &*self.services.pool.get()?,
+            messages,
+        )?)
+    }
+
+    /// Runs a job that was just taken off the queue. One that finishes a move goes back on
+    /// it until it is done: if rsmail stops in the middle, the next start runs it again,
+    /// which does no harm to messages that did move.
+    fn run_taken(&mut self, job: Job) -> anyhow::Result<()> {
+        if !job.finishes_a_move() {
+            return self.run_job(job);
+        }
+        enqueue(&*self.services.pool.get()?, self.account, &job)?;
+        let outcome = self.run_job(job.clone());
+        cancel(&*self.services.pool.get()?, self.account, &job)?;
+        outcome
+    }
+
     fn run_job(&mut self, job: Job) -> anyhow::Result<()> {
         match job {
             Job::CheckConnection => {
@@ -1518,17 +1614,29 @@ impl<'a> Worker<'a> {
                 uid,
                 to,
                 mark_read,
-            } => self.relocate(message, folder, uid, Some(to), mark_read),
+            } => self.relocate(folder, &[(message, uid)], Some(to), mark_read),
             Job::Delete {
                 message,
                 folder,
                 uid,
-            } => self.relocate(message, folder, uid, None, false),
-            Job::Empty { folder, messages } => self.delete_emptied(folder, &messages),
-            Job::Purge { message } => Ok(mailbox::delete_orphans(
-                &*self.services.pool.get()?,
-                &[message],
-            )?),
+            } => self.relocate(folder, &[(message, uid)], None, false),
+            Job::Empty { folder, messages } => self.relocate(folder, &messages, None, false),
+            Job::File {
+                folder,
+                messages,
+                to,
+                mark_read,
+                quiet,
+            } => {
+                let filing = Filing {
+                    to,
+                    mark_read,
+                    quiet,
+                };
+                self.file(folder, &messages, filing)
+            }
+            Job::Purge { message } => self.purge(&[message]),
+            Job::PurgeAll { messages } => self.purge(&messages),
             Job::FetchParts { message, sections } => self.fetch_parts(message, &sections),
             Job::FetchHeaders { message } => self.fetch_headers(message),
             Job::Refresh { message } => self.refresh(message),
@@ -1560,7 +1668,7 @@ impl<'a> Worker<'a> {
             ran = ran.saturating_add(1);
             match serde_json::from_str(&payload) {
                 Ok(job) => {
-                    if let Err(error) = self.run_job(job) {
+                    if let Err(error) = self.run_taken(job) {
                         tracing::error!(?account, job = %payload, "job failed: {error:#}");
                     }
                 }
@@ -1973,6 +2081,7 @@ impl Workers {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::panic::{self, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use secrecy::{ExposeSecret, SecretBox};
@@ -1989,6 +2098,7 @@ pub(crate) mod tests {
     use crate::notify::Notifier;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
     use crate::remote::{Flags, Quota, Role};
+    use crate::rules::tests::add_rule;
     use crate::search::SearchIndex;
     use crate::traced::tests::logged;
 
@@ -2824,6 +2934,156 @@ pub(crate) mod tests {
 
         assert_eq!((links(services, inbox), links(services, archive)), (1, 0));
         assert_eq!(test.server.lock().expect("server lock").writes, 0);
+    }
+
+    #[test]
+    fn a_move_to_a_folder_that_is_gone_keeps_the_message() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+
+        relocate_locally(services, user, inbox, |message, uid| Job::Move {
+            message,
+            folder: inbox,
+            uid,
+            to: archive,
+            mark_read: false,
+        });
+        // A sync that ran first dropped the folder, which another app deleted.
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .execute("DELETE FROM folders WHERE id = ?1", [archive])
+            .expect("folder dropped");
+        drain(services, account).expect("drained");
+
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(server.folders[0].messages.len(), 1, "never deleted");
+        assert_eq!(server.writes, 0);
+        assert_eq!(links(services, inbox), 1, "back where it was");
+    }
+
+    #[test]
+    fn a_move_cut_short_by_a_restart_runs_again() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = synced_with_archive(&test);
+        let job = Job::Move {
+            message: first_message(services),
+            folder: inbox,
+            uid: 1,
+            to: archive,
+            mark_read: false,
+        };
+        let payload = serde_json::to_string(&job).expect("serializes");
+        test.server.lock().expect("server lock").crash_writes = true;
+
+        relocate_locally(services, user, inbox, |_, _| job);
+        // A panic in the middle of the move stands for rsmail being stopped there.
+        let crashed = panic::catch_unwind(AssertUnwindSafe(|| drain(services, account)));
+        let after_crash = pending(services);
+        test.server.clear_poison();
+        test.server.lock().expect("server lock").crash_writes = false;
+        drain(services, account).expect("moved");
+
+        assert!(crashed.is_err());
+        assert!(after_crash.contains(&payload), "still to do");
+        assert_eq!((links(services, inbox), links(services, archive)), (0, 1));
+        assert_eq!(pending(services).first(), None, "and done once");
+    }
+
+    /// Syncs an account with a rule that files "Digest" mail in the archive, then delivers
+    /// two such messages and syncs again, which queues their move.
+    fn digests_arrive(
+        test: &TestServices,
+        form: &Value,
+    ) -> (UserId, AccountId, FolderId, FolderId) {
+        let (user, account, inbox, archive) = synced_with_archive(test);
+        let services = &test.services;
+        let mut form = form.clone();
+        form["conditions"] = json!([{ "field": "subject", "how": "contains", "text": "digest" }]);
+        add_rule(
+            &services.pool.get().expect("connection"),
+            account,
+            "Archive",
+            &form,
+        );
+        {
+            let mut server = test.server.lock().expect("server lock");
+            for uid in [2, 3] {
+                let id = format!("{uid}@x");
+                server.folders[0].deliver(FakeMessage::text(uid, &id, "Weekly digest", "x"));
+            }
+        }
+        queue(services, account, &[Job::Sync]);
+        (user, account, inbox, archive)
+    }
+
+    #[test]
+    fn mail_a_rule_matches_moves_on_the_server_in_one_go_and_quietly() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = digests_arrive(&test, &json!({ "mark_read": true }));
+        let tab = services.events.subscribe(user);
+
+        drain(services, account).expect("filed");
+
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(server.folders[0].messages.len(), 1);
+        assert_eq!(server.folders[1].messages.len(), 2);
+        assert!(
+            server.folders[1]
+                .messages
+                .iter()
+                .all(|message| message.flags.contains(Flags::SEEN))
+        );
+        assert_eq!(server.writes, 2, "one to mark both read, one to move both");
+        assert_eq!((links(services, inbox), links(services, archive)), (1, 2));
+        assert!(
+            !received(&tab)
+                .iter()
+                .any(|event| event.contains("new_mail"))
+        );
+        assert_eq!(test.notices.try_iter().count(), 0);
+        assert_eq!(pending(services).first(), None);
+    }
+
+    #[test]
+    fn a_rule_that_notifies_announces_its_mail_once() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account, inbox, _) = digests_arrive(&test, &json!({ "notify": true }));
+        test.server.lock().expect("server lock").refuse_writes = true;
+
+        drain(services, account).expect("drained");
+
+        assert_eq!(links(services, inbox), 3, "refused, so back in the inbox");
+        assert_eq!(test.notices.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn mail_a_rule_could_not_move_shows_in_the_inbox_and_is_announced() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account, inbox, archive) = digests_arrive(&test, &json!({}));
+        test.server.lock().expect("server lock").refuse_writes = true;
+        let tab = services.events.subscribe(user);
+
+        drain(services, account).expect("drained");
+
+        assert_eq!((links(services, inbox), links(services, archive)), (3, 0));
+        let announced = received(&tab)
+            .iter()
+            .filter(|event| event.contains("new_mail"))
+            .count();
+        assert_eq!(announced, 1);
+        let notices: Vec<Notice> = test.notices.try_iter().collect();
+        let [Notice::NewMail { arrivals, .. }] = notices.as_slice() else {
+            panic!("one new-mail notice expected: {notices:?}");
+        };
+        assert_eq!(arrivals.len(), 2);
+        assert_eq!(pending(services).first(), None, "not tried over and over");
     }
 
     #[test]

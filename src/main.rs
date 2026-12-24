@@ -19,6 +19,7 @@ mod mailbox;
 mod mime;
 mod notify;
 mod remote;
+mod rules;
 mod search;
 mod server;
 mod services;

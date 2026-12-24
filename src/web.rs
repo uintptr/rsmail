@@ -21,7 +21,7 @@ use crate::auth;
 use crate::cache;
 use crate::compose;
 use crate::config::Config;
-use crate::db::{AccountId, DraftId, FileId, FolderId, MessageId, UserId};
+use crate::db::{AccountId, DraftId, FileId, FolderId, MessageId, RuleId, UserId};
 use crate::display;
 use crate::drafts::{self, DraftInput, NewDraft};
 use crate::error::AppError;
@@ -30,6 +30,7 @@ use crate::extract;
 use crate::jobs::{self, Job, Workers};
 use crate::mailbox::{self, Found, MessageFlag, MessageRow, MessageView, PageCursor};
 use crate::notify::Notice;
+use crate::rules::{self, Condition, Direction, RuleError, RuleInput, RuleView};
 use crate::search::{self, SearchText};
 use crate::services::Services;
 use crate::settings::{self, Density, Reading, RemoteImages, SettingsInput};
@@ -250,6 +251,15 @@ fn delete_account(
     Ok(Response::empty_204())
 }
 
+/// Fails with a 404 unless `user` has the account `id`.
+fn require_account(conn: &Connection, user: UserId, id: AccountId) -> Result<(), AppError> {
+    if accounts::owns(conn, user, id)? {
+        Ok(())
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
 /// Queues a sync of the account (the refresh button).
 fn request_sync(
     state: &AppState,
@@ -257,9 +267,7 @@ fn request_sync(
     user: UserId,
     id: AccountId,
 ) -> Result<Response, AppError> {
-    if !accounts::owns(conn, user, id)? {
-        return Err(AppError::NotFound);
-    }
+    require_account(conn, user, id)?;
     jobs::enqueue(conn, id, &Job::Sync)?;
     state.workers.wake(id);
     Ok(Response::empty_204().with_status_code(202))
@@ -1208,6 +1216,117 @@ struct Preview {
     html: String,
 }
 
+/// The answer to saving a rule.
+#[derive(Serialize)]
+struct RuleSaved {
+    rule: RuleView,
+    /// The messages it took out of the inbox at once, if that was asked for.
+    moved: Vec<MessageId>,
+}
+
+/// Saves a rule with `save` and, if the form asks for it, applies it to the mail already
+/// in the inbox: at once in the local copy (and in the user's other tabs), then on the
+/// server through the account's worker.
+fn save_rule<F>(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    request: &Request,
+    save: F,
+) -> Result<Response, AppError>
+where
+    F: FnOnce(&Connection, &RuleInput) -> Result<RuleView, RuleError>,
+{
+    let input: RuleInput = json_input(request)?;
+    let tx = conn.transaction()?;
+    let rule = save(&tx, &input)?;
+    let applied = if input.applies_now() {
+        rules::apply(&tx, &rule)?
+    } else {
+        None
+    };
+    tx.commit()?;
+    let moved = applied.map_or_default(|applied| {
+        if !applied.messages.is_empty() {
+            state.workers.wake(rule.account());
+            announce_changes(state, user, rule.account(), &[applied.inbox]);
+        }
+        applied.messages
+    });
+    Ok(Response::json(&RuleSaved { rule, moved }))
+}
+
+/// Conditions to try on the inbox.
+#[derive(Deserialize)]
+struct MatchesInput {
+    conditions: Vec<Condition>,
+}
+
+/// The answer to trying them.
+#[derive(Serialize)]
+struct MatchesView {
+    /// How many messages of the inbox match.
+    count: usize,
+}
+
+/// Switches a rule on or off.
+#[derive(Deserialize)]
+struct EnabledInput {
+    enabled: bool,
+}
+
+/// Moves a rule up or down the order.
+#[derive(Deserialize)]
+struct ShiftInput {
+    direction: Direction,
+}
+
+/// Mail rules, and whatever [`settings_api`] answers.
+fn rule_api(
+    state: &AppState,
+    conn: &mut Connection,
+    user: UserId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    router!(request,
+        (GET) (/api/accounts/{id: AccountId}/rules) => {
+            require_account(conn, user, id)?;
+            Ok(Response::json(&rules::list(conn, id)?))
+        },
+        (POST) (/api/accounts/{id: AccountId}/rules) => {
+            require_account(conn, user, id)?;
+            save_rule(state, conn, user, request, |tx, input| rules::create(tx, user, id, input))
+                .map(|response| response.with_status_code(201))
+        },
+        (POST) (/api/accounts/{id: AccountId}/rules/matches) => {
+            require_account(conn, user, id)?;
+            let input: MatchesInput = json_input(request)?;
+            let count = rules::count_matches(conn, id, &input.conditions)?;
+            Ok(Response::json(&MatchesView { count }))
+        },
+        (PUT) (/api/rules/{id: RuleId}) => {
+            save_rule(state, conn, user, request, |tx, input| rules::update(tx, user, id, input))
+        },
+        (DELETE) (/api/rules/{id: RuleId}) => {
+            rules::delete(conn, user, id)?;
+            Ok(Response::empty_204())
+        },
+        (PUT) (/api/rules/{id: RuleId}/enabled) => {
+            let input: EnabledInput = json_input(request)?;
+            rules::set_enabled(conn, user, id, input.enabled)?;
+            Ok(Response::empty_204())
+        },
+        (POST) (/api/rules/{id: RuleId}/shift) => {
+            let input: ShiftInput = json_input(request)?;
+            let tx = conn.transaction()?;
+            let rules = rules::shift(&tx, user, id, input.direction)?;
+            tx.commit()?;
+            Ok(Response::json(&rules))
+        },
+        _ => settings_api(state, conn, user, request)
+    )
+}
+
 /// Switches the connection to a WebSocket that carries the user's live updates.
 fn live(state: &AppState, user: UserId, request: &Request) -> Result<Response, AppError> {
     let (response, upgraded) = websocket::start::<&'static str>(request, None)
@@ -1251,7 +1370,7 @@ fn settings_api(
     )
 }
 
-/// Writing mail, and whatever [`settings_api`] answers.
+/// Writing mail, and whatever [`rule_api`] answers.
 fn draft_api(
     state: &AppState,
     conn: &mut Connection,
@@ -1294,7 +1413,7 @@ fn draft_api(
         (GET) (/api/contacts) => {
             Ok(Response::json(&drafts::contacts(conn, user)?))
         },
-        _ => settings_api(state, conn, user, request)
+        _ => rule_api(state, conn, user, request)
     )
 }
 
@@ -1448,7 +1567,7 @@ mod tests {
     use crate::jobs::tests::services;
     use crate::remote::Role;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore};
-    use crate::sync;
+    use crate::sync::{self, EarlyMail};
 
     const PROXY: &str = "10.0.0.2:40000";
     const ORIGIN: &str = "https://mail.example.com";
@@ -1667,7 +1786,8 @@ mod tests {
             messages: vec![message],
             ..FakeFolder::new("INBOX", Some(Role::Inbox))
         }]);
-        sync::sync_account(pool, &mut store, account, |_| {}).expect("synced");
+        sync::sync_account(pool, &mut store, account, &mut EarlyMail::default(), |_| {})
+            .expect("synced");
         account
     }
 
@@ -2037,6 +2157,174 @@ mod tests {
             None,
             "nothing to mark when already read"
         );
+    }
+
+    /// Adds a folder named "News" to `account` and returns its id.
+    fn news_folder(state: &AppState, account: AccountId) -> i64 {
+        state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row(
+                "INSERT INTO folders (account_id, name, display_name, depth, position) \
+                 VALUES (?1, 'News', 'News', 0, 9) RETURNING id",
+                [account],
+                |row| row.get(0),
+            )
+            .expect("folder")
+    }
+
+    #[test]
+    fn rules_are_managed_over_the_api() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let news = news_folder(&state, account);
+        let list = format!("/api/accounts/{}/rules", i64::from(account));
+        let form = |text: &str| {
+            json!({
+                "conditions": [{ "field": "subject", "how": "contains", "text": text }],
+                "folder_id": news, "mark_read": true
+            })
+        };
+
+        let created = send(&state, "POST", &list, Some(form("digest")));
+        let status = created.status_code;
+        let created = json_body(created);
+        let first = format!("/api/rules/{}", created["rule"]["id"]);
+        let second = json_body(send(&state, "POST", &list, Some(form("offers"))));
+        let second = &second["rule"]["id"];
+        let changed = json_body(send(&state, "PUT", &first, Some(form("weekly"))));
+        let off = send(
+            &state,
+            "PUT",
+            &format!("{first}/enabled"),
+            Some(json!({ "enabled": false })),
+        );
+        let shifted = json_body(send(
+            &state,
+            "POST",
+            &format!("/api/rules/{second}/shift"),
+            Some(json!({ "direction": "up" })),
+        ));
+        let deleted = send(&state, "DELETE", &format!("/api/rules/{second}"), None);
+        let left = json_body(send(&state, "GET", &list, None));
+
+        assert_eq!(status, 201);
+        assert_eq!(created["moved"], json!([]));
+        assert_eq!(changed["rule"]["conditions"][0]["text"], "weekly");
+        assert_eq!(off.status_code, 204);
+        assert_eq!(&shifted[0]["id"], second);
+        assert_eq!(shifted[1]["enabled"], false);
+        assert_eq!(deleted.status_code, 204);
+        assert_eq!(left.as_array().map(Vec::len), Some(1));
+        assert_eq!(left[0]["folder"], "News");
+        assert_eq!(left[0]["folder_id"], news);
+        assert_eq!(queued_jobs(&state).first(), None, "no mail was moved");
+    }
+
+    #[test]
+    fn a_new_rule_can_move_the_mail_already_in_the_inbox() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let news = news_folder(&state, account);
+        let message = only_message(&state);
+        let tab = state.services.events.subscribe(
+            state
+                .services
+                .pool
+                .get()
+                .expect("connection")
+                .query_row("SELECT id FROM users", [], |row| row.get(0))
+                .expect("user"),
+        );
+        let conditions = json!([{ "field": "from", "how": "is", "text": "ann@example.com" }]);
+        let list = format!("/api/accounts/{}/rules", i64::from(account));
+
+        let found = json_body(send(
+            &state,
+            "POST",
+            &format!("{list}/matches"),
+            Some(json!({ "conditions": conditions })),
+        ));
+        let refused = send(
+            &state,
+            "POST",
+            &list,
+            Some(json!({ "conditions": [], "folder_id": news, "apply": true })),
+        );
+        let kept = json_body(send(
+            &state,
+            "GET",
+            &format!("/api/messages/{message}"),
+            None,
+        ));
+        let created = json_body(send(
+            &state,
+            "POST",
+            &list,
+            Some(json!({ "conditions": conditions, "folder_id": news, "apply": true })),
+        ));
+
+        assert_eq!(found["count"], 1);
+        assert_eq!(refused.status_code, 400);
+        assert_eq!(json_body(refused)["error"], "Add a condition.");
+        assert_eq!(
+            kept["folders"].as_array().map(Vec::len),
+            Some(1),
+            "a refused rule moves nothing"
+        );
+        assert_eq!(created["moved"], json!([message]));
+        let jobs = queued_jobs(&state);
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert!(jobs[0].contains(r#""kind":"file""#), "{jobs:?}");
+        wait_for_event(&tab, &["mailbox_changed"]);
+    }
+
+    #[test]
+    fn other_users_rules_are_not_found() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let news = news_folder(&state, account);
+        let list = format!("/api/accounts/{}/rules", i64::from(account));
+        let conditions = json!([{ "field": "from", "how": "is", "text": "ann@example.com" }]);
+        let form = json!({ "conditions": conditions, "folder_id": news, "apply": true });
+        let mine = json!({ "conditions": conditions, "folder_id": news });
+        let created = json_body(send(&state, "POST", &list, Some(mine)));
+        let rule = format!("/api/rules/{}", created["rule"]["id"]);
+
+        let refused = [
+            send_as(&state, "eve", "GET", &list, None),
+            send_as(&state, "eve", "POST", &list, Some(form.clone())),
+            send_as(
+                &state,
+                "eve",
+                "POST",
+                &format!("{list}/matches"),
+                Some(json!({ "conditions": conditions })),
+            ),
+            send_as(&state, "eve", "PUT", &rule, Some(form)),
+            send_as(
+                &state,
+                "eve",
+                "PUT",
+                &format!("{rule}/enabled"),
+                Some(json!({ "enabled": false })),
+            ),
+            send_as(
+                &state,
+                "eve",
+                "POST",
+                &format!("{rule}/shift"),
+                Some(json!({ "direction": "up" })),
+            ),
+            send_as(&state, "eve", "DELETE", &rule, None),
+        ];
+        let rules = json_body(send(&state, "GET", &list, None));
+
+        assert!(refused.iter().all(|response| response.status_code == 404));
+        assert_eq!(rules, json!([created["rule"]]));
+        assert_eq!(queued_jobs(&state).first(), None);
     }
 
     #[test]

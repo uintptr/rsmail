@@ -273,6 +273,7 @@ function renderSwitcher() {
   dom.accountsEnd.before(...items);
   dom.accountsEnd.hidden = items.length === 0;
   dom.editItem.hidden = active === null;
+  dom.rulesItem.hidden = active === null;
 }
 
 function renderEmptyState() {
@@ -1096,10 +1097,14 @@ function listedMessages() {
   return state.search ? [...state.search.top, ...state.search.messages] : state.messages;
 }
 
-// The folder a listed message is acted on in (moved from, deleted from): a search result's
-// own folder, or the open folder.
+// The folder a message is acted on in (moved from, deleted from): a search result's own
+// folder, or the open folder. The open message may be in neither: a notification can open
+// one that a rule filed elsewhere.
 function folderOf(id) {
-  return listedMessages().find((message) => message.id === id)?.folder_id ?? state.folderId;
+  const listed = listedMessages().find((message) => message.id === id);
+  const holders = state.message?.id === id ? state.message.folders : [];
+  if (listed || holders.length === 0 || holders.includes(state.folderId)) return listed?.folder_id ?? state.folderId;
+  return holders[0];
 }
 
 function markSelected() {
@@ -1296,7 +1301,7 @@ function moreButton() {
 // What folds into More when the reader is too narrow, least used first. Before anything
 // folds, Unsubscribe drops its label, where a pointer can hover it for the tooltip; on a
 // touch screen it folds first instead, so it always shows what it does.
-const FOLD_ORDER = ['.move-select', '.star-toggle', '.seen-toggle', '.unsubscribe-tool', '.images-tool'];
+const FOLD_ORDER = ['.rule-tool', '.move-select', '.star-toggle', '.seen-toggle', '.unsubscribe-tool', '.images-tool'];
 const canHover = window.matchMedia('(hover: hover)');
 
 // Fits the toolbar on its one row: drops Unsubscribe's label (see FOLD_ORDER), then folds
@@ -1407,6 +1412,7 @@ function moreItems(toolbar) {
     });
     items.push(element('label', { class: 'menu-select' }, icon('folder'), copy));
   }
+  if (folded('.rule-tool')) items.push({ action: 'make-rule', icon: 'rule', label: 'Make a rule from this message' });
   if (folded('.seen-toggle')) {
     items.push({
       action: 'toggle-seen', icon: message.seen ? 'mail-open' : 'mail', label: message.seen ? 'Mark unread' : 'Mark read',
@@ -1500,8 +1506,8 @@ async function refreshListFields(id) {
     return;
   }
   if (state.message?.id !== id) return;
-  const { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at } = message;
-  Object.assign(state.message, { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at });
+  const { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at, folders } = message;
+  Object.assign(state.message, { unsubscribe, unsubscribe_pending: pending, unsubscribed_at: at, folders });
   renderToolbar();
 }
 
@@ -1659,6 +1665,11 @@ function moveActions() {
       if (select.value) relocate(Number(select.value));
     });
     actions.push(select);
+  }
+  // Not for the user's own mail: rules look at what arrives.
+  const holder = state.folders.find((folder) => folder.id === from);
+  if (!['drafts', 'sent'].includes(holder?.role)) {
+    actions.push(toolButton('make-rule', 'rule', 'Rule', 'Make a rule from this message', 'rule-tool'));
   }
   return actions;
 }
@@ -2692,6 +2703,382 @@ async function deleteAccount() {
 
 // Browser notifications. The server says when mail arrives; each open tab shows it only
 // while rsmail is not in front, and a shared tag stops several tabs from stacking up.
+
+// Mail rules: which folder new mail goes to as it arrives. They belong to an account, as
+// folders do. The funnel in the reader's toolbar makes one from the open message; the
+// account menu's Rules lists them.
+
+const RULE_FIELDS = { from: 'From', to: 'To or Cc', subject: 'Subject' };
+const RULE_COMPARISONS = { contains: 'contains', is: 'is exactly' };
+const MAX_RULE_CONDITIONS = 10;
+const MATCH_COUNT_DELAY_MS = 300;
+
+// The rules listed in the open dialog, in the order they are checked.
+let rules = [];
+// The rule being written: the account, the rule it changes (null for a new one), and the
+// message it is made from, if any.
+let ruleDraft = null;
+let matchTimer = null;
+// Counts the lookups of matching mail: only the latest one's answer is shown.
+let matchLookup = 0;
+
+// What a condition on `field` looks for by default, taken from the message the rule is made
+// from: the sender's address, the list or person it was sent to, or the subject.
+function suggestedText(field) {
+  const message = ruleDraft?.message;
+  if (!message) return '';
+  if (field === 'from') return message.from_addr || message.from_name;
+  if (field === 'subject') return message.subject;
+  const addresses = message.to.match(/[^\s<>,"]+@[^\s<>,"]+/g) ?? [];
+  const own = accountEmail(message).toLowerCase();
+  return addresses.find((address) => address.toLowerCase() !== own) ?? addresses[0] ?? '';
+}
+
+function optionList(choices, selected) {
+  return Object.entries(choices).map(([value, label]) => {
+    const option = element('option', { value }, label);
+    option.selected = value === selected;
+    return option;
+  });
+}
+
+// One condition of the form. Choosing another part of the message swaps the text for that
+// part's, unless the user wrote it.
+function conditionRow({ field, how, text }) {
+  const fieldSelect = element('select', { 'aria-label': 'Part of the message' }, ...optionList(RULE_FIELDS, field));
+  const howSelect = element('select', { 'aria-label': 'How it is compared' }, ...optionList(RULE_COMPARISONS, how));
+  const input = element('input', {
+    type: 'text', required: '', maxlength: '200', autocomplete: 'off', autocapitalize: 'none',
+    spellcheck: 'false', 'aria-label': 'Text to look for',
+  });
+  input.value = text;
+  const remove = element('button', {
+    type: 'button', class: 'icon-button rule-remove', title: 'Remove this condition', 'aria-label': 'Remove this condition',
+  }, icon('x'));
+  const row = element('div', { class: 'rule-condition' }, fieldSelect, howSelect, input, remove);
+  let shown = field;
+  fieldSelect.addEventListener('change', () => {
+    if (input.value === suggestedText(shown)) input.value = suggestedText(fieldSelect.value);
+    shown = fieldSelect.value;
+  });
+  remove.addEventListener('click', () => {
+    row.remove();
+    renderConditionCount();
+    countMatches();
+  });
+  return row;
+}
+
+// One condition cannot be removed, and only so many can be added.
+function renderConditionCount() {
+  const rows = dom.ruleConditions.children;
+  dom.ruleConditions.classList.toggle('several', rows.length > 1);
+  dom.ruleAdd.disabled = rows.length >= MAX_RULE_CONDITIONS;
+  dom.ruleWhen.textContent = rows.length > 1
+    ? 'When a message matches all of these' : 'When a message arrives and';
+}
+
+function addCondition() {
+  const row = conditionRow({ field: 'subject', how: 'contains', text: '' });
+  dom.ruleConditions.append(row);
+  renderConditionCount();
+  row.querySelector('input').focus();
+}
+
+function ruleConditions() {
+  return [...dom.ruleConditions.children].map((row) => {
+    const [field, how] = row.querySelectorAll('select');
+    return { field: field.value, how: how.value, text: row.querySelector('input').value.trim() };
+  });
+}
+
+// `count` is null while it is not known.
+function renderMatches(count) {
+  let text = 'Also move the matching messages in the inbox';
+  if (count !== null) {
+    text = count === 1 ? 'Also move the matching message in the inbox'
+      : `Also move the ${count.toLocaleString()} matching messages in the inbox`;
+  }
+  dom.ruleApply.textContent = text;
+}
+
+// Counts the messages in the inbox that match the form, soon: each change restarts the wait.
+function countMatches() {
+  clearTimeout(matchTimer);
+  matchLookup += 1;
+  const lookup = matchLookup;
+  const conditions = ruleConditions();
+  if (conditions.some(({ text }) => !text)) {
+    renderMatches(null);
+    return;
+  }
+  matchTimer = setTimeout(async () => {
+    let count = null;
+    try {
+      ({ count } = await api('POST', `/api/accounts/${ruleDraft.accountId}/rules/matches`, { conditions }));
+    } catch {
+      // The number is only a help: saving the rule says what is wrong.
+    }
+    if (lookup === matchLookup) renderMatches(count);
+  }, MATCH_COUNT_DELAY_MS);
+}
+
+// Folders a rule can file mail in: not the inbox it takes it from, nor the user's own mail.
+function ruleTargets() {
+  return state.folders.filter((folder) => !['inbox', 'drafts', 'sent'].includes(folder.role));
+}
+
+// Mail put in Trash is always marked read, as mail the user deletes is.
+function renderRuleTarget() {
+  const { folder_id: folder, mark_read: markRead } = dom.ruleForm.elements;
+  const trash = folder.value !== '' && Number(folder.value) === folderWithRole('trash')?.id;
+  if (trash && !markRead.disabled) markRead.dataset.chosen = String(markRead.checked);
+  if (!trash && markRead.disabled) markRead.checked = markRead.dataset.chosen === 'true';
+  if (trash) markRead.checked = true;
+  markRead.disabled = trash;
+}
+
+function showRuleError(text) {
+  dom.ruleError.textContent = text;
+  dom.ruleError.hidden = !text;
+}
+
+// On a phone, which has no room for them in the list: the rule's place in the order, with
+// buttons to change it.
+function renderRulePlace() {
+  const index = rules.findIndex((rule) => rule.id === ruleDraft?.rule?.id);
+  dom.ruleManage.hidden = index < 0;
+  dom.rulePlace.textContent = `${index + 1} of ${rules.length}`;
+  dom.ruleUp.disabled = index <= 0;
+  dom.ruleDown.disabled = index === rules.length - 1;
+}
+
+// Opens the form for `rule`, or for a new one, made from `message` when given.
+function openRuleDialog({ rule = null, message = null } = {}) {
+  ruleDraft = { accountId: state.activeId, rule, message };
+  dom.ruleForm.reset();
+  showRuleError('');
+  const fields = dom.ruleForm.elements;
+  const conditions = rule?.conditions ?? [{ field: 'from', how: 'contains', text: suggestedText('from') }];
+  dom.ruleConditions.replaceChildren(...conditions.map(conditionRow));
+  renderConditionCount();
+  // A message the user already filed somewhere says where its kind goes.
+  const targets = ruleTargets();
+  const wanted = rule ? rule.folder_id : message && folderOf(message.id);
+  const target = targets.find((folder) => folder.id === wanted);
+  fields.folder_id.replaceChildren(element('option', { value: '' }, 'Choose a folder...'),
+    ...targets.map((folder) => element('option', { value: String(folder.id) },
+      `${'\u00a0'.repeat(folder.depth * 3)}${folder.name}`)));
+  fields.folder_id.value = target ? String(target.id) : '';
+  fields.mark_read.disabled = false;
+  fields.mark_read.checked = rule?.mark_read ?? false;
+  fields.notify.checked = rule?.notify ?? false;
+  fields.apply.checked = rule === null;
+  renderRuleTarget();
+  renderRulePlace();
+  renderMatches(null);
+  countMatches();
+  dom.ruleTitle.textContent = rule ? 'Edit rule' : 'New rule';
+  dom.ruleSave.textContent = rule ? 'Save' : 'Create rule';
+  dom.ruleDialog.showModal();
+  // What is left to choose. Not on a touch screen, where it would bring up the keyboard.
+  if (canHover.matches) (suggestedText('from') ? fields.folder_id : dom.ruleConditions.querySelector('input')).focus();
+}
+
+// Takes the messages a rule just moved out of the inbox's list, or out of the results.
+function removeFiled(moved, folderId) {
+  const inbox = folderWithRole('inbox')?.id;
+  for (const id of moved.filter((message) => folderOf(message) === inbox)) {
+    removeFromList(id, moved.length === 1 ? folderId : null);
+  }
+}
+
+async function saveRule(event) {
+  event.preventDefault();
+  const { accountId, rule } = ruleDraft;
+  const fields = dom.ruleForm.elements;
+  const input = {
+    conditions: ruleConditions(),
+    folder_id: Number(fields.folder_id.value),
+    mark_read: fields.mark_read.checked,
+    notify: fields.notify.checked,
+    apply: fields.apply.checked,
+  };
+  showRuleError('');
+  dom.ruleSave.setAttribute('aria-busy', 'true');
+  dom.ruleSave.disabled = true;
+  let saved;
+  try {
+    saved = rule
+      ? await api('PUT', `/api/rules/${rule.id}`, input)
+      : await api('POST', `/api/accounts/${accountId}/rules`, input);
+  } catch (error) {
+    showRuleError(error.message);
+    return;
+  } finally {
+    dom.ruleSave.removeAttribute('aria-busy');
+    dom.ruleSave.disabled = false;
+  }
+  dom.ruleDialog.close();
+  const { moved, rule: { folder, folder_id: folderId } } = saved;
+  let text = rule ? 'Rule saved.' : 'Rule created.';
+  if (moved.length) text += ` ${moved.length.toLocaleString()} ${moved.length === 1 ? 'message' : 'messages'} moved to ${folder}.`;
+  else if (!rule) text += ` New matching mail goes to ${folder}.`;
+  if (state.activeId === accountId) removeFiled(moved, folderId);
+  if (!dom.rulesDialog.open) {
+    showToast(text, { timeout: MARKED_TOAST_MS });
+    return;
+  }
+  // A toast would be behind the open list.
+  dom.rulesStatus.textContent = text;
+  loadRules(accountId).catch((error) => {
+    dom.rulesStatus.textContent = error.message;
+  });
+}
+
+// What a rule does, as a sentence.
+function ruleOutcome(rule) {
+  if (rule.folder_id === null) return `Paused: the folder ${rule.folder} is gone. Edit the rule to choose another.`;
+  return `Move to ${rule.folder}${rule.mark_read ? ', mark read' : ''}, ${rule.notify ? 'still notify' : 'no notification'}`;
+}
+
+function ruleTool(action, iconName, label, disabled = false) {
+  const button = element('button', {
+    type: 'button', class: 'icon-button', 'data-rule-action': action, title: label, 'aria-label': label,
+  }, icon(iconName));
+  button.disabled = disabled;
+  return button;
+}
+
+function ruleRow(rule, index) {
+  const conditions = rule.conditions.flatMap(({ field, how, text }, position) => [
+    position > 0 ? ' and ' : '',
+    element('strong', {}, RULE_FIELDS[field]), ` ${RULE_COMPARISONS[how]} `, element('strong', {}, text),
+  ]);
+  const gone = rule.folder_id === null;
+  const toggle = element('input', { type: 'checkbox', role: 'switch', 'data-rule-action': 'toggle', 'aria-label': 'Use this rule' });
+  toggle.checked = rule.enabled;
+  const word = gone ? 'Paused' : 'On';
+  return element('li', { class: `rule${rule.enabled ? '' : ' off'}${gone ? ' gone' : ''}`, 'data-rule-id': String(rule.id) },
+    element('span', { class: 'rule-order' },
+      ruleTool('up', 'up', 'Move up', index === 0),
+      ruleTool('down', 'down', 'Move down', index === rules.length - 1)),
+    element('button', { type: 'button', class: 'rule-text', 'data-rule-action': 'edit', title: 'Edit rule' },
+      element('span', { class: 'rule-conditions-text' }, ...conditions),
+      element('span', { class: 'rule-outcome' }, ruleOutcome(rule))),
+    element('label', { class: 'rule-switch' },
+      element('span', { class: 'rule-word', 'aria-hidden': 'true' }, rule.enabled ? word : 'Off'), toggle),
+    element('span', { class: 'rule-tools' },
+      ruleTool('edit', 'pen', 'Edit rule'),
+      ruleTool('delete', 'trash', 'Delete rule')));
+}
+
+function renderRules() {
+  dom.ruleList.replaceChildren(...(rules.length ? rules.map(ruleRow)
+    : [element('li', { class: 'rule-none muted' }, 'No rules yet. Add one here, or open a message and choose the funnel.')]));
+  dom.rulesDialog.classList.toggle('empty', rules.length === 0);
+}
+
+async function loadRules(accountId) {
+  rules = await api('GET', `/api/accounts/${accountId}/rules`);
+  renderRules();
+}
+
+async function openRulesDialog() {
+  const account = activeAccount();
+  if (!account) return;
+  dom.rulesTitle.textContent = `Rules for ${account.label}`;
+  dom.rulesStatus.textContent = '';
+  try {
+    await loadRules(account.id);
+  } catch (error) {
+    showToast(`Could not read the rules: ${error.message}`, { failed: true });
+    return;
+  }
+  dom.rulesDialog.showModal();
+}
+
+// Moves a rule up or down the order, keeping the focus on the button that did it.
+async function shiftRule(id, direction) {
+  rules = await api('POST', `/api/rules/${id}/shift`, { direction });
+  renderRules();
+  const tools = dom.ruleList.querySelectorAll(`[data-rule-id="${id}"] .rule-order button`);
+  const pressed = direction === 'up' ? tools[0] : tools[1];
+  // At the end of the list that button is disabled: its neighbour takes over.
+  if (!dom.ruleDialog.open) (pressed.disabled ? [...tools].find((tool) => !tool.disabled) : pressed)?.focus();
+}
+
+async function deleteRule(id) {
+  if (!window.confirm('Delete this rule? The mail it moved stays where it is.')) return;
+  await api('DELETE', `/api/rules/${id}`);
+  dom.ruleDialog.close();
+  dom.rulesStatus.textContent = 'Rule deleted.';
+  await loadRules(state.activeId);
+}
+
+async function toggleRule(id, enabled) {
+  try {
+    await api('PUT', `/api/rules/${id}/enabled`, { enabled });
+    rules.find((rule) => rule.id === id).enabled = enabled;
+  } finally {
+    // Also after a failure: the switch goes back to what the rule is.
+    renderRules();
+    dom.ruleList.querySelector(`[data-rule-id="${id}"] [role="switch"]`)?.focus();
+  }
+}
+
+async function handleRuleClick(event) {
+  const target = event.target.closest('[data-rule-action]');
+  if (!target) return;
+  const id = Number(target.closest('.rule').dataset.ruleId);
+  dom.rulesStatus.textContent = '';
+  try {
+    switch (target.dataset.ruleAction) {
+      case 'up':
+      case 'down': await shiftRule(id, target.dataset.ruleAction); break;
+      case 'edit': openRuleDialog({ rule: rules.find((rule) => rule.id === id) }); break;
+      case 'toggle': await toggleRule(id, target.checked); break;
+      case 'delete': await deleteRule(id); break;
+      default: break;
+    }
+  } catch (error) {
+    dom.rulesStatus.textContent = error.message;
+  }
+}
+
+// The same from the open form, on a phone.
+async function manageRule(action) {
+  try {
+    await action(ruleDraft.rule.id);
+    renderRulePlace();
+  } catch (error) {
+    showRuleError(error.message);
+  }
+}
+
+function setUpRules() {
+  dom.ruleForm.addEventListener('submit', saveRule);
+  dom.ruleForm.elements.folder_id.addEventListener('change', renderRuleTarget);
+  for (const change of ['input', 'change']) dom.ruleConditions.addEventListener(change, countMatches);
+  dom.ruleAdd.addEventListener('click', addCondition);
+  dom.ruleUp.addEventListener('click', () => manageRule((id) => shiftRule(id, 'up')));
+  dom.ruleDown.addEventListener('click', () => manageRule((id) => shiftRule(id, 'down')));
+  document.getElementById('rule-delete').addEventListener('click', () => manageRule(deleteRule));
+  document.getElementById('rule-cancel').addEventListener('click', () => dom.ruleDialog.close());
+  dom.ruleDialog.addEventListener('close', () => {
+    clearTimeout(matchTimer);
+    matchLookup += 1;
+    ruleDraft = null;
+  });
+  dom.ruleList.addEventListener('click', handleRuleClick);
+  document.getElementById('rules-new').addEventListener('click', () => {
+    dom.rulesStatus.textContent = '';
+    openRuleDialog();
+  });
+  for (const id of ['rules-close', 'rules-back']) {
+    document.getElementById(id).addEventListener('click', () => dom.rulesDialog.close());
+  }
+}
 
 function desktopEnabled() {
   return 'Notification' in window
@@ -3870,6 +4257,8 @@ function runAction(name) {
   switch (name) {
     case 'add-account': openAccountDialog(null); break;
     case 'edit-account': openAccountDialog(activeAccount()); break;
+    case 'rules': openRulesDialog(); break;
+    case 'make-rule': if (state.message) openRuleDialog({ message: state.message }); break;
     case 'settings': openSettingsDialog(); break;
     case 'toggle-seen':
       if (state.message) setFlag(state.message.id, 'seen', !state.message.seen);
@@ -4194,6 +4583,7 @@ document.addEventListener('DOMContentLoaded', () => {
     menu: document.getElementById('account-menu'),
     accountsEnd: document.getElementById('accounts-end'),
     editItem: document.getElementById('edit-account-item'),
+    rulesItem: document.getElementById('rules-item'),
     dialog: document.getElementById('account-dialog'),
     dialogTitle: document.getElementById('account-dialog-title'),
     form: document.getElementById('account-form'),
@@ -4223,6 +4613,23 @@ document.addEventListener('DOMContentLoaded', () => {
     unsubscribeTitle: document.getElementById('unsubscribe-dialog-title'),
     unsubscribeText: document.getElementById('unsubscribe-text'),
     unsubscribeConfirm: document.getElementById('unsubscribe-confirm'),
+    ruleDialog: document.getElementById('rule-dialog'),
+    ruleTitle: document.getElementById('rule-dialog-title'),
+    ruleForm: document.getElementById('rule-form'),
+    ruleWhen: document.getElementById('rule-when'),
+    ruleConditions: document.getElementById('rule-conditions'),
+    ruleAdd: document.getElementById('rule-add'),
+    ruleApply: document.getElementById('rule-apply'),
+    ruleError: document.getElementById('rule-error'),
+    ruleManage: document.getElementById('rule-manage'),
+    ruleUp: document.getElementById('rule-up'),
+    ruleDown: document.getElementById('rule-down'),
+    rulePlace: document.getElementById('rule-place'),
+    ruleSave: document.getElementById('rule-save'),
+    rulesDialog: document.getElementById('rules-dialog'),
+    rulesTitle: document.getElementById('rules-dialog-title'),
+    ruleList: document.getElementById('rule-list'),
+    rulesStatus: document.getElementById('rules-status'),
   };
   document.addEventListener('click', handleClick);
   document.addEventListener('dragstart', handleDragStart);
@@ -4275,6 +4682,7 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.unsubscribeDialog.addEventListener('close', () => {
     unsubscribeFor = null;
   });
+  setUpRules();
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', warnBeforeUnload);
   reducedMotion.addEventListener('change', renderSpinner);

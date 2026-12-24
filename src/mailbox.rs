@@ -962,6 +962,9 @@ pub struct MessageView {
     cc: String,
     text_body: Option<String>,
     has_html: bool,
+    /// The folders that hold it, All Mail last. The page acts on it there when it was not
+    /// opened from a list: from the notification of a message a rule filed, say.
+    folders: Vec<FolderId>,
     /// Read in every folder that holds it; flagged in some folder that holds it.
     #[serde(flatten)]
     marks: Marks,
@@ -1042,6 +1045,7 @@ pub fn get_message(
                 cc: row.get(7)?,
                 text_body: row.get(8)?,
                 has_html: row.get(9)?,
+                folders: Vec::new(),
                 marks: Marks {
                     seen: row.get(10)?,
                     flagged: row.get(11)?,
@@ -1056,6 +1060,13 @@ pub fn get_message(
     let Some(mut message) = message else {
         return Ok(None);
     };
+    message.folders = conn
+        .prepare_cached(
+            "SELECT f.id FROM folder_messages fm JOIN folders f ON f.id = fm.folder_id \
+             WHERE fm.message_id = ?1 ORDER BY f.role IS 'all', f.position",
+        )?
+        .query_map([id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
     message.attachments = conn
         .prepare_cached(
             "SELECT section, filename, mime_type, size FROM attachments \
@@ -1307,8 +1318,27 @@ pub fn unlink(
     }))
 }
 
-/// Puts a message back in `folder` under `uid`, after the server refused to move or delete
-/// it. Its flags are unknown here, so the caller should have them checked again.
+/// Takes messages out of `folder` locally, as [`unlink`] does, for mail rules: `messages`
+/// are known to be there, each under its UID.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn take_out(
+    conn: &Connection,
+    folder: FolderId,
+    messages: &[(MessageId, u32)],
+) -> rusqlite::Result<()> {
+    let mut delete =
+        conn.prepare_cached("DELETE FROM folder_messages WHERE folder_id = ?1 AND uid = ?2")?;
+    for (_, uid) in messages {
+        delete.execute(params![folder, uid])?;
+    }
+    recount(conn, folder)
+}
+
+/// Puts messages back in `folder`, each under its UID, after the server refused to move or
+/// delete them. Their flags are unknown here, so the caller should have them checked again.
 ///
 /// # Errors
 ///
@@ -1316,14 +1346,15 @@ pub fn unlink(
 pub fn relink(
     conn: &Connection,
     folder: FolderId,
-    uid: u32,
-    id: MessageId,
+    messages: &[(MessageId, u32)],
 ) -> rusqlite::Result<()> {
-    conn.prepare_cached(
+    let mut insert = conn.prepare_cached(
         "INSERT OR IGNORE INTO folder_messages (folder_id, uid, message_id, date, flags) \
          SELECT ?1, ?2, id, date, 0 FROM messages WHERE id = ?3",
-    )?
-    .execute(params![folder, uid, id])?;
+    )?;
+    for (id, uid) in messages {
+        insert.execute(params![folder, uid, id])?;
+    }
     recount(conn, folder)
 }
 
@@ -1811,7 +1842,7 @@ mod tests {
         let total_after_unlink = total();
         let twice = unlink(&conn, user, message, folder).expect("ran");
         let kept = get_message(&conn, user, message).expect("read").is_some();
-        relink(&conn, folder, 2, message).expect("relinked");
+        relink(&conn, folder, &[(message, 2)]).expect("relinked");
         let total_after_relink = total();
         unlink(&conn, user, message, folder).expect("unlinked again");
         delete_orphans(&conn, &[message]).expect("purged");

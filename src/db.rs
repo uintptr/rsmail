@@ -355,6 +355,26 @@ CREATE TABLE unsubscribes (
     PRIMARY KEY (account_id, sender)
 ) STRICT;
 ",
+    r#"
+-- Rules that file new mail as it arrives in an account's inbox. They are checked in order
+-- of position, and the first that matches is used.
+CREATE TABLE rules (
+    id           INTEGER PRIMARY KEY,
+    account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    -- JSON, [{"field": "from", "how": "contains", "text": "..."}, ...]: all must match.
+    conditions   TEXT NOT NULL,
+    -- Where matching mail goes: the folder's name as the server spells it, and as it was
+    -- shown. Not a foreign key: deleting the folder pauses the rule instead of deleting or
+    -- emptying it, and the rule works again if the folder comes back.
+    folder       TEXT NOT NULL,
+    folder_label TEXT NOT NULL,
+    mark_read    INTEGER NOT NULL,
+    notify       INTEGER NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1
+) STRICT;
+CREATE INDEX rules_by_account ON rules (account_id, position);
+"#,
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
@@ -428,6 +448,10 @@ row_id!(
 row_id!(
     /// Row id of a file attached to a draft.
     FileId
+);
+row_id!(
+    /// Row id of a mail rule.
+    RuleId
 );
 
 /// Per-connection settings. Every pooled connection runs this when it is opened.

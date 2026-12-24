@@ -56,6 +56,9 @@
     <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
     <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></symbol>
+    <symbol id="i-rule" viewBox="0 0 24 24"><path d="M3 5h18l-7 8.5V20l-4-2v-4.5Z"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
   </svg>
 
@@ -78,6 +81,7 @@
               <li class="menu-separator" role="separator" id="accounts-end"></li>
               <li><a href="#" data-action="add-account"><svg class="icon"><use href="#i-plus"/></svg>Add account</a></li>
               <li id="edit-account-item"><a href="#" data-action="edit-account"><svg class="icon"><use href="#i-settings"/></svg>Account settings</a></li>
+              <li id="rules-item"><a href="#" data-action="rules"><svg class="icon"><use href="#i-rule"/></svg>Rules</a></li>
               <li><a href="#" data-action="settings"><svg class="icon"><use href="#i-sliders"/></svg>Settings</a></li>
             </ul>
           </details>
@@ -317,6 +321,57 @@
       <footer>
         <button type="button" class="secondary outline" id="unsubscribe-cancel">Cancel</button>
         <button type="button" id="unsubscribe-confirm">Unsubscribe</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <!-- One rule. It can open over the list of rules, and comes before it here so that Back
+       closes it first (openOverlay in app.js takes the first open dialog). -->
+  <dialog id="rule-dialog" aria-labelledby="rule-dialog-title">
+    <article>
+      <header>
+        <h2 id="rule-dialog-title">New rule</h2>
+      </header>
+      <form id="rule-form">
+        <fieldset>
+          <legend id="rule-when">When a message arrives and</legend>
+          <div id="rule-conditions"></div>
+          <button type="button" class="rule-add" id="rule-add"><svg class="icon"><use href="#i-plus"/></svg>Add a condition</button>
+        </fieldset>
+        <label class="rule-target"><span>Move it to</span>
+          <select name="folder_id" required></select>
+        </label>
+        <label><input type="checkbox" name="mark_read">Mark it as read</label>
+        <label><input type="checkbox" name="notify">Still notify me about it</label>
+        <label><input type="checkbox" name="apply"><span id="rule-apply"></span></label>
+        <p class="form-error" id="rule-error" role="alert" hidden></p>
+      </form>
+      <footer>
+        <div class="rule-manage" id="rule-manage" hidden>
+          <button type="button" class="icon-button phone-only" id="rule-up" title="Check it sooner" aria-label="Check it sooner"><svg class="icon"><use href="#i-up"/></svg></button>
+          <button type="button" class="icon-button phone-only" id="rule-down" title="Check it later" aria-label="Check it later"><svg class="icon"><use href="#i-down"/></svg></button>
+          <span class="muted phone-only" id="rule-place" role="status"></span>
+          <button type="button" class="secondary outline" id="rule-delete">Delete</button>
+        </div>
+        <button type="button" class="secondary" id="rule-cancel">Cancel</button>
+        <button type="submit" form="rule-form" id="rule-save">Create rule</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <dialog id="rules-dialog" aria-labelledby="rules-dialog-title">
+    <article>
+      <header>
+        <button type="button" class="icon-button phone-only" id="rules-back" aria-label="Back"><svg class="icon"><use href="#i-back"/></svg></button>
+        <h2 id="rules-dialog-title">Rules</h2>
+        <button type="button" id="rules-new" aria-label="New rule"><svg class="icon"><use href="#i-plus"/></svg><span>New rule</span></button>
+        <p class="muted">Checked from the top for every new message. The first one that matches is used.</p>
+      </header>
+      <ol class="rule-list" id="rule-list"></ol>
+      <p class="muted phone-only rule-hint">Tap a rule to edit, reorder or delete it.</p>
+      <footer>
+        <p class="muted" id="rules-status" role="status"></p>
+        <button type="button" class="secondary" id="rules-close">Close</button>
       </footer>
     </article>
   </dialog>
