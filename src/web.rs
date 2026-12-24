@@ -29,6 +29,7 @@ use crate::events::{self, Event};
 use crate::extract;
 use crate::jobs::{self, Job, Workers};
 use crate::mailbox::{self, Found, MessageFlag, MessageRow, MessageView, PageCursor};
+use crate::notifications::{self, NotificationsInput};
 use crate::notify::Notice;
 use crate::rules::{self, Condition, Direction, RuleError, RuleInput, RuleView};
 use crate::search::{self, SearchText};
@@ -1335,10 +1336,10 @@ fn live(state: &AppState, user: UserId, request: &Request) -> Result<Response, A
     Ok(response)
 }
 
-/// The user's settings.
+/// The user's settings, and each account's notification settings.
 fn settings_api(
     state: &AppState,
-    conn: &Connection,
+    conn: &mut Connection,
     user: UserId,
     request: &Request,
 ) -> Result<Response, AppError> {
@@ -1349,7 +1350,7 @@ fn settings_api(
         },
         (PUT) (/api/settings) => {
             let input: SettingsInput = json_input(request)?;
-            Ok(Response::json(&settings::save(conn, cipher, user, &input)?))
+            Ok(Response::json(&settings::save(conn, user, &input)?))
         },
         (POST) (/api/settings/trusted-senders) => {
             let input: TrustInput = json_input(request)?;
@@ -1361,9 +1362,22 @@ fn settings_api(
             settings::set_density(conn, user, input.list_density)?;
             Ok(Response::empty_204())
         },
-        (POST) (/api/settings/ntfy-test) => {
+        (GET) (/api/accounts/{id: AccountId}/notifications) => {
+            require_account(conn, user, id)?;
+            Ok(Response::json(&notifications::get(conn, id)?))
+        },
+        (PUT) (/api/accounts/{id: AccountId}/notifications) => {
+            require_account(conn, user, id)?;
+            let input: NotificationsInput = json_input(request)?;
+            let tx = conn.transaction()?;
+            let saved = notifications::save(&tx, cipher, user, id, &input)?;
+            tx.commit()?;
+            Ok(Response::json(&saved))
+        },
+        (POST) (/api/accounts/{id: AccountId}/notifications/test) => {
+            require_account(conn, user, id)?;
             // The push goes out on the notifier thread; the result arrives as a live event.
-            state.services.notifier.send(Notice::Test { user });
+            state.services.notifier.send(Notice::Test { user, account: id });
             Ok(Response::empty_204().with_status_code(202))
         },
         _ => Err(AppError::NotFound)
@@ -2378,33 +2392,46 @@ mod tests {
     }
 
     #[test]
-    fn settings_are_saved_per_user_and_a_test_push_is_queued() {
-        let state = state();
-
-        let saved = send(
-            &state,
-            "PUT",
-            "/api/settings",
+    fn notifications_are_saved_per_account_and_a_test_push_is_queued() {
+        let state = idle_state();
+        let id_of = |response| json_body(response)["id"].as_i64().expect("id");
+        let add = |email: &str| {
+            let form = Some(account_form(email));
+            id_of(send(&state, "POST", "/api/accounts", form))
+        };
+        let (work, home) = (add("work@example.com"), add("home@example.com"));
+        let url = format!("/api/accounts/{work}/notifications");
+        let test_url = format!("{url}/test");
+        let form = |topic: &str| {
             Some(json!({
-                "ntfy_url": "https://ntfy.example.com", "ntfy_topic": "joe-mail",
+                "push": true, "ntfy_url": "https://ntfy.example.com", "ntfy_topic": topic,
                 "ntfy_token": "tk_x", "ntfy_detail": "full"
-            })),
-        );
-        let refused = send(
-            &state,
-            "PUT",
-            "/api/settings",
-            Some(json!({"ntfy_url": "https://ntfy.example.com", "ntfy_topic": "no spaces"})),
-        );
-        let test_push = send(&state, "POST", "/api/settings/ntfy-test", Some(json!({})));
-        let read = json_body(send(&state, "GET", "/api/settings", None));
+            }))
+        };
+
+        let saved = send(&state, "PUT", &url, form("joe-mail"));
+        let refused = send(&state, "PUT", &url, form("no spaces"));
+        let test_push = send(&state, "POST", &test_url, Some(json!({})));
+        let read = json_body(send(&state, "GET", &url, None));
+        let other_url = format!("/api/accounts/{home}/notifications");
+        let other = json_body(send(&state, "GET", &other_url, None));
+        let strangers = [
+            send_as(&state, "eve", "GET", &url, None),
+            send_as(&state, "eve", "PUT", &url, form("eve")),
+            send_as(&state, "eve", "POST", &test_url, Some(json!({}))),
+        ];
 
         assert_eq!(saved.status_code, 200);
         assert_eq!(refused.status_code, 400);
         assert_eq!(test_push.status_code, 202);
         assert_eq!(read["ntfy_topic"], "joe-mail");
-        assert_eq!(read["ntfy_has_token"], true);
+        assert_eq!(
+            (&read["push"], &read["ntfy_has_token"]),
+            (&json!(true), &json!(true))
+        );
         assert!(read.get("ntfy_token").is_none());
+        assert_eq!(other["push"], false, "the other account keeps its own");
+        assert!(strangers.iter().all(|response| response.status_code == 404));
     }
 
     #[test]

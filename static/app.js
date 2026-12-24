@@ -14,7 +14,9 @@ applyTheme();
 darkQuery.addEventListener('change', applyTheme);
 
 const ACTIVE_KEY = 'rsmail-active-account';
-// 'off' when the user turned browser notifications off on this device.
+// Whether this browser shows an account's new mail: 'on' or 'off', under this key and the
+// account's id. The key alone is what older versions kept, for all accounts at once: it
+// still decides for an account without its own.
 const DESKTOP_KEY = 'rsmail-desktop-notifications';
 // Unread counts in the account menu are refetched this long after the last mail change.
 const ACCOUNTS_REFRESH_DELAY_MS = 1500;
@@ -274,6 +276,7 @@ function renderSwitcher() {
   dom.accountsEnd.hidden = items.length === 0;
   dom.editItem.hidden = active === null;
   dom.rulesItem.hidden = active === null;
+  dom.notifyItem.hidden = active === null;
 }
 
 function renderEmptyState() {
@@ -2656,13 +2659,15 @@ function formPayload() {
   };
 }
 
-async function withBusy(button, action) {
+// Runs `action` with its button busy, and shows with `showError` why it failed.
+async function withBusy(button, action, showError = showFormError) {
+  showError('');
   button.setAttribute('aria-busy', 'true');
   button.disabled = true;
   try {
     await action();
   } catch (error) {
-    showFormError(error.message);
+    showError(error.message);
   } finally {
     button.removeAttribute('aria-busy');
     button.disabled = false;
@@ -2696,6 +2701,8 @@ async function deleteAccount() {
   await withBusy(dom.deleteButton, async () => {
     await api('DELETE', `/api/accounts/${account.id}`);
     state.accounts = state.accounts.filter((candidate) => candidate.id !== account.id);
+    // A later account may get the same id.
+    localStorage.removeItem(desktopKey(account.id));
     closeAccountDialog();
     setActive(state.accounts[0]?.id ?? null);
   });
@@ -3080,10 +3087,21 @@ function setUpRules() {
   }
 }
 
-function desktopEnabled() {
+function desktopKey(accountId) {
+  return `${DESKTOP_KEY}-${accountId}`;
+}
+
+// Whether the user wants this browser to show the account's new mail. They do, unless they
+// turned it off.
+function desktopWanted(accountId) {
+  const saved = localStorage.getItem(desktopKey(accountId)) ?? localStorage.getItem(DESKTOP_KEY);
+  return saved !== 'off';
+}
+
+function desktopEnabled(accountId) {
   return 'Notification' in window
     && Notification.permission === 'granted'
-    && localStorage.getItem(DESKTOP_KEY) !== 'off';
+    && desktopWanted(accountId);
 }
 
 function openFromNotification(accountId, messageId) {
@@ -3093,7 +3111,7 @@ function openFromNotification(accountId, messageId) {
 }
 
 function notifyNewMail(event) {
-  if (!desktopEnabled() || event.messages.length === 0) return;
+  if (!desktopEnabled(event.account_id) || event.messages.length === 0) return;
   if (document.visibilityState === 'visible' && document.hasFocus()) return;
   const account = state.accounts.find((candidate) => candidate.id === event.account_id);
   const [first] = event.messages;
@@ -3118,7 +3136,12 @@ function notifyNewMail(event) {
   });
 }
 
-// Notification settings dialog
+// Notifications dialog: the settings of one account, the one that is open. Whether this
+// browser shows its new mail is remembered here (localStorage); pushes to a phone, on the
+// server.
+
+// The account whose notifications the dialog shows.
+let notifyAccountId = null;
 
 function renderDesktopState() {
   let text;
@@ -3140,19 +3163,123 @@ function renderDesktopState() {
   dom.desktopState.textContent = text;
   dom.desktopAllow.hidden = !canAsk;
   dom.desktopToggleLabel.hidden = !canToggle;
-  dom.desktopToggle.checked = localStorage.getItem(DESKTOP_KEY) !== 'off';
+  dom.desktopToggle.checked = desktopWanted(notifyAccountId);
 }
 
 async function allowDesktop() {
   const permission = await Notification.requestPermission();
-  if (permission === 'granted') localStorage.removeItem(DESKTOP_KEY);
+  if (permission === 'granted') localStorage.setItem(desktopKey(notifyAccountId), 'on');
   renderDesktopState();
 }
 
 function toggleDesktop() {
-  if (dom.desktopToggle.checked) localStorage.removeItem(DESKTOP_KEY);
-  else localStorage.setItem(DESKTOP_KEY, 'off');
+  localStorage.setItem(desktopKey(notifyAccountId), dom.desktopToggle.checked ? 'on' : 'off');
 }
+
+// The line under the form says how it went, good or bad: it is always there, so that
+// nothing moves.
+function showNotifyStatus(text) {
+  dom.notifyStatus.textContent = text;
+  dom.notifyStatus.classList.remove('failed');
+}
+
+function showNotifyError(text) {
+  dom.notifyStatus.textContent = text;
+  dom.notifyStatus.classList.toggle('failed', Boolean(text));
+}
+
+// The rest of the push settings can be changed only while pushes are on.
+function renderPushFields() {
+  const on = dom.notifyForm.elements.push.checked;
+  dom.ntfyFields.disabled = !on;
+  dom.ntfyTest.disabled = !on;
+}
+
+function fillNotifications(settings) {
+  const fields = dom.notifyForm.elements;
+  fields.push.checked = settings.push;
+  fields.ntfy_url.value = settings.ntfy_url;
+  fields.ntfy_topic.value = settings.ntfy_topic;
+  fields.ntfy_detail.value = settings.ntfy_detail;
+  fields.ntfy_open.value = settings.ntfy_open;
+  fields.ntfy_token.value = '';
+  fields.ntfy_token.placeholder = settings.ntfy_has_token ? 'Saved (leave blank to keep)' : 'Optional';
+  fields.forget_token.checked = false;
+  fields.forget_token.disabled = !settings.ntfy_has_token;
+  renderPushFields();
+}
+
+async function openNotifyDialog() {
+  const account = activeAccount();
+  if (!account) return;
+  let settings;
+  try {
+    settings = await api('GET', `/api/accounts/${account.id}/notifications`);
+  } catch (error) {
+    showToast(`Could not read the notification settings: ${error.message}`, { failed: true });
+    return;
+  }
+  notifyAccountId = account.id;
+  dom.notifyTitle.textContent = `Notifications for ${account.label}`;
+  showNotifyStatus('');
+  renderDesktopState();
+  fillNotifications(settings);
+  dom.notifyDialog.showModal();
+}
+
+function notificationsPayload() {
+  const fields = dom.notifyForm.elements;
+  const payload = {
+    push: fields.push.checked,
+    ntfy_url: fields.ntfy_url.value,
+    ntfy_topic: fields.ntfy_topic.value,
+    ntfy_detail: fields.ntfy_detail.value,
+    ntfy_open: fields.ntfy_open.value,
+  };
+  // Absent keeps the saved token; empty removes it.
+  if (fields.ntfy_token.value) payload.ntfy_token = fields.ntfy_token.value;
+  else if (fields.forget_token.checked) payload.ntfy_token = '';
+  return payload;
+}
+
+async function saveNotifications() {
+  if (!dom.notifyForm.reportValidity()) throw new Error('Check the highlighted field.');
+  const url = `/api/accounts/${notifyAccountId}/notifications`;
+  fillNotifications(await api('PUT', url, notificationsPayload()));
+}
+
+async function submitNotifications(event) {
+  event.preventDefault();
+  await withBusy(dom.notifySave, async () => {
+    await saveNotifications();
+    dom.notifyDialog.close();
+  }, showNotifyError);
+}
+
+async function sendTestPush() {
+  await withBusy(dom.ntfyTest, async () => {
+    await saveNotifications();
+    showNotifyStatus('Sending a test push...');
+    await api('POST', `/api/accounts/${notifyAccountId}/notifications/test`);
+  }, showNotifyError);
+}
+
+function applyNtfyResult(event) {
+  if (!dom.notifyDialog.open || event.account_id !== notifyAccountId) return;
+  if (event.error) showNotifyError(`Test push failed: ${event.error}`);
+  else showNotifyStatus('Test push sent. It should be on your phone now.');
+}
+
+function setUpNotifications() {
+  dom.notifyForm.addEventListener('submit', submitNotifications);
+  dom.notifyForm.elements.push.addEventListener('change', renderPushFields);
+  dom.ntfyTest.addEventListener('click', sendTestPush);
+  dom.desktopAllow.addEventListener('click', allowDesktop);
+  dom.desktopToggle.addEventListener('change', toggleDesktop);
+  document.getElementById('notify-cancel').addEventListener('click', () => dom.notifyDialog.close());
+}
+
+// Settings dialog: what all accounts share
 
 function showSettingsError(message) {
   dom.settingsError.textContent = message;
@@ -3177,20 +3304,11 @@ function fillSettings(settings) {
   setSelect(fields.quote_levels, settings.quote_levels ?? '');
   setSelect(fields.remote_images, settings.remote_images);
   fields.trusted_senders.value = settings.trusted_senders.join('\n');
-  fields.ntfy_url.value = settings.ntfy_url;
-  fields.ntfy_topic.value = settings.ntfy_topic;
-  fields.ntfy_detail.value = settings.ntfy_detail;
-  fields.ntfy_open.value = settings.ntfy_open;
-  fields.ntfy_token.value = '';
-  fields.ntfy_token.placeholder = settings.ntfy_has_token ? 'Saved (leave blank to keep)' : 'Optional';
-  fields.forget_token.checked = false;
-  dom.forgetTokenLabel.hidden = !settings.ntfy_has_token;
 }
 
 async function openSettingsDialog() {
   showSettingsError('');
   dom.settingsStatus.textContent = '';
-  renderDesktopState();
   dom.settingsForm.reset();
   dom.settingsDialog.showModal();
   try {
@@ -3203,7 +3321,7 @@ async function openSettingsDialog() {
 function settingsPayload() {
   const fields = dom.settingsForm.elements;
   const numberOrNull = (value) => (value === '' || value === 'never' ? null : Number(value));
-  const payload = {
+  return {
     time_format: fields.time_format.value,
     layout: fields.layout.value,
     min_font_px: numberOrNull(fields.min_font_px.value),
@@ -3212,15 +3330,7 @@ function settingsPayload() {
     quote_levels: numberOrNull(fields.quote_levels.value),
     remote_images: fields.remote_images.value,
     trusted_senders: fields.trusted_senders.value.split(/[\s,;]+/).filter(Boolean),
-    ntfy_url: fields.ntfy_url.value,
-    ntfy_topic: fields.ntfy_topic.value,
-    ntfy_detail: fields.ntfy_detail.value,
-    ntfy_open: fields.ntfy_open.value,
   };
-  // Absent keeps the saved token; empty removes it.
-  if (fields.ntfy_token.value) payload.ntfy_token = fields.ntfy_token.value;
-  else if (fields.forget_token.checked) payload.ntfy_token = '';
-  return payload;
 }
 
 async function saveSettings() {
@@ -3267,48 +3377,12 @@ async function loadSettings() {
   }
 }
 
-async function withSettingsBusy(button, action) {
-  showSettingsError('');
-  button.setAttribute('aria-busy', 'true');
-  button.disabled = true;
-  try {
-    await action();
-  } catch (error) {
-    showSettingsError(error.message);
-  } finally {
-    button.removeAttribute('aria-busy');
-    button.disabled = false;
-  }
-}
-
 async function submitSettings(event) {
   event.preventDefault();
-  await withSettingsBusy(dom.settingsSave, async () => {
+  await withBusy(dom.settingsSave, async () => {
     await saveSettings();
     dom.settingsDialog.close();
-  });
-}
-
-async function sendTestPush() {
-  await withSettingsBusy(dom.ntfyTest, async () => {
-    dom.settingsStatus.textContent = '';
-    await saveSettings();
-    if (!dom.settingsForm.elements.ntfy_url.value) {
-      throw new Error('Enter an ntfy server and topic first.');
-    }
-    dom.settingsStatus.textContent = 'Sending a test push...';
-    await api('POST', '/api/settings/ntfy-test');
-  });
-}
-
-function applyNtfyResult(event) {
-  if (!dom.settingsDialog.open) return;
-  if (event.error) {
-    dom.settingsStatus.textContent = '';
-    showSettingsError(`Test push failed: ${event.error}`);
-  } else {
-    dom.settingsStatus.textContent = 'Test push sent. It should be on your phone now.';
-  }
+  }, showSettingsError);
 }
 
 // Live updates over a WebSocket. A dropped connection retries with backoff, and after a
@@ -4259,6 +4333,7 @@ function runAction(name) {
     case 'edit-account': openAccountDialog(activeAccount()); break;
     case 'rules': openRulesDialog(); break;
     case 'make-rule': if (state.message) openRuleDialog({ message: state.message }); break;
+    case 'notifications': openNotifyDialog(); break;
     case 'settings': openSettingsDialog(); break;
     case 'toggle-seen':
       if (state.message) setFlag(state.message.id, 'seen', !state.message.seen);
@@ -4584,6 +4659,7 @@ document.addEventListener('DOMContentLoaded', () => {
     accountsEnd: document.getElementById('accounts-end'),
     editItem: document.getElementById('edit-account-item'),
     rulesItem: document.getElementById('rules-item'),
+    notifyItem: document.getElementById('notify-item'),
     dialog: document.getElementById('account-dialog'),
     dialogTitle: document.getElementById('account-dialog-title'),
     form: document.getElementById('account-form'),
@@ -4596,8 +4672,13 @@ document.addEventListener('DOMContentLoaded', () => {
     settingsError: document.getElementById('settings-error'),
     settingsStatus: document.getElementById('settings-status'),
     settingsSave: document.getElementById('settings-save'),
+    notifyDialog: document.getElementById('notify-dialog'),
+    notifyTitle: document.getElementById('notify-dialog-title'),
+    notifyForm: document.getElementById('notify-form'),
+    notifyStatus: document.getElementById('notify-status'),
+    notifySave: document.getElementById('notify-save'),
+    ntfyFields: document.getElementById('ntfy-fields'),
     ntfyTest: document.getElementById('ntfy-test'),
-    forgetTokenLabel: document.getElementById('forget-token-label'),
     desktopState: document.getElementById('desktop-state'),
     desktopAllow: document.getElementById('desktop-allow'),
     desktopToggle: document.getElementById('desktop-toggle'),
@@ -4667,9 +4748,6 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.form.addEventListener('submit', saveAccount);
   dom.form.elements.email.addEventListener('change', prefillGmail);
   dom.settingsForm.addEventListener('submit', submitSettings);
-  dom.ntfyTest.addEventListener('click', sendTestPush);
-  dom.desktopAllow.addEventListener('click', allowDesktop);
-  dom.desktopToggle.addEventListener('change', toggleDesktop);
   document.getElementById('settings-cancel').addEventListener('click', () => dom.settingsDialog.close());
   document.getElementById('headers-close').addEventListener('click', () => dom.headersDialog.close());
   dom.headersCopy.addEventListener('click', copyHeaders);
@@ -4683,6 +4761,7 @@ document.addEventListener('DOMContentLoaded', () => {
     unsubscribeFor = null;
   });
   setUpRules();
+  setUpNotifications();
   window.addEventListener('pagehide', handlePageHide);
   window.addEventListener('beforeunload', warnBeforeUnload);
   reducedMotion.addEventListener('change', renderSpinner);

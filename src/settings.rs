@@ -1,21 +1,15 @@
-//! Per-user settings, shared by all of a user's accounts: display and reading preferences,
-//! senders whose images always load, and where new-mail pushes go.
+//! Per-user settings, shared by all of a user's accounts: display and reading preferences, and
+//! senders whose images always load. Notifications are set per account (`notifications`).
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::crypto::{CryptoError, SecretCipher};
 use crate::db::UserId;
 
-/// Longest accepted ntfy server URL.
-const MAX_URL_LEN: usize = 512;
-/// Longest accepted ntfy topic (ntfy's own limit).
-const MAX_TOPIC_LEN: usize = 64;
 /// Accepted minimum text sizes, in CSS pixels.
 const FONT_PX: RangeInclusive<u32> = 8..=32;
 /// Longest accepted delay before an open message is marked read, in seconds.
@@ -38,9 +32,6 @@ pub enum SettingsError {
     /// A database error.
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
-    /// The stored token could not be encrypted or decrypted.
-    #[error(transparent)]
-    Crypto(#[from] CryptoError),
 }
 
 /// Defines a setting with a fixed set of choices, stored and sent as text. The first
@@ -81,30 +72,9 @@ macro_rules! choice {
     };
 }
 
-choice! {
-    /// How much a push tells about new mail. Pushes travel through the ntfy server, so a
-    /// user may prefer that it never sees senders or subjects.
-    Detail {
-        /// Sender and subject.
-        Full = "full",
-        /// Only how many messages arrived.
-        Count = "count",
-    }
-}
-
-choice! {
-    /// What tapping a push opens. The mail apps open through their link schemes, so they
-    /// work where they are installed: Apple Mail on iPhone, iPad and Mac, Gmail on phones.
-    TapOpens {
-        /// rsmail, at its public URL.
-        Rsmail = "rsmail",
-        /// Apple Mail: at the message when the push is about one (if its account is set up
-        /// there too), else the app.
-        Mail = "mail",
-        /// The Gmail app.
-        Gmail = "gmail",
-    }
-}
+// `macro_rules!` macros are visible only below their definition in the same file; this makes
+// it importable by path, like a function (`notifications` uses it too).
+pub(crate) use choice;
 
 choice! {
     /// How times are written.
@@ -161,19 +131,9 @@ choice! {
     }
 }
 
-/// The settings as the browser sees them. The ntfy token itself is never sent back.
+/// The settings as the browser sees them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingsView {
-    /// ntfy server, e.g. `https://ntfy.sh`; empty when pushes are off.
-    pub ntfy_url: String,
-    /// ntfy topic.
-    pub ntfy_topic: String,
-    /// Whether an access token is stored.
-    pub ntfy_has_token: bool,
-    /// What a push shows.
-    pub ntfy_detail: Detail,
-    /// What tapping a push opens.
-    pub ntfy_open: TapOpens,
     /// How times are written.
     pub time_format: TimeFormat,
     /// Where the reader sits.
@@ -197,11 +157,6 @@ pub struct SettingsView {
 impl Default for SettingsView {
     fn default() -> Self {
         Self {
-            ntfy_url: String::new(),
-            ntfy_topic: String::new(),
-            ntfy_has_token: false,
-            ntfy_detail: Detail::default(),
-            ntfy_open: TapOpens::default(),
             time_format: TimeFormat::default(),
             layout: Layout::default(),
             list_density: Density::default(),
@@ -225,18 +180,6 @@ fn default_mark_read_delay() -> Option<u32> {
 /// form leaves it as it is.
 #[derive(Debug, Deserialize)]
 pub struct SettingsInput {
-    /// Empty turns pushes off.
-    #[serde(default)]
-    ntfy_url: String,
-    #[serde(default)]
-    ntfy_topic: String,
-    /// Absent keeps the stored token; empty removes it.
-    #[serde(default)]
-    ntfy_token: Option<SecretString>,
-    #[serde(default)]
-    ntfy_detail: Detail,
-    #[serde(default)]
-    ntfy_open: TapOpens,
     #[serde(default)]
     time_format: TimeFormat,
     #[serde(default)]
@@ -265,47 +208,6 @@ pub struct Reading {
     pub quote_levels: Option<u32>,
     /// When remote images load.
     pub remote_images: RemoteImages,
-}
-
-/// Where and how to push one user's notifications.
-#[derive(Debug)]
-pub struct NtfyTarget {
-    /// Server URL without a trailing slash.
-    pub url: String,
-    /// Topic.
-    pub topic: String,
-    /// Access token, sent as a bearer token.
-    pub token: Option<SecretString>,
-    /// What a push shows.
-    pub detail: Detail,
-    /// What tapping a push opens.
-    pub open: TapOpens,
-}
-
-fn token_context(user: UserId) -> [u8; 18] {
-    let mut context = [0; 18];
-    let (label, number) = context.split_at_mut(10);
-    label.copy_from_slice(b"ntfy-token");
-    number.copy_from_slice(&i64::from(user).to_le_bytes());
-    context
-}
-
-/// A topic is a path segment of the ntfy URL, so only ntfy's own characters are allowed.
-fn valid_topic(topic: &str) -> bool {
-    (1..=MAX_TOPIC_LEN).contains(&topic.len())
-        && topic
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-fn valid_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    url.len() <= MAX_URL_LEN
-        && rest.is_some_and(|rest| {
-            !rest.is_empty() && !rest.starts_with('/') && !rest.contains(char::is_whitespace)
-        })
 }
 
 /// Normalizes a trusted sender: an address (`ann@example.com`) or a domain (`example.com`,
@@ -374,25 +276,19 @@ fn trusted_senders(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Stri
 pub fn get(conn: &Connection, user: UserId) -> rusqlite::Result<SettingsView> {
     let stored = conn
         .prepare_cached(
-            "SELECT ntfy_url, ntfy_topic, ntfy_token_enc IS NOT NULL, ntfy_detail, \
-             time_format, layout, min_font_px, mark_read_delay, body_format, remote_images, \
-             quote_levels, ntfy_open, list_density FROM user_settings WHERE user_id = ?1",
+            "SELECT time_format, layout, list_density, min_font_px, mark_read_delay, \
+             body_format, remote_images, quote_levels FROM user_settings WHERE user_id = ?1",
         )?
         .query_row([user], |row| {
             Ok(SettingsView {
-                ntfy_url: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                ntfy_topic: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                ntfy_has_token: row.get(2)?,
-                ntfy_detail: Detail::parse(&row.get::<_, String>(3)?),
-                ntfy_open: TapOpens::parse(&row.get::<_, String>(11)?),
-                time_format: TimeFormat::parse(&row.get::<_, String>(4)?),
-                layout: Layout::parse(&row.get::<_, String>(5)?),
-                list_density: Density::parse(&row.get::<_, String>(12)?),
-                min_font_px: row.get(6)?,
-                mark_read_delay: row.get(7)?,
-                body_format: BodyFormat::parse(&row.get::<_, String>(8)?),
-                remote_images: RemoteImages::parse(&row.get::<_, String>(9)?),
-                quote_levels: row.get(10)?,
+                time_format: TimeFormat::parse(&row.get::<_, String>(0)?),
+                layout: Layout::parse(&row.get::<_, String>(1)?),
+                list_density: Density::parse(&row.get::<_, String>(2)?),
+                min_font_px: row.get(3)?,
+                mark_read_delay: row.get(4)?,
+                body_format: BodyFormat::parse(&row.get::<_, String>(5)?),
+                remote_images: RemoteImages::parse(&row.get::<_, String>(6)?),
+                quote_levels: row.get(7)?,
                 trusted_senders: Vec::new(),
             })
         })
@@ -493,29 +389,12 @@ pub fn set_density(conn: &Connection, user: UserId, density: Density) -> rusqlit
 ///
 /// # Errors
 ///
-/// Returns `SettingsError::Invalid` for a bad URL, topic, number or trusted sender, and
-/// database or encryption
-/// failures.
+/// Returns `SettingsError::Invalid` for a bad number or trusted sender, and database errors.
 pub fn save(
     conn: &Connection,
-    cipher: &SecretCipher,
     user: UserId,
     input: &SettingsInput,
 ) -> Result<SettingsView, SettingsError> {
-    let url = input.ntfy_url.trim().trim_end_matches('/');
-    let topic = input.ntfy_topic.trim();
-    if !url.is_empty() {
-        if !valid_url(url) {
-            return Err(SettingsError::Invalid(
-                "The ntfy server must be an http:// or https:// address.",
-            ));
-        }
-        if !valid_topic(topic) {
-            return Err(SettingsError::Invalid(
-                "The topic may only use letters, digits, - and _ (at most 64).",
-            ));
-        }
-    }
     check_range(
         input.min_font_px,
         FONT_PX,
@@ -532,22 +411,14 @@ pub fn save(
         "Keep at most 20 quote levels visible.",
     )?;
     let trusted = trusted_list(&input.trusted_senders)?;
-    let (url, topic) = if url.is_empty() {
-        (None, None)
-    } else {
-        (Some(url), Some(topic))
-    };
     // `unchecked_transaction` works on a shared `&Connection`; it is safe here because
     // nothing else uses this connection meanwhile.
     let tx = conn.unchecked_transaction()?;
     tx.prepare_cached(
-        "INSERT INTO user_settings (user_id, ntfy_url, ntfy_topic, ntfy_detail, time_format, \
-         layout, min_font_px, mark_read_delay, body_format, remote_images, quote_levels, \
-         ntfy_open) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+        "INSERT INTO user_settings (user_id, time_format, layout, min_font_px, \
+         mark_read_delay, body_format, remote_images, quote_levels) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT (user_id) DO UPDATE SET \
-         ntfy_url = excluded.ntfy_url, ntfy_topic = excluded.ntfy_topic, \
-         ntfy_detail = excluded.ntfy_detail, ntfy_open = excluded.ntfy_open, \
          time_format = excluded.time_format, \
          layout = excluded.layout, min_font_px = excluded.min_font_px, \
          mark_read_delay = excluded.mark_read_delay, body_format = excluded.body_format, \
@@ -555,9 +426,6 @@ pub fn save(
     )?
     .execute(params![
         user,
-        url,
-        topic,
-        input.ntfy_detail.as_str(),
         input.time_format.as_str(),
         input.layout.as_str(),
         input.min_font_px,
@@ -565,7 +433,6 @@ pub fn save(
         input.body_format.as_str(),
         input.remote_images.as_str(),
         input.quote_levels,
-        input.ntfy_open.as_str(),
     ])?;
     tx.prepare_cached("DELETE FROM trusted_senders WHERE user_id = ?1")?
         .execute([user])?;
@@ -573,70 +440,12 @@ pub fn save(
         tx.prepare_cached("INSERT INTO trusted_senders (user_id, pattern) VALUES (?1, ?2)")?
             .execute(params![user, pattern])?;
     }
-    if let Some(token) = &input.ntfy_token {
-        let token = token.expose_secret().trim();
-        let sealed = if token.is_empty() {
-            None
-        } else {
-            Some(cipher.encrypt(token.as_bytes(), &token_context(user))?)
-        };
-        tx.prepare_cached("UPDATE user_settings SET ntfy_token_enc = ?2 WHERE user_id = ?1")?
-            .execute(params![user, sealed])?;
-    }
     tx.commit()?;
     Ok(get(conn, user)?)
 }
 
-/// Where to push a user's notifications.
-///
-/// # Returns
-///
-/// `None` when the user has not set up ntfy.
-///
-/// # Errors
-///
-/// Returns database errors, and `SettingsError::Crypto` if the token no longer decrypts.
-pub fn ntfy_target(
-    conn: &Connection,
-    cipher: &SecretCipher,
-    user: UserId,
-) -> Result<Option<NtfyTarget>, SettingsError> {
-    let stored = conn
-        .prepare_cached(
-            "SELECT ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail, ntfy_open \
-             FROM user_settings \
-             WHERE user_id = ?1 AND ntfy_url IS NOT NULL AND ntfy_topic IS NOT NULL",
-        )?
-        .query_row([user], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<Vec<u8>>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
-        .optional()?;
-    let Some((url, topic, sealed, detail, open)) = stored else {
-        return Ok(None);
-    };
-    let token = sealed
-        .map(|sealed| cipher.decrypt(&sealed, &token_context(user)))
-        // `transpose` turns `Option<Result<T, E>>` into `Result<Option<T>, E>`, so `?`
-        // can apply.
-        .transpose()?;
-    Ok(Some(NtfyTarget {
-        url,
-        topic,
-        token,
-        detail: Detail::parse(&detail),
-        open: TapOpens::parse(&open),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
-    use secrecy::SecretBox;
     use serde_json::json;
 
     use super::*;
@@ -656,90 +465,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_without_revealing_the_token() {
-        let pool = test_pool();
-        let conn = pool.get().expect("connection");
-        let cipher = SecretCipher::new(&SecretBox::new(Box::new([3; 32])));
-        let joe = user(&conn, "joe");
-
-        assert_eq!(get(&conn, joe).expect("read"), SettingsView::default());
-        let saved = save(
-            &conn,
-            &cipher,
-            joe,
-            &input(json!({
-                "ntfy_url": " https://ntfy.example.com/ ", "ntfy_topic": "mail_joe",
-                "ntfy_token": "tk_secret", "ntfy_detail": "count"
-            })),
-        )
-        .expect("saved");
-        let kept = save(
-            &conn,
-            &cipher,
-            joe,
-            &input(json!({
-                "ntfy_url": "https://ntfy.example.com", "ntfy_topic": "mail_joe",
-                "ntfy_detail": "count", "ntfy_open": "mail"
-            })),
-        )
-        .expect("saved again");
-        let target = ntfy_target(&conn, &cipher, joe)
-            .expect("read")
-            .expect("set up");
-
-        assert_eq!(saved.ntfy_url, "https://ntfy.example.com");
-        assert!(saved.ntfy_has_token && kept.ntfy_has_token);
-        assert!(!serde_json::to_string(&kept).expect("json").contains("tk_"));
-        assert_eq!(target.detail, Detail::Count);
-        assert_eq!(saved.ntfy_open, TapOpens::Rsmail);
-        assert_eq!(
-            (kept.ntfy_open, target.open),
-            (TapOpens::Mail, TapOpens::Mail)
-        );
-        assert_eq!(
-            target.token.as_ref().map(ExposeSecret::expose_secret),
-            Some("tk_secret")
-        );
-    }
-
-    #[test]
-    fn an_empty_url_turns_pushes_off_and_bad_values_are_refused() {
-        let pool = test_pool();
-        let conn = pool.get().expect("connection");
-        let cipher = SecretCipher::new(&SecretBox::new(Box::new([3; 32])));
-        let joe = user(&conn, "joe");
-
-        let off = save(&conn, &cipher, joe, &input(json!({"ntfy_topic": "x"}))).expect("saved");
-        let bad_topic = save(
-            &conn,
-            &cipher,
-            joe,
-            &input(json!({"ntfy_url": "https://ntfy.sh", "ntfy_topic": "a/b"})),
-        );
-        let bad_url = save(
-            &conn,
-            &cipher,
-            joe,
-            &input(json!({"ntfy_url": "ftp://ntfy.sh", "ntfy_topic": "ok"})),
-        );
-
-        assert_eq!(off.ntfy_url, "");
-        assert!(ntfy_target(&conn, &cipher, joe).expect("read").is_none());
-        assert!(matches!(bad_topic, Err(SettingsError::Invalid(_))));
-        assert!(matches!(bad_url, Err(SettingsError::Invalid(_))));
-    }
-
-    #[test]
     fn reading_preferences_are_validated_and_stored() {
         let pool = test_pool();
         let conn = pool.get().expect("connection");
-        let cipher = SecretCipher::new(&SecretBox::new(Box::new([3; 32])));
         let joe = user(&conn, "joe");
 
-        let defaults = save(&conn, &cipher, joe, &input(json!({}))).expect("saved");
+        let defaults = save(&conn, joe, &input(json!({}))).expect("saved");
         let saved = save(
             &conn,
-            &cipher,
             joe,
             &input(json!({
                 "time_format": "24", "layout": "below", "min_font_px": 14,
@@ -755,7 +488,7 @@ mod tests {
             json!({"trusted_senders": ["not a sender"]}),
             json!({"trusted_senders": ["a@b@example.com"]}),
         ]
-        .map(|form| save(&conn, &cipher, joe, &input(form)));
+        .map(|form| save(&conn, joe, &input(form)));
 
         assert_eq!(defaults.mark_read_delay, Some(1));
         assert_eq!(defaults.layout, Layout::Right);
@@ -785,19 +518,17 @@ mod tests {
     fn the_list_density_is_saved_on_its_own_and_the_form_keeps_it() {
         let pool = test_pool();
         let conn = pool.get().expect("connection");
-        let cipher = SecretCipher::new(&SecretBox::new(Box::new([3; 32])));
         let joe = user(&conn, "joe");
         let ann = user(&conn, "ann");
 
         let default = get(&conn, joe).expect("read").list_density;
         // Joe has no settings row yet; Ann has one, made before she chose a density.
         set_density(&conn, joe, Density::Comfortable).expect("saved");
-        save(&conn, &cipher, ann, &input(json!({"layout": "below"}))).expect("saved");
+        save(&conn, ann, &input(json!({"layout": "below"}))).expect("saved");
         let stored_default = get(&conn, ann).expect("read").list_density;
         set_density(&conn, ann, Density::Comfortable).expect("saved");
         let form = save(
             &conn,
-            &cipher,
             ann,
             &input(json!({"layout": "off", "list_density": "compact"})),
         )

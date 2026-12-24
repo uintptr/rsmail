@@ -104,8 +104,10 @@ pub enum Event<'a> {
         /// Why it could not be made, if it could not.
         error: Option<&'a str>,
     },
-    /// A test push requested from the settings dialog was sent, or failed.
+    /// A test push requested from the notifications dialog was sent, or failed.
     NtfyResult {
+        /// The account whose settings it tried.
+        account_id: AccountId,
         /// Why it failed, if it did.
         error: Option<&'a str>,
     },

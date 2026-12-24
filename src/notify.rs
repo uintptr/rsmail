@@ -11,11 +11,11 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::db::UserId;
+use crate::db::{AccountId, UserId};
 use crate::events::Event;
 use crate::mailbox::Arrival;
+use crate::notifications::{self, Detail, NotificationError, NtfyTarget, TapOpens};
 use crate::services::Services;
-use crate::settings::{self, Detail, NtfyTarget, SettingsError, TapOpens};
 
 /// Longest time one push may take, connection included.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,22 +48,32 @@ pub enum Notice {
     NewMail {
         /// The account's owner.
         user: UserId,
+        /// The account, whose settings say where the push goes.
+        account: AccountId,
         /// The account's name in the switcher.
-        account: String,
+        label: String,
         /// The new messages, newest first.
         arrivals: Vec<Arrival>,
     },
-    /// The user asked for a test push from the settings dialog.
+    /// The user asked for a test push from an account's notifications dialog.
     Test {
         /// Who asked.
         user: UserId,
+        /// The account.
+        account: AccountId,
     },
 }
 
 impl Notice {
     fn user(&self) -> UserId {
         match self {
-            Self::NewMail { user, .. } | Self::Test { user } => *user,
+            Self::NewMail { user, .. } | Self::Test { user, .. } => *user,
+        }
+    }
+
+    fn account(&self) -> AccountId {
+        match self {
+            Self::NewMail { account, .. } | Self::Test { account, .. } => *account,
         }
     }
 }
@@ -95,12 +105,12 @@ impl Notifier {
 /// Why a push failed. The message is shown to the user after a test push.
 #[derive(Debug, Error)]
 enum PushError {
-    #[error("pushes are not set up: enter an ntfy server and topic, then save")]
-    NotSetUp,
+    #[error("pushes are off for this account: turn them on, then save")]
+    Off,
     #[error("ntfy: {0}")]
     Http(#[from] ureq::Error),
     #[error("reading settings: {0}")]
-    Settings(#[from] SettingsError),
+    Settings(#[from] NotificationError),
     #[error("database pool: {0}")]
     Pool(#[from] r2d2::Error),
     #[error("encoding the push: {0}")]
@@ -123,7 +133,7 @@ impl PushError {
                 | ureq::Error::BodyStalled,
             )
             | Self::Pool(_) => true,
-            Self::Http(_) | Self::NotSetUp | Self::Settings(_) | Self::Json(_) => false,
+            Self::Http(_) | Self::Off | Self::Settings(_) | Self::Json(_) => false,
         }
     }
 }
@@ -198,7 +208,7 @@ fn messages_word(count: usize) -> &'static str {
 
 /// The title and text of a push.
 fn compose(notice: &Notice, detail: Detail) -> (String, String) {
-    let (account, arrivals) = match notice {
+    let (label, arrivals) = match notice {
         Notice::Test { .. } => {
             return (
                 "rsmail".to_owned(),
@@ -206,8 +216,8 @@ fn compose(notice: &Notice, detail: Detail) -> (String, String) {
             );
         }
         Notice::NewMail {
-            account, arrivals, ..
-        } => (account, arrivals),
+            label, arrivals, ..
+        } => (label, arrivals),
     };
     let count = arrivals.len();
     match (detail, arrivals.as_slice()) {
@@ -229,13 +239,13 @@ fn compose(notice: &Notice, detail: Detail) -> (String, String) {
                 lines.push(format!("and {more} more"));
             }
             (
-                format!("{count} new messages in {}", clip(account)),
+                format!("{count} new messages in {}", clip(label)),
                 lines.join("\n"),
             )
         }
         (Detail::Count, _) => (
             "New mail".to_owned(),
-            format!("{count} new {} in {}", messages_word(count), clip(account)),
+            format!("{count} new {} in {}", messages_word(count), clip(label)),
         ),
     }
 }
@@ -259,8 +269,8 @@ enum Delivered {
     /// ntfy took it. The server is kept for the log; the topic is not logged, since
     /// anyone who knows it can read the pushes.
     Sent { server: String },
-    /// The user has not set up ntfy, so there was nothing to send.
-    NotSetUp,
+    /// Pushes are off for the account, so there was nothing to send.
+    Off,
 }
 
 fn deliver(
@@ -269,11 +279,11 @@ fn deliver(
     public_origin: &str,
     notice: &Notice,
 ) -> Result<Delivered, PushError> {
-    let target = settings::ntfy_target(&*services.pool.get()?, &services.cipher, notice.user())?;
+    let target = notifications::target(&*services.pool.get()?, &services.cipher, notice.account())?;
     let Some(target) = target else {
         return match notice {
-            Notice::Test { .. } => Err(PushError::NotSetUp),
-            Notice::NewMail { .. } => Ok(Delivered::NotSetUp),
+            Notice::Test { .. } => Err(PushError::Off),
+            Notice::NewMail { .. } => Ok(Delivered::Off),
         };
     };
     let (title, message) = compose(notice, target.detail);
@@ -313,11 +323,11 @@ impl Pusher<'_> {
     }
 
     /// Tries a push that failed `failures` times before. A test push reports to the
-    /// settings dialog and is never tried again: the user is waiting for the answer. A
+    /// notifications dialog and is never tried again: the user is waiting for the answer. A
     /// new-mail push that fails for a reason that may pass waits for its next try.
     fn attempt(&mut self, notice: Notice, failures: usize) {
         let outcome = deliver(self.services, &self.agent, self.public_origin, &notice);
-        let user = notice.user();
+        let (user, account) = (notice.user(), notice.account());
         let messages = match &notice {
             Notice::NewMail { arrivals, .. } => arrivals.len(),
             Notice::Test { .. } => 0,
@@ -325,45 +335,46 @@ impl Pusher<'_> {
         if let Notice::Test { .. } = notice {
             match &outcome {
                 Ok(Delivered::Sent { server }) => {
-                    tracing::info!(?user, %server, "test push sent");
+                    tracing::info!(?account, %server, "test push sent");
                 }
-                Ok(Delivered::NotSetUp) => {}
-                Err(error) => tracing::warn!(?user, "test push failed: {error}"),
+                Ok(Delivered::Off) => {}
+                Err(error) => tracing::warn!(?account, "test push failed: {error}"),
             }
             let error = outcome.as_ref().err().map(ToString::to_string);
             self.services.events.publish(
                 user,
                 &Event::NtfyResult {
+                    account_id: account,
                     error: error.as_deref(),
                 },
             );
             return;
         }
         match outcome {
-            Ok(Delivered::NotSetUp) => {
+            Ok(Delivered::Off) => {
                 tracing::info!(
-                    ?user,
+                    ?account,
                     messages,
-                    "no push for new mail: ntfy is not set up for this user"
+                    "no push for new mail: pushes are off for this account"
                 );
             }
             Ok(Delivered::Sent { server }) => {
-                tracing::info!(?user, messages, %server, failures, "push sent for new mail");
-                // ntfy answers again: the user's other waiting pushes go now rather than
+                tracing::info!(?account, messages, %server, failures, "push sent for new mail");
+                // ntfy answers again: the account's other waiting pushes go now rather than
                 // at their own time.
                 let now = Instant::now();
                 for retry in &mut self.waiting {
-                    if retry.notice.user() == user {
+                    if retry.notice.account() == account {
                         retry.due = now;
                     }
                 }
             }
             Err(error) if !error.may_pass() => {
-                tracing::warn!(?user, "push failed, not retried: {error}");
+                tracing::warn!(?account, "push failed, not retried: {error}");
             }
             Err(error) => match self.delays.get(failures) {
                 Some(delay) if self.waiting.len() < MAX_WAITING => {
-                    tracing::warn!(?user, "push failed, trying again in {delay:?}: {error}");
+                    tracing::warn!(?account, "push failed, trying again in {delay:?}: {error}");
                     let now = Instant::now();
                     self.waiting.push(Retry {
                         notice,
@@ -372,11 +383,14 @@ impl Pusher<'_> {
                     });
                 }
                 Some(_) => {
-                    tracing::warn!(?user, "push failed with too many waiting, dropped: {error}");
+                    tracing::warn!(
+                        ?account,
+                        "push failed with too many waiting, dropped: {error}"
+                    );
                 }
                 None => {
                     let tries = failures.saturating_add(1);
-                    tracing::warn!(?user, tries, "push failed every try, dropped: {error}");
+                    tracing::warn!(?account, tries, "push failed every try, dropped: {error}");
                 }
             },
         }
@@ -456,7 +470,7 @@ mod tests {
 
     use super::*;
     use crate::db::MessageId;
-    use crate::jobs::tests::services;
+    use crate::jobs::tests::{account_with_password, services};
 
     fn arrival(id: i64, from: &str, subject: &str) -> Arrival {
         Arrival {
@@ -470,7 +484,8 @@ mod tests {
     fn new_mail(arrivals: Vec<Arrival>) -> Notice {
         Notice::NewMail {
             user: UserId::from(1),
-            account: "Work".to_owned(),
+            account: AccountId::from(1),
+            label: "Work".to_owned(),
             arrivals,
         }
     }
@@ -610,23 +625,20 @@ mod tests {
         (url, received)
     }
 
-    /// Services whose first user pushes to `url`, topic `mail`.
+    /// Services whose first account pushes to `url`, topic `mail`.
     fn services_pushing_to(url: &str) -> Arc<Services> {
         let services = services();
-        let conn = services.pool.get().expect("connection");
-        let user: UserId = conn
-            .query_row(
-                "INSERT INTO users (username) VALUES ('joe') RETURNING id",
-                [],
-                |row| row.get(0),
-            )
-            .expect("user");
-        let input: settings::SettingsInput =
-            serde_json::from_value(json!({"ntfy_url": url, "ntfy_topic": "mail"}))
-                .expect("settings form");
-        settings::save(&conn, &services.cipher, user, &input).expect("saved");
-        drop(conn);
+        let (user, account) = account_with_password(&services, "right");
+        push_to(&services, user, account, url);
         services
+    }
+
+    /// Turns on pushes of the account's new mail to `url`, topic `mail`.
+    fn push_to(services: &Services, user: UserId, account: AccountId, url: &str) {
+        let conn = services.pool.get().expect("connection");
+        let form = json!({"push": true, "ntfy_url": url, "ntfy_topic": "mail"});
+        let input = serde_json::from_value(form).expect("form deserializes");
+        notifications::save(&conn, &services.cipher, user, account, &input).expect("saved");
     }
 
     /// Runs the notifier thread with `delays` between tries.
@@ -653,18 +665,14 @@ mod tests {
     fn test_push() -> Notice {
         Notice::Test {
             user: UserId::from(1),
+            account: AccountId::from(1),
         }
     }
 
     #[test]
-    fn a_user_without_ntfy_gets_no_push_and_the_test_push_says_why() {
+    fn an_account_with_pushes_off_gets_none_and_the_test_push_says_why() {
         let services = services();
-        services
-            .pool
-            .get()
-            .expect("connection")
-            .execute("INSERT INTO users (username) VALUES ('joe')", [])
-            .expect("user");
+        account_with_password(&services, "right");
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(PUSH_TIMEOUT))
             .build()
@@ -678,8 +686,8 @@ mod tests {
         );
         let test = deliver(&services, &agent, "", &test_push());
 
-        assert_eq!(new_mail.expect("not an error"), Delivered::NotSetUp);
-        assert!(matches!(test, Err(PushError::NotSetUp)));
+        assert_eq!(new_mail.expect("not an error"), Delivered::Off);
+        assert!(matches!(test, Err(PushError::Off)));
     }
 
     #[test]
@@ -693,7 +701,7 @@ mod tests {
         assert!(!http(ureq::Error::StatusCode(401)).may_pass());
         assert!(!http(ureq::Error::StatusCode(404)).may_pass());
         assert!(!http(ureq::Error::BadUri("x".to_owned())).may_pass());
-        assert!(!PushError::NotSetUp.may_pass());
+        assert!(!PushError::Off.may_pass());
     }
 
     #[test]

@@ -452,12 +452,14 @@ body {
 /* Account dialog */
 
 #account-dialog,
-#settings-dialog {
+#settings-dialog,
+#notify-dialog {
   --pico-form-element-spacing-vertical: 0.6rem;
 }
 
 #account-dialog article,
-#settings-dialog article {
+#settings-dialog article,
+#notify-dialog article {
   width: min(38rem, 100%);
 }
 
@@ -493,14 +495,16 @@ body {
 }
 
 #account-dialog footer,
-#settings-dialog footer {
+#settings-dialog footer,
+#notify-dialog footer {
   display: flex;
   gap: 0.75rem;
   justify-content: flex-end;
 }
 
 #account-dialog footer button,
-#settings-dialog footer button {
+#settings-dialog footer button,
+#notify-dialog footer button {
   margin: 0;
 }
 
@@ -952,31 +956,22 @@ body {
   }
 }
 
-/* Notification settings */
+/* Settings and notifications dialogs */
 
-#settings-dialog h3 {
+:is(#settings-dialog, #notify-dialog) h3 {
   margin: 1.25rem 0 0.6rem;
   padding-top: 1rem;
   border-top: 1px solid var(--pico-muted-border-color);
   font-size: 1.05rem;
 }
 
-#settings-dialog form > h3:first-child {
+:is(#settings-dialog, #notify-dialog) form > h3:first-child {
   margin-top: 0;
   padding-top: 0;
   border-top: 0;
 }
 
-#settings-dialog h4 {
-  margin: 0.5rem 0 0.4rem;
-  font-size: 0.95rem;
-}
-
-#settings-dialog h4 + p {
-  margin-bottom: 0.75rem;
-}
-
-#settings-dialog header p {
+:is(#settings-dialog, #notify-dialog) header p {
   margin: 0.3rem 0 0;
   font-size: 0.85rem;
 }
@@ -987,16 +982,16 @@ body {
   font-size: 0.85rem;
 }
 
-#settings-dialog small {
+:is(#settings-dialog, #notify-dialog) small {
   display: block;
   margin-bottom: 1rem;
 }
 
-#settings-dialog .desktop-controls {
+:is(#settings-dialog, #notify-dialog) .desktop-controls {
   margin-bottom: 1.25rem;
 }
 
-#settings-dialog .desktop-controls button {
+:is(#settings-dialog, #notify-dialog) .desktop-controls button {
   width: auto;
 }
 
@@ -1004,14 +999,51 @@ body {
   display: none;
 }
 
+#notify-dialog h3 + p {
+  margin-bottom: 0.75rem;
+}
+
+#notify-dialog .push-switch {
+  margin-bottom: 1rem;
+}
+
+#ntfy-fields {
+  margin: 0;
+}
+
+/* Without a saved token there is nothing to forget: greyed out, and nothing moves when one
+   is saved. */
+#notify-dialog .forget-token {
+  margin-bottom: 1rem;
+}
+
+#ntfy-fields:enabled .forget-token:has(:disabled) {
+  opacity: 0.55;
+}
+
+/* Everything in it is off with the switch above, the labels included. */
+#ntfy-fields:disabled {
+  opacity: 0.55;
+}
+
+/* Room for its one line even when it is empty, so that a result moves nothing. */
+.notify-status {
+  min-height: 1.5rem;
+  margin: 0;
+  color: var(--pico-muted-color);
+}
+
+.notify-status.failed {
+  color: var(--rs-bad);
+}
+
 /* The test button is set apart on the left, like Delete in the account dialog. */
-#settings-dialog #ntfy-test {
+#notify-dialog #ntfy-test {
   margin-right: auto;
 }
 
 @media (max-width: 576px) {
-  #account-dialog footer,
-  #settings-dialog footer {
+  :is(#account-dialog, #settings-dialog, #notify-dialog) footer {
     flex-wrap: wrap;
   }
 }
@@ -2695,10 +2727,16 @@ body[data-resizing] iframe {
     margin: 0;
   }
 
-  /* The switch is small: its label around it takes the tap. */
+  /* A switch is small: its label around it takes the tap. */
   .rule-switch {
     min-height: 2.75rem;
     padding-inline: 0.5rem;
+  }
+
+  #notify-dialog label:has([role="switch"]):not([hidden]) {
+    display: flex;
+    align-items: center;
+    min-height: 2.75rem;
   }
 
   input:not([type="checkbox"], [type="radio"]),

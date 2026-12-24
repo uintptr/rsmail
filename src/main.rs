@@ -17,6 +17,7 @@ mod jobs;
 mod mail;
 mod mailbox;
 mod mime;
+mod notifications;
 mod notify;
 mod remote;
 mod rules;

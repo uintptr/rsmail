@@ -82,6 +82,7 @@
               <li><a href="#" data-action="add-account"><svg class="icon"><use href="#i-plus"/></svg>Add account</a></li>
               <li id="edit-account-item"><a href="#" data-action="edit-account"><svg class="icon"><use href="#i-settings"/></svg>Account settings</a></li>
               <li id="rules-item"><a href="#" data-action="rules"><svg class="icon"><use href="#i-rule"/></svg>Rules</a></li>
+              <li id="notify-item"><a href="#" data-action="notifications"><svg class="icon"><use href="#i-bell"/></svg>Notifications</a></li>
               <li><a href="#" data-action="settings"><svg class="icon"><use href="#i-sliders"/></svg>Settings</a></li>
             </ul>
           </details>
@@ -241,9 +242,24 @@
         <div class="desktop-controls">
           <button type="button" class="secondary outline" data-action="register-mailto">Open email links with rsmail</button>
         </div>
+        <p class="form-error" id="settings-error" role="alert" hidden></p>
+        <p class="muted" id="settings-status" role="status"></p>
+      </form>
+      <footer>
+        <button type="button" class="secondary" id="settings-cancel">Close</button>
+        <button type="submit" form="settings-form" id="settings-save">Save</button>
+      </footer>
+    </article>
+  </dialog>
 
-        <h3>Notifications</h3>
-        <h4>On this device</h4>
+  <dialog id="notify-dialog" aria-labelledby="notify-dialog-title">
+    <article>
+      <header>
+        <h2 id="notify-dialog-title">Notifications</h2>
+        <p class="muted">For new mail in this account's inbox. Each account has its own.</p>
+      </header>
+      <form id="notify-form">
+        <h3>In this browser</h3>
         <p class="muted" id="desktop-state"></p>
         <div class="desktop-controls">
           <button type="button" class="secondary outline" id="desktop-allow" hidden>Allow notifications</button>
@@ -253,47 +269,53 @@
           </label>
         </div>
 
-        <h4>On your phone, with ntfy</h4>
+        <h3>On your phone, with ntfy</h3>
         <p class="muted">rsmail pushes new mail to an <a href="https://ntfy.sh" target="_blank" rel="noopener noreferrer">ntfy</a> topic, even when no browser is open. Subscribe to the same topic in the ntfy app.</p>
-        <div class="field-pair">
-          <label>ntfy server
-            <input name="ntfy_url" type="url" placeholder="https://ntfy.sh" autocomplete="off" spellcheck="false">
+        <label class="push-switch">
+          <input type="checkbox" role="switch" name="push">
+          Push new mail to my phone
+        </label>
+        <!-- Disabled, not hidden, while pushes are off: nothing moves, and what is set is kept. -->
+        <fieldset id="ntfy-fields">
+          <div class="field-pair">
+            <label>ntfy server
+              <input name="ntfy_url" type="url" required placeholder="https://ntfy.sh" autocomplete="off" spellcheck="false">
+            </label>
+            <label>Topic
+              <input name="ntfy_topic" required pattern="[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <small>On a public server anyone who knows the topic can read it: choose a long, unguessable name, or use your own server with an access token.</small>
+          <div class="field-pair">
+            <label>Access token
+              <input name="ntfy_token" type="password" autocomplete="new-password" placeholder="Optional">
+            </label>
+            <label>A push shows
+              <select name="ntfy_detail">
+                <option value="full">Sender and subject</option>
+                <option value="count">Only how many arrived</option>
+              </select>
+            </label>
+          </div>
+          <label class="forget-token">
+            <input type="checkbox" name="forget_token">
+            Forget the saved token
           </label>
-          <label>Topic
-            <input name="ntfy_topic" pattern="[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-        <small>On a public server anyone who knows the topic can read it: choose a long, unguessable name, or use your own server with an access token. Leave the server empty to turn pushes off.</small>
-        <div class="field-pair">
-          <label>Access token
-            <input name="ntfy_token" type="password" autocomplete="new-password" placeholder="Optional">
-          </label>
-          <label>A push shows
-            <select name="ntfy_detail">
-              <option value="full">Sender and subject</option>
-              <option value="count">Only how many arrived</option>
+          <label>Tapping a push opens
+            <select name="ntfy_open">
+              <option value="rsmail">rsmail</option>
+              <option value="mail">Apple Mail, at the message</option>
+              <option value="gmail">The Gmail app</option>
             </select>
+            <small>The mail apps open where they are installed. Apple Mail finds the message when its account is set up there too, and a push about several messages opens the app.</small>
           </label>
-        </div>
-        <label id="forget-token-label" hidden>
-          <input type="checkbox" name="forget_token">
-          Forget the saved token
-        </label>
-        <label>Tapping a push opens
-          <select name="ntfy_open">
-            <option value="rsmail">rsmail</option>
-            <option value="mail">Apple Mail, at the message</option>
-            <option value="gmail">The Gmail app</option>
-          </select>
-          <small>The mail apps open where they are installed. Apple Mail finds the message when its account is set up there too, and a push about several messages opens the app.</small>
-        </label>
-        <p class="form-error" id="settings-error" role="alert" hidden></p>
-        <p class="muted" id="settings-status" role="status"></p>
+        </fieldset>
+        <p class="notify-status" id="notify-status" role="status"></p>
       </form>
       <footer>
         <button type="button" class="secondary outline" id="ntfy-test">Save and send a test</button>
-        <button type="button" class="secondary" id="settings-cancel">Close</button>
-        <button type="submit" form="settings-form" id="settings-save">Save</button>
+        <button type="button" class="secondary" id="notify-cancel">Close</button>
+        <button type="submit" form="notify-form" id="notify-save">Save</button>
       </footer>
     </article>
   </dialog>

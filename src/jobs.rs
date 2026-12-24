@@ -633,7 +633,8 @@ impl<'a> Worker<'a> {
         );
         self.services.notifier.send(Notice::NewMail {
             user: owner,
-            account: label,
+            account: self.account,
+            label,
             arrivals,
         });
         Ok(())
@@ -2227,7 +2228,10 @@ pub(crate) mod tests {
         Worker::new(services, account).drain().map(drop)
     }
 
-    fn account_with_password(services: &Services, password: &str) -> (UserId, AccountId) {
+    pub(crate) fn account_with_password(
+        services: &Services,
+        password: &str,
+    ) -> (UserId, AccountId) {
         let conn = services.pool.get().expect("connection");
         let user: UserId = conn
             .query_row(
@@ -2605,9 +2609,7 @@ pub(crate) mod tests {
         let notices: Vec<Notice> = test.notices.try_iter().collect();
         let [
             Notice::NewMail {
-                arrivals,
-                account: label,
-                ..
+                arrivals, label, ..
             },
         ] = notices.as_slice()
         else {

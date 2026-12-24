@@ -117,7 +117,7 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
   - Commands are logged by name, from a fixed list, never with their arguments: those hold
     the password, folder names and addresses.
 - **Notifier**. One thread receives new-mail notices over a channel and posts each to the
-  owner's ntfy topic with `ureq` (10 s timeout), so a slow ntfy server never holds up a
+  account's ntfy topic with `ureq` (10 s timeout), so a slow ntfy server never holds up a
   sync.
   - A push that fails for a reason that may pass is tried again after 5 s, 30 s, 2 min
     and 10 min, then dropped: news of mail from a quarter of an hour ago is mostly noise.
@@ -127,7 +127,7 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
   - When a push to a user succeeds, that user's waiting pushes go at once instead of at
     their own time: ntfy is back.
   - The waiting pushes live in memory (at most 100), so a restart forgets them. A test
-    push from the settings dialog is never retried: its error shows in the dialog.
+    push from the notifications dialog is never retried: its error shows in the dialog.
   - Every push logs one line at info or warn: sent (with the ntfy server, never the topic,
     which is all it takes to read the pushes), not set up for the user, failed and tried
     again in N, or dropped. A sync that stores new inbox mail logs how many messages
@@ -273,8 +273,7 @@ price is that they only run while rsmail does.
 
 ```
 users           (id, username UNIQUE)                         -- from Remote-User
-user_settings   (user_id, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
-                 ntfy_open, time_format, layout, list_density, min_font_px,
+user_settings   (user_id, time_format, layout, list_density, min_font_px,
                  mark_read_delay, body_format, remote_images, quote_levels)
                                                        -- one row, for all accounts
 trusted_senders (user_id, pattern)                     -- address or domain, lowercase
@@ -282,6 +281,8 @@ accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  imap_host, imap_port, smtp_host, smtp_port, login, password_enc,
                  capabilities, last_error,
                  quota_used, quota_limit)    -- bytes, from QUOTA; NULL without one
+notifications   (account_id, push, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
+                 ntfy_open)                  -- no row: pushes are off
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
                  server_status, flags_checked_at)
@@ -607,7 +608,6 @@ Fonts and are chosen in the UI milestone.
   - Reading: mark read after N seconds or never (default 1 s), HTML or plain text when a
     message has both, quote levels shown before the rest collapses, remote images (ask
     or always), and the trusted senders.
-  - Notifications: see below.
   SnappyMail settings rsmail does not need: a check-mail interval (mail arrives through
   IDLE), messages per page (the list scrolls), threads (not in v1), language (English
   only) and the editor (Markdown only). The name on outgoing mail and the signature
@@ -698,15 +698,23 @@ Fonts and are chosen in the UI milestone.
   `reading_attachments` (an account's attachments left to read, before each batch, then
   0) and `quota_changed` (an account's quota after a sync, when it changed; `null` when
   the server stopped reporting one). Later: `job_failed`. A ping every 30 s keeps idle proxies from closing it.
-- **Notifications.** The Settings page's Notifications section holds both kinds:
-  - Browser: permission is asked for on a click, and each device can turn it off
-    (localStorage). A tab shows `new_mail` only while rsmail is not in front. The
+- **Notifications** (account menu, next to Rules). They belong to an account, like its
+  rules; the dialog shows those of the open account, and holds both kinds:
+  - Browser: permission is asked for on a click, and is the browser's, for all accounts.
+    Whether it shows an account's mail is remembered in that browser (localStorage, one
+    key per account; the single key of versions up to 0.1.25 still counts for an account
+    without its own). A tab shows `new_mail` only while rsmail is not in front. The
     notification is tagged per account, so several open tabs replace rather than stack
     theirs. Clicking it focuses the tab and opens the message.
-  - ntfy (`GET`/`PUT /api/settings`, `POST /api/settings/ntfy-test`): server URL, topic,
-    optional access token (encrypted, never sent back) and the detail level. A push
-    names the sender and subject of one message, lists up to five of several, or with
-    "count" says only how many arrived. What tapping it opens is a setting
+  - ntfy (`GET`/`PUT /api/accounts/{id}/notifications`, and `POST .../test`): on or off,
+    server URL, topic, optional access token (encrypted, never sent back) and the detail
+    level. Switched off, the rest is kept. A new account starts with a copy of the user's
+    newest account's settings, so the server and token are typed once, and someone who
+    keeps subjects from the ntfy server need not think of it again. The token is
+    encrypted for its owner rather than for the account, which makes that copy possible.
+    Up to 0.1.25 these settings were the user's: the migration gave every account a copy.
+    A push names the sender and subject of one message, lists up to five of several, or
+    with "count" says only how many arrived. What tapping it opens is a setting
     (`ntfy_open`, ntfy's `click`): rsmail (`RSMAIL_PUBLIC_URL`, the default), Apple Mail
     (`message://`), or the Gmail app (`googlegmail://`). A push about one message whose
     Message-ID is known opens it in Apple Mail (`message://%3C<Message-ID>%3E`,
@@ -756,8 +764,8 @@ startup it logs the address to open (and warns when a local public URL's port di
 from the listening port). rsmail binds its port before it resumes jobs and starts
 watchers, so a second copy that cannot listen touches nothing.
 
-Per-user settings (display and reading preferences, trusted senders, and ntfy) are stored
-in the database and edited on the Settings page.
+Per-user settings (display and reading preferences, trusted senders) and per-account ones
+(rules, notifications) are stored in the database and edited in the app.
 
 ## Crates
 
@@ -824,7 +832,7 @@ starts.
    sync at startup, after they are saved, and on refresh.
 3. **Live (built, in testing).** Watcher threads (IDLE, or polling), STATUS skipping and
    CONDSTORE, kept worker sessions, inbox unread counts in the account menu, browser
-   notifications, and ntfy pushes with a settings dialog and a test button.
+   notifications, and ntfy pushes, set per account, with a test button.
 4. **Actions.** Settings for all accounts, read/unread, star, archive, move and delete
    (built, in testing); attachment download and inline images (built, in testing).
 5. **Write (built, in testing).** Compose with Markdown preview, reply/forward, attachment

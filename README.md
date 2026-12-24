@@ -27,7 +27,7 @@ a SQLite database, the attachment cache and an encryption key.
 - **Mail arrives on its own.** The server syncs all accounts all the time, with IMAP IDLE
   where the server supports it. New mail shows up in open tabs at once, and can raise a
   browser notification or a push through [ntfy](https://ntfy.sh) (tapping it opens
-  rsmail, Apple Mail or the Gmail app).
+  rsmail, Apple Mail or the Gmail app). Each account has its own notification settings.
 - **Several accounts per person**, stored on the server with their passwords encrypted,
   and a quick switcher between them. Each signed-in user sees only their own accounts.
 - **Writing in Markdown**, sent as plain text and HTML, with the browser's own spell
@@ -108,8 +108,8 @@ from `.env`. The ones that matter most:
 | `RSMAIL_ATTACHMENT_TEXT` | Attachments whose text is downloaded in the background and searched: `pdf`, `text` (plain text, CSV, HTML, invitations, attached emails), `office`, `opendocument`, comma-separated, or `none`. Default `pdf,text`. |
 
 The full list is in [DESIGN.md](DESIGN.md#configuration), and `rsmail --help` prints it
-too. Everything else (layout, notifications, trusted senders and so on) is set per user
-in the app's Settings.
+too. Everything else is set in the app: layout, trusted senders and so on per user in
+Settings, rules and notifications per account.
 
 ## Building from source
 

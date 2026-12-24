@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::crypto::{CryptoError, SecretCipher};
 use crate::db::{AccountId, UserId};
+use crate::notifications;
 use crate::remote::Quota;
 
 /// Columns read into an [`AccountView`], in the order `view_from_row` expects. A macro rather
@@ -258,7 +259,8 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<AccountView
 }
 
 /// Creates an account with its password encrypted. Run it inside a transaction: the row is
-/// inserted first because the password's encryption context needs the new row id.
+/// inserted first because the password's encryption context needs the new row id. Its
+/// notification settings start as a copy of the user's newest other account's.
 ///
 /// # Arguments
 ///
@@ -307,6 +309,7 @@ pub fn create(
             view_from_row,
         )?;
     store_password(conn, cipher, account.id, password)?;
+    notifications::inherit(conn, user, account.id)?;
     Ok(account)
 }
 

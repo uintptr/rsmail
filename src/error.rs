@@ -8,6 +8,7 @@ use thiserror::Error;
 use crate::accounts::AccountError;
 use crate::compose::ComposeError;
 use crate::drafts::DraftError;
+use crate::notifications::NotificationError;
 use crate::rules::RuleError;
 use crate::settings::SettingsError;
 
@@ -59,7 +60,16 @@ impl From<SettingsError> for AppError {
         match error {
             SettingsError::Invalid(message) => Self::BadRequest(message.to_owned()),
             SettingsError::Database(error) => error.into(),
-            SettingsError::Crypto(error) => Self::Internal(error.into()),
+        }
+    }
+}
+
+impl From<NotificationError> for AppError {
+    fn from(error: NotificationError) -> Self {
+        match error {
+            NotificationError::Invalid(message) => Self::BadRequest(message.to_owned()),
+            NotificationError::Database(error) => error.into(),
+            NotificationError::Crypto(error) => Self::Internal(error.into()),
         }
     }
 }

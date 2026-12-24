@@ -375,6 +375,35 @@ CREATE TABLE rules (
 ) STRICT;
 CREATE INDEX rules_by_account ON rules (account_id, position);
 "#,
+    r"
+-- An account's notification settings: where its new mail is pushed with ntfy. They were the
+-- user's before, for all accounts at once: every account starts with a copy. An account
+-- without a row has pushes off.
+CREATE TABLE notifications (
+    account_id     INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+    push           INTEGER NOT NULL,
+    -- Both may be empty while pushes are off.
+    ntfy_url       TEXT NOT NULL,
+    ntfy_topic     TEXT NOT NULL,
+    -- Access token, encrypted like account passwords, for its owner (not for the account).
+    ntfy_token_enc BLOB,
+    -- 'full' shows sender and subject in the push; 'count' only how many arrived.
+    ntfy_detail    TEXT NOT NULL CHECK (ntfy_detail IN ('full', 'count')),
+    -- What tapping a push opens: rsmail, Apple Mail or the Gmail app.
+    ntfy_open      TEXT NOT NULL CHECK (ntfy_open IN ('rsmail', 'mail', 'gmail'))
+) STRICT;
+INSERT INTO notifications (account_id, push, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
+    ntfy_open)
+    SELECT a.id, s.ntfy_url IS NOT NULL AND s.ntfy_topic IS NOT NULL, coalesce(s.ntfy_url, ''),
+        coalesce(s.ntfy_topic, ''), s.ntfy_token_enc, s.ntfy_detail, s.ntfy_open
+    FROM accounts a JOIN user_settings s ON s.user_id = a.user_id;
+-- Dropped rather than left behind: forgetting an account's token must not leave a copy here.
+ALTER TABLE user_settings DROP COLUMN ntfy_url;
+ALTER TABLE user_settings DROP COLUMN ntfy_topic;
+ALTER TABLE user_settings DROP COLUMN ntfy_token_enc;
+ALTER TABLE user_settings DROP COLUMN ntfy_detail;
+ALTER TABLE user_settings DROP COLUMN ntfy_open;
+",
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
@@ -469,10 +498,16 @@ fn configure(conn: &mut Connection) -> rusqlite::Result<()> {
 ///
 /// Returns the SQLite error of the first migration that fails; earlier ones stay applied.
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    migrate_with(conn, MIGRATIONS)
+}
+
+/// Applies those of `migrations` that have not run yet. Tests pass the first few to get a
+/// database as an older version left it.
+fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> rusqlite::Result<()> {
     let applied: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     // Migration N (counting from 1) brings the schema to version N.
     for (version, sql) in (1u32..)
-        .zip(MIGRATIONS)
+        .zip(migrations)
         .filter(|(version, _)| *version > applied)
     {
         let tx = conn.transaction()?;
@@ -556,6 +591,56 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("version readable");
         assert_eq!(usize::try_from(version).ok(), Some(MIGRATIONS.len()));
+    }
+
+    #[test]
+    fn every_account_keeps_the_notification_settings_its_owner_had() {
+        let mut conn = Connection::open_in_memory().expect("in-memory database opens");
+        configure(&mut conn).expect("pragmas apply");
+        migrate_with(&mut conn, &MIGRATIONS[..14]).expect("schema 14");
+        conn.execute_batch(
+            "INSERT INTO users (id, username) VALUES (1, 'joe'), (2, 'ann'), (3, 'cy');
+             INSERT INTO user_settings (user_id, ntfy_url, ntfy_topic, ntfy_token_enc,
+                 ntfy_detail, ntfy_open, layout)
+                 VALUES (1, 'https://ntfy.example.com', 'joe', X'01', 'count', 'mail', 'below');
+             INSERT INTO user_settings (user_id, ntfy_detail) VALUES (2, 'count');
+             INSERT INTO accounts (id, user_id, label, email, login, password_enc, imap_host,
+                 imap_port, smtp_host, smtp_port)
+                 SELECT value, CASE value WHEN 12 THEN 2 WHEN 13 THEN 3 ELSE 1 END,
+                     'x', 'x@example.com', 'x', X'', 'h', 1, 'h', 1
+                 FROM json_each('[10, 11, 12, 13]');",
+        )
+        .expect("rows of an older version");
+
+        migrate(&mut conn).expect("migrates");
+
+        let copied: Vec<String> = conn
+            .prepare(
+                "SELECT concat_ws(' ', account_id, push, ntfy_url, ntfy_topic,
+                     hex(ntfy_token_enc), ntfy_detail, ntfy_open)
+                 FROM notifications ORDER BY account_id",
+            )
+            .expect("query prepares")
+            .query_map([], |row| row.get(0))
+            .expect("query runs")
+            .collect::<Result<_, _>>()
+            .expect("rows read");
+        let layout: String = conn
+            .query_row(
+                "SELECT layout FROM user_settings WHERE user_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the other settings stay");
+        assert_eq!(
+            copied,
+            [
+                "10 1 https://ntfy.example.com joe 01 count mail",
+                "11 1 https://ntfy.example.com joe 01 count mail",
+                "12 0    count rsmail",
+            ]
+        );
+        assert_eq!(layout, "below");
     }
 
     #[test]
