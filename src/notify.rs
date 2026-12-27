@@ -279,7 +279,12 @@ fn deliver(
     public_origin: &str,
     notice: &Notice,
 ) -> Result<Delivered, PushError> {
-    let target = notifications::target(&*services.pool.get()?, &services.cipher, notice.account())?;
+    let target = notifications::target(
+        &*services.pool.get()?,
+        &services.cipher,
+        notice.user(),
+        notice.account(),
+    )?;
     let Some(target) = target else {
         return match notice {
             Notice::Test { .. } => Err(PushError::Off),
@@ -322,6 +327,36 @@ impl Pusher<'_> {
         self.waiting.iter().map(|retry| retry.due).min()
     }
 
+    /// The user's accounts that push through `server`.
+    fn accounts_on(&self, user: UserId, server: &str) -> Result<Vec<AccountId>, PushError> {
+        let conn = self.services.pool.get()?;
+        let accounts = notifications::accounts_on_server(&conn, user, server)
+            .map_err(NotificationError::from)?;
+        Ok(accounts)
+    }
+
+    /// Makes the user's pushes that wait for `server` due now, whichever account they are
+    /// for: it answers again. Those for another server keep their own time, since each has
+    /// only so many tries.
+    fn bring_forward(&mut self, user: UserId, server: &str) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let accounts = match self.accounts_on(user, server) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::warn!(?user, "waiting pushes stay at their own time: {error}");
+                return;
+            }
+        };
+        let now = Instant::now();
+        for retry in &mut self.waiting {
+            if retry.notice.user() == user && accounts.contains(&retry.notice.account()) {
+                retry.due = now;
+            }
+        }
+    }
+
     /// Tries a push that failed `failures` times before. A test push reports to the
     /// notifications dialog and is never tried again: the user is waiting for the answer. A
     /// new-mail push that fails for a reason that may pass waits for its next try.
@@ -360,14 +395,7 @@ impl Pusher<'_> {
             }
             Ok(Delivered::Sent { server }) => {
                 tracing::info!(?account, messages, %server, failures, "push sent for new mail");
-                // ntfy answers again: the account's other waiting pushes go now rather than
-                // at their own time.
-                let now = Instant::now();
-                for retry in &mut self.waiting {
-                    if retry.notice.account() == account {
-                        retry.due = now;
-                    }
-                }
+                self.bring_forward(user, &server);
             }
             Err(error) if !error.may_pass() => {
                 tracing::warn!(?account, "push failed, not retried: {error}");
@@ -469,6 +497,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::accounts::{self, AccountInput};
     use crate::db::MessageId;
     use crate::jobs::tests::{account_with_password, services};
 
@@ -641,6 +670,30 @@ mod tests {
         notifications::save(&conn, &services.cipher, user, account, &input).expect("saved");
     }
 
+    /// Adds an account for `user`, the way the form does.
+    fn add_account(services: &Services, user: UserId, email: &str) -> AccountId {
+        let conn = services.pool.get().expect("connection");
+        let input: AccountInput = serde_json::from_value(json!({
+            "email": email, "password": "x",
+            "imap_host": "imap.example.com", "imap_port": 993,
+            "smtp_host": "smtp.example.com", "smtp_port": 465
+        }))
+        .expect("form deserializes");
+        accounts::create(&conn, &services.cipher, user, &input)
+            .expect("created")
+            .id()
+    }
+
+    /// One new message in `account`, from `from`.
+    fn mail_in(user: UserId, account: AccountId, from: &str) -> Notice {
+        Notice::NewMail {
+            user,
+            account,
+            label: "Mail".to_owned(),
+            arrivals: vec![arrival(1, from, "Lunch?")],
+        }
+    }
+
     /// Runs the notifier thread with `delays` between tries.
     fn start(
         services: Arc<Services>,
@@ -763,6 +816,82 @@ mod tests {
 
         assert_ne!(delivered, failed);
         assert_eq!(retried, failed);
+    }
+
+    #[test]
+    fn a_success_brings_forward_all_the_users_pushes_on_that_server_only() {
+        let (url, pushes) = scripted_server(vec![503, 200, 200]);
+        let (other_url, other_pushes) = scripted_server(vec![503, 200]);
+        let services = services();
+        let (user, work) = account_with_password(&services, "right");
+        let home = add_account(&services, user, "home@example.com");
+        let public = add_account(&services, user, "public@example.com");
+        push_to(&services, user, work, &url);
+        push_to(&services, user, home, &url);
+        push_to(&services, user, public, &other_url);
+        // The first retry is a minute off: only a success can bring it forward in time.
+        let (sender, notifier) = start(services, vec![Duration::from_secs(60)]);
+        let send = |account, from| sender.send(mail_in(user, account, from)).expect("queued");
+
+        send(public, "Cy");
+        next(&other_pushes);
+        send(home, "Bob");
+        let failed = next(&pushes);
+        send(work, "Ann");
+        let delivered = next(&pushes);
+        let retried = next(&pushes);
+        let other = other_pushes.recv_timeout(ms(100));
+        drop(sender);
+        notifier.join().expect("notifier stops");
+
+        assert_eq!(
+            (&failed["title"], &delivered["title"]),
+            (&json!("Bob"), &json!("Ann"))
+        );
+        assert_eq!(retried, failed);
+        assert!(other.is_err(), "the other server may still be down");
+    }
+
+    #[test]
+    fn a_waiting_push_never_goes_to_the_next_owner_of_its_account_id() {
+        let (url, received) = scripted_server(vec![503, 200, 200]);
+        let services = services();
+        let (joe, joes) = account_with_password(&services, "right");
+        push_to(&services, joe, joes, &url);
+        let mut pusher = Pusher {
+            services: &services,
+            agent: ureq::Agent::new_with_defaults(),
+            public_origin: "",
+            // Due again at once.
+            delays: &[Duration::ZERO],
+            waiting: Vec::new(),
+        };
+
+        pusher.attempt(mail_in(joe, joes, "Bob"), 0);
+        next(&received);
+        let waiting = pusher.waiting.len();
+        let ann = {
+            let conn = services.pool.get().expect("connection");
+            accounts::delete(&conn, joe, joes).expect("deleted");
+            conn.query_row(
+                "INSERT INTO users (username) VALUES ('ann') RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .expect("user inserted")
+        };
+        let anns = add_account(&services, ann, "ann@example.com");
+        push_to(&services, ann, anns, &url);
+        pusher.retry_due();
+        let leaked = received.recv_timeout(ms(100));
+        pusher.attempt(mail_in(ann, anns, "Cy"), 0);
+        let own = next(&received);
+
+        assert_eq!(waiting, 1);
+        assert_eq!(anns, joes, "SQLite gave the id out again");
+        assert!(leaked.is_err(), "{leaked:?}");
+        assert!(pusher.waiting.is_empty(), "dropped, not tried again");
+        assert_eq!(own["title"], "Cy");
     }
 
     #[test]

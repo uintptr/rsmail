@@ -26,6 +26,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # The browser script's tests; the runner comes with Node.
+      - run: node --test tests/app.test.js
 
   # Is Cargo.toml's version new? It is when no v<version> tag exists yet.
   version:

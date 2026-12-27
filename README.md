@@ -118,6 +118,7 @@ With a recent Rust toolchain:
 ```sh
 cargo build --release      # the binary is target/release/rsmail
 cargo test
+node --test tests/app.test.js   # the page's script; needs Node
 ```
 
 To try it on your own computer without a proxy, use a debug build and name a user to

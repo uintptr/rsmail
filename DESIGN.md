@@ -124,12 +124,14 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
     Reasons that may pass: ntfy unreachable or timing out, a connection cut short, a 5xx,
     or 429 (rate limit). Anything else, such as a refused topic or token (another 4xx),
     fails the same way every time, so it is logged and dropped at once.
-  - When a push to a user succeeds, that user's waiting pushes go at once instead of at
-    their own time: ntfy is back.
+  - When a push to a user succeeds, that user's pushes waiting for the same ntfy server go
+    at once instead of at their own time, for all their accounts: it is back.
+  - A waiting push goes out only if its account is still the same user's: SQLite gives the
+    id of a deleted account to a later one, which may be another user's.
   - The waiting pushes live in memory (at most 100), so a restart forgets them. A test
     push from the notifications dialog is never retried: its error shows in the dialog.
   - Every push logs one line at info or warn: sent (with the ntfy server, never the topic,
-    which is all it takes to read the pushes), not set up for the user, failed and tried
+    which is all it takes to read the pushes), off for the account, failed and tried
     again in N, or dropped. A sync that stores new inbox mail logs how many messages
     came, how many are news, and how many were already read on arrival (no push for
     those); after a first sync, that it is not news. No sender or subject is logged.
@@ -442,7 +444,8 @@ its file name's extension when the type only says "a file" (`application/octet-s
   Relative sizes (`em`, `%`) are kept. *Quotes*: a `<blockquote>` deeper than the setting
   is wrapped in `<details>` ("Quoted text"), which opens without script.
 - **ntfy privacy.** Each user picks what a push shows: the sender and subject, or only
-  "N new messages in <account>".
+  "N new messages in <account>". An access token is sent only to the server it was saved
+  with: saving another server without a new token forgets the old one.
 - **Attachment parsers.** PDF, Office and OpenDocument files are read for search in a
   child process with no environment, a memory cap and a time limit (see *Attachment
   text*), so a hostile file can neither stall nor crash the server, nor reach its key
@@ -702,25 +705,28 @@ Fonts and are chosen in the UI milestone.
   rules; the dialog shows those of the open account, and holds both kinds:
   - Browser: permission is asked for on a click, and is the browser's, for all accounts.
     Whether it shows an account's mail is remembered in that browser (localStorage, one
-    key per account; the single key of versions up to 0.1.25 still counts for an account
-    without its own). A tab shows `new_mail` only while rsmail is not in front. The
+    key per account, by its address, since ids are used again; 0.1.26 went by id, and the
+    page takes that over; the single key of versions up to 0.1.25 still counts for an
+    account without its own). A tab shows `new_mail` only while rsmail is not in front. The
     notification is tagged per account, so several open tabs replace rather than stack
     theirs. Clicking it focuses the tab and opens the message.
   - ntfy (`GET`/`PUT /api/accounts/{id}/notifications`, and `POST .../test`): on or off,
     server URL, topic, optional access token (encrypted, never sent back) and the detail
-    level. Switched off, the rest is kept. A new account starts with a copy of the user's
-    newest account's settings, so the server and token are typed once, and someone who
-    keeps subjects from the ntfy server need not think of it again. The token is
-    encrypted for its owner rather than for the account, which makes that copy possible.
-    Up to 0.1.25 these settings were the user's: the migration gave every account a copy.
-    A push names the sender and subject of one message, lists up to five of several, or
-    with "count" says only how many arrived. What tapping it opens is a setting
-    (`ntfy_open`, ntfy's `click`): rsmail (`RSMAIL_PUBLIC_URL`, the default), Apple Mail
-    (`message://`), or the Gmail app (`googlegmail://`). A push about one message whose
-    Message-ID is known opens it in Apple Mail (`message://%3C<Message-ID>%3E`,
-    percent-encoded but for letters, digits and `-._~@`), which finds it when the account
-    is set up there too; a push about several opens the app. The mail apps open only
-    where installed (Apple Mail on iPhone, iPad and Mac); both were checked on an iPhone.
+    level. Switched off, the rest is kept, and a server or topic that could not be used
+    is not refused but left as it was: the fields are greyed out then. A new account
+    starts with a copy of the user's newest account's settings, so the server and token
+    are typed once, and someone who keeps subjects from the ntfy server need not think of
+    it again. The token is encrypted for its owner rather than for the account, which
+    makes that copy possible. Up to 0.1.25 these settings were the user's: the migration
+    gave every account a copy. A push names the sender and subject of one message, lists
+    up to five of several, or with "count" says only how many arrived. What tapping it
+    opens is a setting (`ntfy_open`, ntfy's `click`): rsmail (`RSMAIL_PUBLIC_URL`, the
+    default), Apple Mail (`message://`), or the Gmail app (`googlegmail://`). A push
+    about one message whose Message-ID is known opens it in Apple Mail
+    (`message://%3C<Message-ID>%3E`, percent-encoded but for letters, digits and
+    `-._~@`), which finds it when the account is set up there too; a push about several
+    opens the app. The mail apps open only where installed (Apple Mail on iPhone, iPad
+    and Mac); both were checked on an iPhone.
 - **Attachments.** Clicking one (`POST /api/messages/{id}/attachments/{section}`) answers
   `{"ready": true}` when it is in the cache; otherwise it queues a `FetchParts` job
   (`202 Accepted`) and its paperclip turns into a spinner until `parts_ready` arrives.

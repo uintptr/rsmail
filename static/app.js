@@ -15,8 +15,8 @@ darkQuery.addEventListener('change', applyTheme);
 
 const ACTIVE_KEY = 'rsmail-active-account';
 // Whether this browser shows an account's new mail: 'on' or 'off', under this key and the
-// account's id. The key alone is what older versions kept, for all accounts at once: it
-// still decides for an account without its own.
+// account's address (see desktopKey). The key alone is what older versions kept, for all
+// accounts at once: it still decides for an account without its own.
 const DESKTOP_KEY = 'rsmail-desktop-notifications';
 // Unread counts in the account menu are refetched this long after the last mail change.
 const ACCOUNTS_REFRESH_DELAY_MS = 1500;
@@ -317,6 +317,7 @@ async function loadAccounts() {
     showLoadError(error.message);
     return;
   }
+  adoptDesktopChoices();
   if (!activeAccount()) setActive(state.accounts[0]?.id ?? null);
   else render();
 }
@@ -2679,6 +2680,7 @@ async function saveAccount(event) {
   if (!dom.form.reportValidity()) return;
   await withBusy(dom.saveButton, async () => {
     const editing = state.editingId;
+    const before = state.accounts.find((account) => account.id === editing);
     const sentAt = liveSequence;
     const saved = editing === null
       ? await api('POST', '/api/accounts', formPayload())
@@ -2687,6 +2689,7 @@ async function saveAccount(event) {
     // does. A status received after the request was sent is newer than the response's.
     const newer = latestStatus.get(saved.id);
     if (newer && newer.sequence > sentAt) saved.status = newer.status;
+    if (before) moveDesktopChoice(desktopKey(before), saved);
     upsertAccount(saved);
     closeAccountDialog();
     setActive(saved.id);
@@ -2701,8 +2704,7 @@ async function deleteAccount() {
   await withBusy(dom.deleteButton, async () => {
     await api('DELETE', `/api/accounts/${account.id}`);
     state.accounts = state.accounts.filter((candidate) => candidate.id !== account.id);
-    // A later account may get the same id.
-    localStorage.removeItem(desktopKey(account.id));
+    localStorage.removeItem(desktopKey(account));
     closeAccountDialog();
     setActive(state.accounts[0]?.id ?? null);
   });
@@ -3087,21 +3089,43 @@ function setUpRules() {
   }
 }
 
-function desktopKey(accountId) {
-  return `${DESKTOP_KEY}-${accountId}`;
+// Goes by the account's address, not its id: once an account is deleted, another can get its
+// id, and this browser may never hear of either.
+function desktopKey(account) {
+  return `${DESKTOP_KEY}-${account.email.toLowerCase()}`;
+}
+
+// Moves what is saved under `oldKey`, if anything, to the account's own key.
+function moveDesktopChoice(oldKey, account) {
+  const choice = localStorage.getItem(oldKey);
+  if (choice === null || oldKey === desktopKey(account)) return;
+  localStorage.setItem(desktopKey(account), choice);
+  localStorage.removeItem(oldKey);
+}
+
+// Version 0.1.26 saved it by account id. Takes that over for the accounts there are, and
+// forgets it for those that are gone.
+function adoptDesktopChoices() {
+  const byId = (id) => `${DESKTOP_KEY}-${id}`;
+  for (const account of state.accounts) moveDesktopChoice(byId(account.id), account);
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith(byId('')) && /^\d+$/.test(key.slice(byId('').length))) {
+      localStorage.removeItem(key);
+    }
+  }
 }
 
 // Whether the user wants this browser to show the account's new mail. They do, unless they
-// turned it off.
-function desktopWanted(accountId) {
-  const saved = localStorage.getItem(desktopKey(accountId)) ?? localStorage.getItem(DESKTOP_KEY);
-  return saved !== 'off';
+// turned it off. `account` is undefined for one added in another tab, not yet known here.
+function desktopWanted(account) {
+  const own = account ? localStorage.getItem(desktopKey(account)) : null;
+  return (own ?? localStorage.getItem(DESKTOP_KEY)) !== 'off';
 }
 
-function desktopEnabled(accountId) {
+function desktopEnabled(account) {
   return 'Notification' in window
     && Notification.permission === 'granted'
-    && desktopWanted(accountId);
+    && desktopWanted(account);
 }
 
 function openFromNotification(accountId, messageId) {
@@ -3111,9 +3135,9 @@ function openFromNotification(accountId, messageId) {
 }
 
 function notifyNewMail(event) {
-  if (!desktopEnabled(event.account_id) || event.messages.length === 0) return;
-  if (document.visibilityState === 'visible' && document.hasFocus()) return;
   const account = state.accounts.find((candidate) => candidate.id === event.account_id);
+  if (!desktopEnabled(account) || event.messages.length === 0) return;
+  if (document.visibilityState === 'visible' && document.hasFocus()) return;
   const [first] = event.messages;
   const count = event.messages.length;
   const title = count === 1 ? first.from : `${count} new messages`;
@@ -3140,8 +3164,15 @@ function notifyNewMail(event) {
 // browser shows its new mail is remembered here (localStorage); pushes to a phone, on the
 // server.
 
-// The account whose notifications the dialog shows.
-let notifyAccountId = null;
+// The dialog as it was last opened: its account, and that account's settings as last read or
+// saved. Each opening gets an object of its own, because the dialog can be closed, and
+// opened for another account, while a request of the first is still running: its answer must
+// not touch what the dialog shows by then.
+let notifySession = null;
+
+function notifyShows(session) {
+  return dom.notifyDialog.open && notifySession === session;
+}
 
 function renderDesktopState() {
   let text;
@@ -3163,17 +3194,18 @@ function renderDesktopState() {
   dom.desktopState.textContent = text;
   dom.desktopAllow.hidden = !canAsk;
   dom.desktopToggleLabel.hidden = !canToggle;
-  dom.desktopToggle.checked = desktopWanted(notifyAccountId);
+  dom.desktopToggle.checked = desktopWanted(notifySession.account);
 }
 
 async function allowDesktop() {
+  const { account } = notifySession;
   const permission = await Notification.requestPermission();
-  if (permission === 'granted') localStorage.setItem(desktopKey(notifyAccountId), 'on');
+  if (permission === 'granted') localStorage.setItem(desktopKey(account), 'on');
   renderDesktopState();
 }
 
 function toggleDesktop() {
-  localStorage.setItem(desktopKey(notifyAccountId), dom.desktopToggle.checked ? 'on' : 'off');
+  localStorage.setItem(desktopKey(notifySession.account), dom.desktopToggle.checked ? 'on' : 'off');
 }
 
 // The line under the form says how it went, good or bad: it is always there, so that
@@ -3192,10 +3224,21 @@ function showNotifyError(text) {
 function renderPushFields() {
   const on = dom.notifyForm.elements.push.checked;
   dom.ntfyFields.disabled = !on;
-  dom.ntfyTest.disabled = !on;
+  dom.ntfyTest.disabled = !on || dom.ntfyTest.hasAttribute('aria-busy');
+}
+
+// What leaving the token blank does. rsmail sends a token only to the server it was saved
+// with, so it forgets the token when the server changes.
+function renderTokenHint() {
+  const { ntfy_url: url, ntfy_token: token } = dom.notifyForm.elements;
+  const { saved } = notifySession;
+  if (!saved.ntfy_has_token) token.placeholder = 'Optional';
+  else if (url.value.trim().replace(/\/+$/, '') === saved.ntfy_url) token.placeholder = 'Saved (leave blank to keep)';
+  else token.placeholder = 'Not kept for a new server';
 }
 
 function fillNotifications(settings) {
+  notifySession.saved = settings;
   const fields = dom.notifyForm.elements;
   fields.push.checked = settings.push;
   fields.ntfy_url.value = settings.ntfy_url;
@@ -3203,15 +3246,17 @@ function fillNotifications(settings) {
   fields.ntfy_detail.value = settings.ntfy_detail;
   fields.ntfy_open.value = settings.ntfy_open;
   fields.ntfy_token.value = '';
-  fields.ntfy_token.placeholder = settings.ntfy_has_token ? 'Saved (leave blank to keep)' : 'Optional';
   fields.forget_token.checked = false;
   fields.forget_token.disabled = !settings.ntfy_has_token;
+  renderTokenHint();
   renderPushFields();
 }
 
 async function openNotifyDialog() {
   const account = activeAccount();
   if (!account) return;
+  const session = { account, saved: null };
+  notifySession = session;
   let settings;
   try {
     settings = await api('GET', `/api/accounts/${account.id}/notifications`);
@@ -3219,7 +3264,8 @@ async function openNotifyDialog() {
     showToast(`Could not read the notification settings: ${error.message}`, { failed: true });
     return;
   }
-  notifyAccountId = account.id;
+  // Asked for again, or another account was opened, meanwhile.
+  if (notifySession !== session || state.activeId !== account.id) return;
   dom.notifyTitle.textContent = `Notifications for ${account.label}`;
   showNotifyStatus('');
   renderDesktopState();
@@ -3242,30 +3288,43 @@ function notificationsPayload() {
   return payload;
 }
 
-async function saveNotifications() {
+// Runs `action` for the dialog as it is now open, with its button busy. Why it failed shows
+// in the dialog, or in a toast if that was closed meanwhile.
+async function runNotifyAction(button, action) {
+  const session = notifySession;
+  await withBusy(button, () => action(session), (message) => {
+    if (notifyShows(session)) showNotifyError(message);
+    else if (message) showToast(`Notifications for ${session.account.label}: ${message}`, { failed: true });
+  });
+  // The test button is free again, but only of use while pushes are on.
+  renderPushFields();
+}
+
+async function saveNotifications(session) {
   if (!dom.notifyForm.reportValidity()) throw new Error('Check the highlighted field.');
-  const url = `/api/accounts/${notifyAccountId}/notifications`;
-  fillNotifications(await api('PUT', url, notificationsPayload()));
+  const url = `/api/accounts/${session.account.id}/notifications`;
+  const saved = await api('PUT', url, notificationsPayload());
+  if (notifyShows(session)) fillNotifications(saved);
 }
 
 async function submitNotifications(event) {
   event.preventDefault();
-  await withBusy(dom.notifySave, async () => {
-    await saveNotifications();
-    dom.notifyDialog.close();
-  }, showNotifyError);
+  await runNotifyAction(dom.notifySave, async (session) => {
+    await saveNotifications(session);
+    if (notifyShows(session)) dom.notifyDialog.close();
+  });
 }
 
 async function sendTestPush() {
-  await withBusy(dom.ntfyTest, async () => {
-    await saveNotifications();
-    showNotifyStatus('Sending a test push...');
-    await api('POST', `/api/accounts/${notifyAccountId}/notifications/test`);
-  }, showNotifyError);
+  await runNotifyAction(dom.ntfyTest, async (session) => {
+    await saveNotifications(session);
+    if (notifyShows(session)) showNotifyStatus('Sending a test push...');
+    await api('POST', `/api/accounts/${session.account.id}/notifications/test`);
+  });
 }
 
 function applyNtfyResult(event) {
-  if (!dom.notifyDialog.open || event.account_id !== notifyAccountId) return;
+  if (!dom.notifyDialog.open || event.account_id !== notifySession.account.id) return;
   if (event.error) showNotifyError(`Test push failed: ${event.error}`);
   else showNotifyStatus('Test push sent. It should be on your phone now.');
 }
@@ -3273,6 +3332,7 @@ function applyNtfyResult(event) {
 function setUpNotifications() {
   dom.notifyForm.addEventListener('submit', submitNotifications);
   dom.notifyForm.elements.push.addEventListener('change', renderPushFields);
+  dom.notifyForm.elements.ntfy_url.addEventListener('input', renderTokenHint);
   dom.ntfyTest.addEventListener('click', sendTestPush);
   dom.desktopAllow.addEventListener('click', allowDesktop);
   dom.desktopToggle.addEventListener('change', toggleDesktop);

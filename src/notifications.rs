@@ -161,8 +161,14 @@ pub fn get(conn: &Connection, account: AccountId) -> rusqlite::Result<Notificati
     Ok(stored.unwrap_or_default())
 }
 
-/// Validates and stores an account's notification settings. Run it inside a transaction: a
-/// new token is written after the rest.
+/// Validates and stores an account's notification settings. Run it inside a transaction: it
+/// reads the stored ones first, and writes a new token after the rest.
+///
+/// A token is only ever sent to the server it was saved with: when the server changes, the
+/// stored token is forgotten unless the form brings a new one.
+///
+/// Turning pushes off never fails for a server or topic that could not be used: the stored
+/// one is kept instead.
 ///
 /// # Arguments
 ///
@@ -178,8 +184,8 @@ pub fn get(conn: &Connection, account: AccountId) -> rusqlite::Result<Notificati
 ///
 /// # Errors
 ///
-/// Returns `NotificationError::Invalid` for a bad server or topic, or a missing one while
-/// pushes are on, and database or encryption failures.
+/// Returns `NotificationError::Invalid` for a bad or missing server or topic while pushes
+/// are on, and database or encryption failures.
 pub fn save(
     conn: &Connection,
     cipher: &SecretCipher,
@@ -187,18 +193,36 @@ pub fn save(
     account: AccountId,
     input: &NotificationsInput,
 ) -> Result<NotificationsView, NotificationError> {
-    let url = input.ntfy_url.trim().trim_end_matches('/');
-    let topic = input.ntfy_topic.trim();
-    // While pushes are off both may be missing, but what is there must be usable.
-    if (input.push || !url.is_empty()) && !valid_url(url) {
-        return Err(NotificationError::Invalid(
-            "The ntfy server must be an http:// or https:// address.",
-        ));
+    let stored = get(conn, account)?;
+    let mut url = input.ntfy_url.trim().trim_end_matches('/');
+    let mut topic = input.ntfy_topic.trim();
+    // `None` keeps the stored token, an empty one removes it.
+    let mut token = input
+        .ntfy_token
+        .as_ref()
+        .map(|token| token.expose_secret().trim());
+    // While pushes are off both may be missing, and what cannot be used is not taken over:
+    // the page greys the fields out then, so the user could not correct them.
+    if !valid_url(url) && (input.push || !url.is_empty()) {
+        if input.push {
+            return Err(NotificationError::Invalid(
+                "The ntfy server must be an http:// or https:// address.",
+            ));
+        }
+        url = &stored.ntfy_url;
+        // A token typed for that server is not for the stored one. Removing it is fine.
+        token = token.filter(|token| token.is_empty());
     }
-    if (input.push || !topic.is_empty()) && !valid_topic(topic) {
-        return Err(NotificationError::Invalid(
-            "The topic may only use letters, digits, - and _ (at most 64).",
-        ));
+    if !valid_topic(topic) && (input.push || !topic.is_empty()) {
+        if input.push {
+            return Err(NotificationError::Invalid(
+                "The topic may only use letters, digits, - and _ (at most 64).",
+            ));
+        }
+        topic = &stored.ntfy_topic;
+    }
+    if url != stored.ntfy_url {
+        token = token.or(Some(""));
     }
     conn.prepare_cached(
         "INSERT INTO notifications (account_id, push, ntfy_url, ntfy_topic, ntfy_detail, \
@@ -215,8 +239,7 @@ pub fn save(
         input.ntfy_detail.as_str(),
         input.ntfy_open.as_str(),
     ])?;
-    if let Some(token) = &input.ntfy_token {
-        let token = token.expose_secret().trim();
+    if let Some(token) = token {
         let sealed = if token.is_empty() {
             None
         } else {
@@ -249,9 +272,17 @@ pub fn inherit(conn: &Connection, user: UserId, account: AccountId) -> rusqlite:
 
 /// Where to push an account's new mail.
 ///
+/// # Arguments
+///
+/// * `conn` - Database connection
+/// * `cipher` - Decrypts the token
+/// * `user` - Whose mail it is. A push can wait minutes for its next try, and `SQLite` gives
+///   a deleted account's id to a later account, perhaps another user's.
+/// * `account` - The account the mail came to
+///
 /// # Returns
 ///
-/// `None` when its pushes are off, or it was deleted.
+/// `None` when its pushes are off, or `user` no longer has the account.
 ///
 /// # Errors
 ///
@@ -259,28 +290,28 @@ pub fn inherit(conn: &Connection, user: UserId, account: AccountId) -> rusqlite:
 pub fn target(
     conn: &Connection,
     cipher: &SecretCipher,
+    user: UserId,
     account: AccountId,
 ) -> Result<Option<NtfyTarget>, NotificationError> {
     let stored = conn
         .prepare_cached(
-            "SELECT a.user_id, n.ntfy_token_enc, n.ntfy_url, n.ntfy_topic, n.ntfy_detail, \
-             n.ntfy_open FROM notifications n JOIN accounts a ON a.id = n.account_id \
-             WHERE n.account_id = ?1 AND n.push",
+            "SELECT n.ntfy_token_enc, n.ntfy_url, n.ntfy_topic, n.ntfy_detail, n.ntfy_open \
+             FROM notifications n JOIN accounts a ON a.id = n.account_id \
+             WHERE n.account_id = ?1 AND a.user_id = ?2 AND n.push",
         )?
-        .query_row([account], |row| {
-            let user: UserId = row.get(0)?;
-            let sealed: Option<Vec<u8>> = row.get(1)?;
+        .query_row(params![account, user], |row| {
+            let sealed: Option<Vec<u8>> = row.get(0)?;
             let target = NtfyTarget {
-                url: row.get(2)?,
-                topic: row.get(3)?,
+                url: row.get(1)?,
+                topic: row.get(2)?,
                 token: None,
-                detail: Detail::parse(&row.get::<_, String>(4)?),
-                open: TapOpens::parse(&row.get::<_, String>(5)?),
+                detail: Detail::parse(&row.get::<_, String>(3)?),
+                open: TapOpens::parse(&row.get::<_, String>(4)?),
             };
-            Ok((user, sealed, target))
+            Ok((sealed, target))
         })
         .optional()?;
-    let Some((user, sealed, mut target)) = stored else {
+    let Some((sealed, mut target)) = stored else {
         return Ok(None);
     };
     target.token = sealed
@@ -289,6 +320,24 @@ pub fn target(
         // can apply.
         .transpose()?;
     Ok(Some(target))
+}
+
+/// The user's accounts whose new mail is pushed through the ntfy server `url`.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn accounts_on_server(
+    conn: &Connection,
+    user: UserId,
+    url: &str,
+) -> rusqlite::Result<Vec<AccountId>> {
+    conn.prepare_cached(
+        "SELECT n.account_id FROM notifications n JOIN accounts a ON a.id = n.account_id \
+         WHERE a.user_id = ?1 AND n.ntfy_url = ?2 AND n.push",
+    )?
+    .query_map(params![user, url], |row| row.get(0))?
+    .collect()
 }
 
 #[cfg(test)]
@@ -336,8 +385,8 @@ mod tests {
         save(conn, &cipher(), user, account, &input)
     }
 
-    fn token_of(conn: &Connection, account: AccountId) -> Option<String> {
-        target(conn, &cipher(), account)
+    fn token_of(conn: &Connection, user: UserId, account: AccountId) -> Option<String> {
+        target(conn, &cipher(), user, account)
             .expect("read")
             .expect("pushes are on")
             .token
@@ -371,7 +420,7 @@ mod tests {
             }),
         )
         .expect("saved again");
-        let found = target(&conn, &cipher(), work)
+        let found = target(&conn, &cipher(), joe, work)
             .expect("read")
             .expect("pushes are on");
 
@@ -386,7 +435,7 @@ mod tests {
             ("https://ntfy.example.com", "mail_joe")
         );
         assert_eq!((found.detail, found.open), (Detail::Count, TapOpens::Mail));
-        assert_eq!(token_of(&conn, work).as_deref(), Some("tk_secret"));
+        assert_eq!(token_of(&conn, joe, work).as_deref(), Some("tk_secret"));
     }
 
     #[test]
@@ -404,8 +453,10 @@ mod tests {
         let kept = store(&conn, joe, work, off).expect("saved");
 
         assert_eq!((kept.push, kept.ntfy_topic.as_str()), (false, "work"));
-        assert!(target(&conn, &cipher(), work).expect("read").is_none());
-        let home = target(&conn, &cipher(), home).expect("read").expect("on");
+        assert!(target(&conn, &cipher(), joe, work).expect("read").is_none());
+        let home = target(&conn, &cipher(), joe, home)
+            .expect("read")
+            .expect("on");
         assert_eq!(home.topic, "home");
     }
 
@@ -423,8 +474,6 @@ mod tests {
             json!({"push": true, "ntfy_topic": "x"}),
             json!({"push": true, "ntfy_url": url, "ntfy_topic": "a/b"}),
             json!({"push": true, "ntfy_url": "ftp://ntfy.sh", "ntfy_topic": "ok"}),
-            json!({"push": false, "ntfy_url": "ftp://ntfy.sh"}),
-            json!({"push": false, "ntfy_topic": "a/b"}),
         ]
         .map(|form| store(&conn, joe, work, form));
 
@@ -461,7 +510,7 @@ mod tests {
             get(&conn, third).expect("read"),
             get(&conn, second).expect("read")
         );
-        assert_eq!(token_of(&conn, third).as_deref(), Some("tk_2"));
+        assert_eq!(token_of(&conn, joe, third).as_deref(), Some("tk_2"));
         assert_eq!(
             get(&conn, anns).expect("read"),
             NotificationsView::default(),
@@ -490,6 +539,101 @@ mod tests {
 
         assert!(!removed.ntfy_has_token);
         assert_eq!(left, 0);
-        assert!(target(&conn, &cipher(), work).expect("read").is_none());
+        assert!(target(&conn, &cipher(), joe, work).expect("read").is_none());
+    }
+
+    #[test]
+    fn a_saved_token_never_goes_to_another_server() {
+        let conn = test_connection();
+        let joe = user(&conn, "joe");
+        let work = account(&conn, joe, "work@example.com");
+        let form = |url: &str| json!({"push": true, "ntfy_url": url, "ntfy_topic": "x"});
+        let with_token = |url: &str, token: &str| {
+            let mut form = form(url);
+            form["ntfy_token"] = json!(token);
+            form
+        };
+        let own = "https://ntfy.example.com";
+        store(&conn, joe, work, with_token(own, "tk_own")).expect("saved");
+        // A new account starts with a copy of the token, which its user never typed for it.
+        let home = account(&conn, joe, "home@example.com");
+
+        let same = store(&conn, joe, home, form("https://ntfy.example.com/")).expect("saved");
+        let moved = store(&conn, joe, home, form("https://ntfy.sh")).expect("saved");
+        let back = store(&conn, joe, home, form(own)).expect("saved");
+        store(&conn, joe, work, with_token("https://ntfy.sh", "tk_new")).expect("saved");
+
+        assert!(same.ntfy_has_token, "a trailing slash is the same server");
+        assert!(!moved.ntfy_has_token);
+        assert!(!back.ntfy_has_token, "forgotten, not set aside");
+        assert_eq!(token_of(&conn, joe, home), None);
+        assert_eq!(token_of(&conn, joe, work).as_deref(), Some("tk_new"));
+    }
+
+    fn off(url: &str, topic: &str, token: Option<&str>) -> Value {
+        json!({
+            "push": false, "ntfy_url": url, "ntfy_topic": topic, "ntfy_token": token
+        })
+    }
+
+    #[test]
+    fn turning_pushes_off_keeps_the_stored_server_and_topic_over_unusable_ones() {
+        let conn = test_connection();
+        let joe = user(&conn, "joe");
+        let work = account(&conn, joe, "work@example.com");
+        let on = json!({
+            "push": true, "ntfy_url": "https://ntfy.example.com", "ntfy_topic": "mail",
+            "ntfy_token": "tk_own"
+        });
+        let place = |view: &NotificationsView| (view.ntfy_url.clone(), view.ntfy_topic.clone());
+
+        let before = store(&conn, joe, work, on.clone()).expect("saved");
+        let form = off("ntfy.sh", "no spaces", Some("tk_other"));
+        let unusable = store(&conn, joe, work, form).expect("not refused");
+        let mut again = on;
+        again["ntfy_token"] = Value::Null;
+        store(&conn, joe, work, again).expect("saved");
+        let token = token_of(&conn, joe, work);
+        let removed = store(&conn, joe, work, off("ntfy.sh", "mail", Some(""))).expect("saved");
+        let usable = store(&conn, joe, work, off("https://ntfy.sh", "new", None)).expect("saved");
+        let emptied = store(&conn, joe, work, off("", "", None)).expect("saved");
+
+        assert!(!unusable.push);
+        assert_eq!(place(&unusable), place(&before));
+        assert_eq!(
+            token.as_deref(),
+            Some("tk_own"),
+            "the token typed for the other server is not kept for this one"
+        );
+        assert!(!removed.ntfy_has_token);
+        assert_eq!(
+            place(&usable),
+            ("https://ntfy.sh".to_owned(), "new".to_owned())
+        );
+        assert_eq!(place(&emptied), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn the_accounts_on_a_server_are_the_users_that_push_there() {
+        let conn = test_connection();
+        let joe = user(&conn, "joe");
+        let ann = user(&conn, "ann");
+        let own = "https://ntfy.example.com";
+        let add = |user: UserId, email: &str, push: bool, url: &str| {
+            let id = account(&conn, user, email);
+            let form = json!({"push": push, "ntfy_url": url, "ntfy_topic": "x"});
+            store(&conn, user, id, form).expect("saved");
+            id
+        };
+        let work = add(joe, "work@example.com", true, own);
+        let home = add(joe, "home@example.com", true, own);
+        add(joe, "off@example.com", false, own);
+        add(joe, "public@example.com", true, "https://ntfy.sh");
+        add(ann, "ann@example.com", true, own);
+
+        let mut found = accounts_on_server(&conn, joe, own).expect("read");
+        found.sort_unstable_by_key(|id| i64::from(*id));
+
+        assert_eq!(found, [work, home]);
     }
 }
