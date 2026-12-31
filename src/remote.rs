@@ -190,7 +190,7 @@ impl FromSql for Flags {
 }
 
 /// A folder as the server lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteFolder {
     /// The name as the server spells it (modified UTF-7), used in commands.
     pub name: String,
@@ -198,20 +198,39 @@ pub struct RemoteFolder {
     pub delimiter: Option<String>,
     /// The folder's special purpose, if any.
     pub role: Option<Role>,
+    /// Whether the server says so itself (SPECIAL-USE; the inbox always counts), rather than
+    /// the folder's name.
+    pub marked: bool,
 }
 
 impl RemoteFolder {
-    /// The levels of the folder's name, outermost first, still encoded.
-    pub fn segments(&self) -> Vec<&str> {
-        match self
-            .delimiter
+    /// What the server puts between the folder and one inside it; `None` if there can be none.
+    pub fn delimiter(&self) -> Option<&str> {
+        self.delimiter
             .as_deref()
             .filter(|delimiter| !delimiter.is_empty())
-        {
+    }
+
+    /// The levels of the folder's name, outermost first, still encoded.
+    pub fn segments(&self) -> Vec<&str> {
+        match self.delimiter() {
             Some(delimiter) => self.name.split(delimiter).collect(),
             None => vec![self.name.as_str()],
         }
     }
+}
+
+/// What a server's folders are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderKind {
+    /// They hold their messages: a deleted folder takes them with it.
+    #[default]
+    Folder,
+    /// The same, on a server that cannot take single messages out of one: a message that
+    /// moves away stays behind as well, marked `\Deleted`. It has neither MOVE nor UIDPLUS.
+    Sticky,
+    /// Labels on messages that are kept elsewhere (Gmail's All Mail).
+    Label,
 }
 
 /// The state of a folder, from STATUS or when it is opened.
@@ -421,6 +440,17 @@ pub trait MailStore {
     /// Returns the IMAP failure.
     fn uids_after(&mut self, after: u32) -> Result<Vec<u32>, MailError>;
 
+    /// Whether the open folder holds a message that is not marked `\Deleted`, as those are
+    /// that moved out of a [`FolderKind::Sticky`] folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns the IMAP failure.
+    fn holds_mail(&mut self) -> Result<bool, MailError>;
+
+    /// What the server's folders are.
+    fn folder_kind(&self) -> FolderKind;
+
     /// Headers, flags and MIME structure of the messages `uids`. Messages that were
     /// expunged meanwhile are missing from the answer.
     ///
@@ -495,6 +525,42 @@ pub trait MailStore {
     /// other IMAP failures.
     fn find_message_id(&mut self, folder: &str, message_id: &str) -> Result<Vec<u32>, MailError>;
 
+    /// Creates a folder.
+    ///
+    /// # Arguments
+    ///
+    /// * `folder` - Its whole name as the server spells it, with the folders it is in
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderRefused` if the server refuses, and other IMAP failures.
+    fn create_folder(&mut self, folder: &str) -> Result<(), MailError>;
+
+    /// Renames the folder `from` to `to`, both whole names, which can also move it into
+    /// another folder. The folders inside it follow.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderRefused` if the server refuses, and other IMAP failures.
+    fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), MailError>;
+
+    /// Deletes a folder, and with it the messages it still holds. The folders inside it
+    /// stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MailError::FolderRefused` if the server refuses, and other IMAP failures.
+    fn delete_folder(&mut self, folder: &str) -> Result<(), MailError>;
+
+    /// Adds `folder` to the server's list of subscribed folders, or (`on` is false) takes
+    /// it off. rsmail shows every folder, but some mail apps show only those on the list. A
+    /// server that will not is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns other IMAP failures, such as a dropped connection.
+    fn set_subscribed(&mut self, folder: &str, on: bool) -> Result<(), MailError>;
+
     /// Waits until the server reports a change in `folder` (IDLE), at most `timeout`.
     ///
     /// # Errors
@@ -532,6 +598,23 @@ fn unavailable(folder: &str, error: imap::Error) -> MailError {
         },
         other => other.into(),
     }
+}
+
+/// Turns a refusal to change the folders into `MailError::FolderRefused`, in the server's
+/// words.
+fn refused(error: imap::Error) -> MailError {
+    let reason = match error {
+        imap::Error::No(no) => no.information,
+        imap::Error::Bad(bad) => bad.information,
+        other => return other.into(),
+    };
+    // A response code the `imap` crate does not know is left in the text:
+    // "[ALREADYEXISTS] Duplicate folder name".
+    let words = reason
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or(reason.as_str(), |(_, words)| words);
+    MailError::FolderRefused(words.trim().trim_end_matches('.').to_owned())
 }
 
 /// Converts the flags of FETCH responses, keeping only UIDs up to `upto` (servers may add
@@ -657,29 +740,67 @@ fn collect_parts(structure: &BodyStructure<'_>, path: &mut Vec<u32>, parts: &mut
     }
 }
 
-/// Gives folders without a SPECIAL-USE role one by their name ("Sent", "Spam", ...), for
-/// servers that do not mark them. Only top-level folders and children of INBOX qualify,
-/// and each role goes to one folder at most.
+/// The role a folder's name suggests ("Sent", "Spam", ...), with the name's place in the list
+/// of names for that role. Only top-level folders and children of INBOX qualify.
+fn suggested_role(folder: &RemoteFolder) -> Option<(Role, usize)> {
+    let own = match folder.segments().as_slice() {
+        [own] => mime::decode_folder_name(own),
+        [parent, own] if parent.eq_ignore_ascii_case("INBOX") => mime::decode_folder_name(own),
+        _ => return None,
+    }
+    .to_lowercase();
+    ROLE_NAMES.iter().find_map(|(role, names)| {
+        let place = names.iter().position(|name| *name == own)?;
+        Some((*role, place))
+    })
+}
+
+/// The special folder that `folder` could take the place of, were it added to `listed`: where
+/// the server does not mark that one, the better name gets the role, and of two that are as
+/// good the one listed first.
+pub fn displaced<'a>(
+    listed: &'a [RemoteFolder],
+    folder: &RemoteFolder,
+) -> Option<&'a RemoteFolder> {
+    let (role, place) = suggested_role(folder)?;
+    listed
+        .iter()
+        .filter(|other| other.role == Some(role) && !other.marked)
+        .find(|other| suggested_role(other).is_some_and(|(_, taken)| place <= taken))
+}
+
+/// Undoes the escaping of a quoted string, which `imap-proto` leaves in folder names. The
+/// `imap` crate escapes names it sends, so they would not match those the server lists.
+fn unescaped(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let escaped = (character == '\\')
+            .then(|| characters.next_if(|next| matches!(next, '\\' | '"')))
+            .flatten();
+        plain.push(escaped.unwrap_or(character));
+    }
+    plain
+}
+
+/// Gives folders without a SPECIAL-USE role the one their name suggests, for servers that do
+/// not mark them. Each role goes to one folder at most: the one whose name comes first in the
+/// list of names, wherever the server lists it.
 fn fill_missing_roles(folders: &mut [RemoteFolder]) {
-    for (role, names) in ROLE_NAMES {
+    for (role, _) in ROLE_NAMES {
         if folders.iter().any(|folder| folder.role == Some(*role)) {
             continue;
         }
-        let candidate = folders.iter_mut().find(|folder| {
-            let segments = folder.segments();
-            let placed = match segments.as_slice() {
-                [_] => true,
-                [parent, _] => parent.eq_ignore_ascii_case("INBOX"),
-                _ => false,
-            };
-            let last = segments
-                .last()
-                .map(|name| mime::decode_folder_name(name).to_lowercase());
-            folder.role.is_none()
-                && placed
-                && last.is_some_and(|last| names.contains(&last.as_str()))
-        });
-        if let Some(folder) = candidate {
+        let candidate = folders
+            .iter_mut()
+            .filter(|folder| folder.role.is_none())
+            .filter_map(|folder| {
+                let (_, place) =
+                    suggested_role(folder).filter(|(suggested, _)| suggested == role)?;
+                Some((place, folder))
+            })
+            .min_by_key(|(place, _)| *place);
+        if let Some((_, folder)) = candidate {
             folder.role = Some(*role);
         }
     }
@@ -698,6 +819,8 @@ enum Extension {
     Uidplus,
     /// The server can tell how full the mailbox is.
     Quota,
+    /// Gmail's extensions: its folders are labels.
+    Gmail,
 }
 
 /// The capabilities a server lists for each extension.
@@ -708,6 +831,7 @@ const EXTENSIONS: &[(Extension, &[&str])] = &[
     (Extension::Uidplus, &["UIDPLUS"]),
     // RFC 9208 servers list QUOTA=RES-STORAGE and the like as well; every one lists QUOTA.
     (Extension::Quota, &["QUOTA"]),
+    (Extension::Gmail, &["X-GM-EXT-1"]),
 ];
 
 /// A [`MailStore`] over a logged-in IMAP session.
@@ -765,6 +889,14 @@ where
         let _ = self.session.take_all_unsolicited();
     }
 
+    /// Closes the open folder, if any. It is open read-only, so CLOSE deletes nothing.
+    fn close_open(&mut self) -> Result<(), MailError> {
+        if self.selected.take().is_some() {
+            self.session.close()?;
+        }
+        Ok(())
+    }
+
     /// Runs `work` with `folder` open read-write, then makes it read-only again.
     ///
     /// Writes need SELECT. Everything else here expects a read-only folder, because
@@ -813,14 +945,18 @@ where
         let mut folders: Vec<RemoteFolder> = names
             .iter()
             .filter(|name| !name.attributes().contains(&NameAttribute::NoSelect))
-            .map(|name| RemoteFolder {
-                name: name.name().to_owned(),
-                delimiter: name.delimiter().map(str::to_owned),
-                role: if name.name().eq_ignore_ascii_case("INBOX") {
+            .map(|name| {
+                let role = if name.name().eq_ignore_ascii_case("INBOX") {
                     Some(Role::Inbox)
                 } else {
                     name.attributes().iter().find_map(Role::from_attribute)
-                },
+                };
+                RemoteFolder {
+                    name: unescaped(name.name()),
+                    delimiter: name.delimiter().map(unescaped),
+                    role,
+                    marked: role.is_some(),
+                }
             })
             .collect();
         drop(names);
@@ -831,10 +967,14 @@ where
 
     fn status(&mut self, folder: &str) -> Result<FolderStatus, MailError> {
         // STATUS on the open folder may be stale on some servers (RFC 3501 advises
-        // against it), so close it first. Closing a read-only folder deletes nothing.
+        // against it), so close it first.
         if self.selected.as_deref() == Some(folder) {
-            self.session.close()?;
-            self.selected = None;
+            self.close_open()?;
+        }
+        // The `imap` crate looks for the name in the answer, where these are still escaped, and
+        // would not find it. Opening the folder gives the same counters.
+        if folder.contains(['"', '\\']) {
+            return self.examine(folder);
         }
         let items = if self.has(Extension::Condstore) {
             "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
@@ -901,13 +1041,28 @@ where
 
     fn uids_after(&mut self, after: u32) -> Result<Vec<u32>, MailError> {
         // "N:*" always includes the highest UID, even when it is below N, hence the filter.
-        let found = self
-            .session
-            .uid_search(format!("UID {}:*", after.saturating_add(1)))?;
+        let first = after.saturating_add(1);
+        let found = self.session.uid_search(format!("UID {first}:*"))?;
         self.discard_unsolicited();
         let mut uids: Vec<u32> = found.into_iter().filter(|uid| *uid > after).collect();
         uids.sort_unstable();
         Ok(uids)
+    }
+
+    fn holds_mail(&mut self) -> Result<bool, MailError> {
+        let found = self.session.uid_search("UNDELETED")?;
+        self.discard_unsolicited();
+        Ok(!found.is_empty())
+    }
+
+    fn folder_kind(&self) -> FolderKind {
+        if self.has(Extension::Gmail) {
+            FolderKind::Label
+        } else if self.has(Extension::Move) || self.has(Extension::Uidplus) {
+            FolderKind::Folder
+        } else {
+            FolderKind::Sticky
+        }
     }
 
     fn summaries(&mut self, uids: &[u32]) -> Result<Vec<Summary>, MailError> {
@@ -1034,6 +1189,43 @@ where
         Ok(uids)
     }
 
+    fn create_folder(&mut self, folder: &str) -> Result<(), MailError> {
+        let created = self.session.create(folder).map_err(refused);
+        self.discard_unsolicited();
+        created
+    }
+
+    fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), MailError> {
+        // Not while it, or a folder inside it, is open.
+        self.close_open()?;
+        let renamed = self.session.rename(from, to).map_err(refused);
+        self.discard_unsolicited();
+        renamed
+    }
+
+    fn delete_folder(&mut self, folder: &str) -> Result<(), MailError> {
+        self.close_open()?;
+        let deleted = self.session.delete(folder).map_err(refused);
+        self.discard_unsolicited();
+        deleted
+    }
+
+    fn set_subscribed(&mut self, folder: &str, on: bool) -> Result<(), MailError> {
+        let changed = if on {
+            self.session.subscribe(folder)
+        } else {
+            self.session.unsubscribe(folder)
+        };
+        self.discard_unsolicited();
+        match changed {
+            Err(error @ (imap::Error::No(_) | imap::Error::Bad(_))) => {
+                tracing::debug!(folder, on, "the server keeps no such subscription: {error}");
+                Ok(())
+            }
+            other => Ok(other?),
+        }
+    }
+
     fn wait_for_change(&mut self, folder: &str, timeout: Duration) -> Result<Change, MailError> {
         if !self.has(Extension::Idle) {
             return Ok(Change::Unsupported);
@@ -1096,6 +1288,7 @@ where
 /// An in-memory server for tests.
 #[cfg(test)]
 pub(crate) mod fake {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
 
     use super::*;
@@ -1202,6 +1395,8 @@ pub(crate) mod fake {
         pub messages: Vec<FakeMessage>,
         /// The highest mod-sequence, reported when the store has CONDSTORE.
         pub modseq: u64,
+        /// The highest UID of a message that is gone: no other message gets it.
+        pub gone: u32,
     }
 
     impl FakeFolder {
@@ -1212,6 +1407,7 @@ pub(crate) mod fake {
                 uid_validity: 1,
                 messages: Vec::new(),
                 modseq: 1,
+                gone: 0,
             }
         }
 
@@ -1234,12 +1430,13 @@ pub(crate) mod fake {
         /// The UID the next message gets.
         fn next_uid(&self) -> u32 {
             let highest = self.messages.iter().map(|message| message.uid).max();
-            highest.unwrap_or(0).saturating_add(1)
+            highest.unwrap_or(0).max(self.gone).saturating_add(1)
         }
 
         /// Expunges a message: the mod-sequence grows.
         pub(crate) fn expunge(&mut self, uid: u32) {
             self.modseq = self.modseq.saturating_add(1);
+            self.gone = self.gone.max(uid);
             self.messages.retain(|message| message.uid != uid);
         }
 
@@ -1280,12 +1477,29 @@ pub(crate) mod fake {
         pub writes: usize,
         /// Writes fail, as on a read-only mailbox.
         pub refuse_writes: bool,
+        /// What comes of creating, renaming or deleting a folder, instead of the change.
+        pub folder_failure: Option<fn() -> MailError>,
         /// Writes panic, to stand for rsmail being stopped in the middle of one.
         pub crash_writes: bool,
         pub condstore: bool,
         pub idle: Vec<Change>,
         /// What the server reports as the mailbox's quota.
         pub quota: Option<Quota>,
+        /// The folders subscribed to.
+        pub subscribed: Vec<String>,
+        /// What every new folder's name has to start with, as on a server that keeps all
+        /// folders under the inbox.
+        pub prefix: String,
+        /// Whether the folders are labels.
+        pub folder_kind: FolderKind,
+        /// How many more changes to a folder are made, but lose the connection before the
+        /// answer.
+        pub lost_answers: usize,
+        /// Set when an answer is lost: the server says nothing from then on.
+        pub silence: Option<Arc<AtomicBool>>,
+        /// What the server makes of the name of a folder it creates or renames: that name
+        /// with the first of these replaced by the second.
+        pub respelling: Option<(String, String)>,
         open: Option<usize>,
     }
 
@@ -1310,6 +1524,31 @@ pub(crate) mod fake {
             }
             self.writes = self.writes.saturating_add(1);
             Ok(index)
+        }
+
+        /// Fails when the server is not to change its folders.
+        fn changeable(&self) -> Result<(), MailError> {
+            self.folder_failure.map_or(Ok(()), |failure| Err(failure()))
+        }
+
+        /// The name the server gives a folder that is to be called `name`.
+        fn respelled(&self, name: &str) -> String {
+            match &self.respelling {
+                Some((from, to)) => name.replacen(from, to, 1),
+                None => name.to_owned(),
+            }
+        }
+
+        /// Fails when the connection is to drop once the server has made a change.
+        fn answer(&mut self) -> Result<(), MailError> {
+            if self.lost_answers == 0 {
+                return Ok(());
+            }
+            self.lost_answers = self.lost_answers.saturating_sub(1);
+            if let Some(silence) = &self.silence {
+                silence.store(true, Ordering::SeqCst);
+            }
+            Err(MailError::Imap(imap::Error::ConnectionLost))
         }
 
         fn find(&self, name: &str) -> Result<usize, MailError> {
@@ -1345,6 +1584,7 @@ pub(crate) mod fake {
                     name: folder.name.clone(),
                     delimiter: Some("/".to_owned()),
                     role: folder.role,
+                    marked: false,
                 })
                 .collect())
         }
@@ -1392,6 +1632,14 @@ pub(crate) mod fake {
                 .collect();
             uids.sort_unstable();
             Ok(uids)
+        }
+
+        fn holds_mail(&mut self) -> Result<bool, MailError> {
+            Ok(!self.open_messages().is_empty())
+        }
+
+        fn folder_kind(&self) -> FolderKind {
+            self.folder_kind
         }
 
         fn summaries(&mut self, uids: &[u32]) -> Result<Vec<Summary>, MailError> {
@@ -1512,6 +1760,52 @@ pub(crate) mod fake {
                 .collect())
         }
 
+        fn create_folder(&mut self, name: &str) -> Result<(), MailError> {
+            self.changeable()?;
+            if self.find(name).is_ok() {
+                return Err(MailError::FolderRefused("Mailbox exists".to_owned()));
+            }
+            if !name.starts_with(&self.prefix) {
+                return Err(MailError::FolderRefused("Invalid namespace".to_owned()));
+            }
+            let name = self.respelled(name);
+            self.folders.push(FakeFolder::new(&name, None));
+            self.answer()
+        }
+
+        fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), MailError> {
+            self.changeable()?;
+            self.find(from)?;
+            if !to.starts_with(&self.prefix) {
+                return Err(MailError::FolderRefused("Invalid namespace".to_owned()));
+            }
+            let to = self.respelled(to);
+            for folder in &mut self.folders {
+                if let Some(rest) = folder.name.strip_prefix(from)
+                    && (rest.is_empty() || rest.starts_with('/'))
+                {
+                    folder.name = format!("{to}{rest}");
+                }
+            }
+            self.answer()
+        }
+
+        fn delete_folder(&mut self, name: &str) -> Result<(), MailError> {
+            self.changeable()?;
+            let index = self.find(name)?;
+            self.folders.remove(index);
+            self.open = None;
+            self.answer()
+        }
+
+        fn set_subscribed(&mut self, name: &str, on: bool) -> Result<(), MailError> {
+            self.subscribed.retain(|subscribed| subscribed != name);
+            if on {
+                self.subscribed.push(name.to_owned());
+            }
+            Ok(())
+        }
+
         fn wait_for_change(&mut self, name: &str, _: Duration) -> Result<Change, MailError> {
             self.find(name)?;
             if self.idle.is_empty() {
@@ -1564,6 +1858,14 @@ pub(crate) mod fake {
             self.server().uids_after(after)
         }
 
+        fn holds_mail(&mut self) -> Result<bool, MailError> {
+            self.server().holds_mail()
+        }
+
+        fn folder_kind(&self) -> FolderKind {
+            self.server().folder_kind()
+        }
+
         fn summaries(&mut self, uids: &[u32]) -> Result<Vec<Summary>, MailError> {
             self.server().summaries(uids)
         }
@@ -1604,6 +1906,22 @@ pub(crate) mod fake {
             message_id: &str,
         ) -> Result<Vec<u32>, MailError> {
             self.server().find_message_id(folder, message_id)
+        }
+
+        fn create_folder(&mut self, folder: &str) -> Result<(), MailError> {
+            self.server().create_folder(folder)
+        }
+
+        fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), MailError> {
+            self.server().rename_folder(from, to)
+        }
+
+        fn delete_folder(&mut self, folder: &str) -> Result<(), MailError> {
+            self.server().delete_folder(folder)
+        }
+
+        fn set_subscribed(&mut self, folder: &str, on: bool) -> Result<(), MailError> {
+            self.server().set_subscribed(folder, on)
         }
 
         fn wait_for_change(
@@ -1700,6 +2018,13 @@ mod tests {
         let store = ImapStore::start(session).expect("scripted start succeeds");
         (store, sent)
     }
+
+    /// The same answers of a server without extensions.
+    const OLD_START: &str = concat!(
+        "a1 OK LOGIN completed\r\n",
+        "* CAPABILITY IMAP4rev1\r\n",
+        "a2 OK Success\r\n",
+    );
 
     fn sent_commands(sent: &Arc<Mutex<Vec<u8>>>) -> String {
         String::from_utf8_lossy(&sent.lock().expect("log")).into_owned()
@@ -2099,11 +2424,6 @@ mod tests {
 
     #[test]
     fn without_uidplus_deleted_messages_stay_flagged_rather_than_expunge_others() {
-        const OLD_START: &str = concat!(
-            "a1 OK LOGIN completed\r\n",
-            "* CAPABILITY IMAP4rev1\r\n",
-            "a2 OK Success\r\n",
-        );
         let (mut store, sent) = scripted_store(OLD_START, &write_answers(3, 1));
 
         store.delete_messages("Trash", &[3]).expect("deleted");
@@ -2201,6 +2521,133 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_created_renamed_and_deleted_and_the_subscriptions_follow() {
+        let (mut store, sent) = scripted_store(
+            MODERN_START,
+            concat!(
+                "a4 OK Created\r\n",
+                // Some servers keep no list of subscriptions.
+                "a5 NO Not supported\r\n",
+                "* 0 EXISTS\r\n",
+                "a6 OK [READ-ONLY] Examined\r\n",
+                "a7 OK Closed\r\n",
+                "a8 OK Renamed\r\n",
+                "a9 OK Deleted\r\n",
+                "a10 OK Unsubscribed\r\n",
+            ),
+        );
+
+        store.create_folder("Tom &- Jerry").expect("created");
+        store.set_subscribed("Tom &- Jerry", true).expect("ignored");
+        store.examine("Tom &- Jerry").expect("opened");
+        store
+            .rename_folder("Tom &- Jerry", "Archive/T")
+            .expect("renamed");
+        store.delete_folder("Archive/T").expect("deleted");
+        store
+            .set_subscribed("Archive/T", false)
+            .expect("unsubscribed");
+
+        let commands = sent_commands(&sent);
+        let commands: Vec<&str> = commands.lines().skip(3).collect();
+        assert_eq!(
+            commands,
+            [
+                r#"a4 CREATE "Tom &- Jerry""#,
+                r#"a5 SUBSCRIBE "Tom &- Jerry""#,
+                r#"a6 EXAMINE "Tom &- Jerry""#,
+                "a7 CLOSE",
+                r#"a8 RENAME "Tom &- Jerry" "Archive/T""#,
+                r#"a9 DELETE "Archive/T""#,
+                r#"a10 UNSUBSCRIBE "Archive/T""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn names_with_quotes_and_backslashes_are_listed_as_they_are_sent() {
+        // As the server quotes them: My "best" photos, and a\b.
+        let (mut store, sent) = scripted_store(
+            MODERN_START,
+            concat!(
+                r#"* LIST () "/" "My \"best\" photos""#,
+                "\r\n",
+                r#"* LIST () "/" "a\\b""#,
+                "\r\n",
+                "a4 OK Listed\r\na5 OK Deleted\r\n",
+            ),
+        );
+
+        let listed = store.folders().expect("listed");
+        store.delete_folder(&listed[0].name).expect("deleted");
+
+        let names: Vec<&str> = listed.iter().map(|folder| folder.name.as_str()).collect();
+        assert_eq!(names, [r#"My "best" photos"#, r"a\b"]);
+        assert!(sent_commands(&sent).ends_with("a5 DELETE \"My \\\"best\\\" photos\"\r\n"));
+    }
+
+    #[test]
+    fn a_folder_with_a_quote_in_its_name_has_a_status() {
+        let (mut store, _) = scripted_store(
+            MODERN_START,
+            "* 3 EXISTS\r\n* OK [UIDNEXT 8] Next\r\na4 OK [READ-ONLY] Examined\r\n",
+        );
+
+        let status = store.status(r#"Say "hi""#).expect("status");
+
+        assert_eq!((status.messages, status.uid_next), (3, Some(8)));
+    }
+
+    #[test]
+    fn messages_an_earlier_move_left_behind_are_no_mail() {
+        let answers = "* SEARCH\r\na3 OK Done\r\n* SEARCH 5\r\na4 OK Done\r\n";
+        let (mut store, sent) = scripted_store(OLD_START, answers);
+
+        let emptied = store.holds_mail().expect("searched");
+        let used = store.holds_mail().expect("searched");
+
+        assert_eq!((emptied, used), (false, true));
+        assert!(sent_commands(&sent).ends_with("a4 UID SEARCH UNDELETED\r\n"));
+    }
+
+    #[test]
+    fn what_a_servers_folders_are_follows_from_its_extensions() {
+        let (gmail, _) = scripted_store(
+            "a1 OK LOGIN completed\r\n* CAPABILITY IMAP4rev1 X-GM-EXT-1\r\na2 OK Done\r\n",
+            "",
+        );
+        let (modern, _) = scripted_store(MODERN_START, "");
+        let (old, _) = scripted_store(OLD_START, "");
+
+        assert_eq!(gmail.folder_kind(), FolderKind::Label);
+        assert_eq!(modern.folder_kind(), FolderKind::Folder);
+        assert_eq!(old.folder_kind(), FolderKind::Sticky);
+    }
+
+    #[test]
+    fn a_refused_folder_change_gives_the_servers_words_without_its_code() {
+        let (mut store, _) = scripted_store(
+            MODERN_START,
+            concat!(
+                "a4 NO [ALREADYEXISTS] Duplicate folder name Work (Failure)\r\n",
+                "a5 NO Permission denied\r\n",
+            ),
+        );
+
+        let duplicate = store.create_folder("Work").expect_err("refused");
+        let denied = store.delete_folder("Work").expect_err("refused");
+
+        assert_eq!(
+            duplicate.to_string(),
+            "The mail server refused: Duplicate folder name Work (Failure)"
+        );
+        assert_eq!(
+            denied.to_string(),
+            "The mail server refused: Permission denied"
+        );
+    }
+
+    #[test]
     fn uid_sets_use_ranges() {
         assert_eq!(uid_set(&[7, 1, 2, 3, 9, 10, 3]), "1:3,7,9:10");
         assert_eq!(uid_set(&[5]), "5");
@@ -2213,6 +2660,7 @@ mod tests {
             name: name.to_owned(),
             delimiter: Some(".".to_owned()),
             role,
+            marked: role.is_some(),
         };
         let mut folders = vec![
             folder("INBOX", Some(Role::Inbox)),
@@ -2237,6 +2685,45 @@ mod tests {
                 Some(Role::Archive)
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_with_a_better_name_keeps_its_role() {
+        let mut folders: Vec<RemoteFolder> = ["Bin", "Draft", "Drafts", "Trash"]
+            .iter()
+            .map(|name| RemoteFolder {
+                name: (*name).to_owned(),
+                delimiter: Some("/".to_owned()),
+                ..RemoteFolder::default()
+            })
+            .collect();
+
+        fill_missing_roles(&mut folders);
+
+        let roles: Vec<Option<Role>> = folders.iter().map(|folder| folder.role).collect();
+        assert_eq!(roles, [None, None, Some(Role::Drafts), Some(Role::Trash)]);
+    }
+
+    #[test]
+    fn only_a_special_folder_the_server_does_not_mark_can_be_displaced() {
+        let named = |name: &str| RemoteFolder {
+            name: name.to_owned(),
+            delimiter: Some("/".to_owned()),
+            ..RemoteFolder::default()
+        };
+        let taken = |special: &str, marked: bool, new: &str| {
+            let special = RemoteFolder {
+                role: Some(Role::Trash),
+                marked,
+                ..named(special)
+            };
+            displaced(&[special], &named(new)).is_some()
+        };
+
+        assert!(taken("Bin", false, "Trash"), "a better name");
+        assert!(taken("INBOX/Trash", false, "Trash"), "as good a name");
+        assert!(!taken("Trash", false, "Bin"), "a worse name");
+        assert!(!taken("Bin", true, "Trash"), "marked by the server");
     }
 
     #[test]

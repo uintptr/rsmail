@@ -341,6 +341,27 @@ pub fn decode_folder_name(name: &str) -> String {
     decoded
 }
 
+/// Encodes a folder name in modified UTF-7, as IMAP commands want it: `Entwürfe` becomes
+/// `Entw&APw-rfe`. The reverse of [`decode_folder_name`].
+pub fn encode_folder_name(name: &str) -> String {
+    let plain = |character: &char| matches!(character, ' '..='~');
+    let characters: Vec<char> = name.chars().collect();
+    let mut encoded = String::with_capacity(name.len());
+    // One slice per run of characters that are all printable ASCII, or all not.
+    for run in characters.chunk_by(|a, b| plain(a) == plain(b)) {
+        let text: String = run.iter().collect();
+        if run.first().is_some_and(plain) {
+            encoded.push_str(&text.replace('&', "&-"));
+        } else {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            encoded.push('&');
+            encoded.push_str(&FOLDER_NAME_BASE64.encode(bytes));
+            encoded.push('-');
+        }
+    }
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +483,18 @@ mod tests {
         assert_eq!(decode_folder_name("&ZeVnLIqe-"), "日本語");
         assert_eq!(decode_folder_name("broken &abc"), "broken &abc");
         assert_eq!(decode_folder_name("INBOX"), "INBOX");
+    }
+
+    #[test]
+    fn folder_names_encode_to_modified_utf7_and_back() {
+        assert_eq!(encode_folder_name("Entwürfe"), "Entw&APw-rfe");
+        assert_eq!(encode_folder_name("Tom & Jerry"), "Tom &- Jerry");
+        assert_eq!(encode_folder_name("日本語"), "&ZeVnLIqe-");
+        assert_eq!(encode_folder_name("Receipts 2026"), "Receipts 2026");
+        // An emoji is two UTF-16 code units.
+        for name in ["🎉 party & más", "é&é", ""] {
+            assert_eq!(decode_folder_name(&encode_folder_name(name)), name);
+        }
     }
 
     #[test]

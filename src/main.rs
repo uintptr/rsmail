@@ -12,6 +12,7 @@ mod drafts;
 mod error;
 mod events;
 mod extract;
+mod folders;
 mod idle;
 mod jobs;
 mod mail;

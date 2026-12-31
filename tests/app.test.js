@@ -24,7 +24,7 @@ class Storage {
   removeItem(key) { delete this[key]; }
 }
 
-// As much of an element as the notifications dialog needs.
+// As much of an element as the dialogs tested here need.
 class FakeElement {
   constructor(properties = {}) {
     this.attributes = new Map();
@@ -33,10 +33,13 @@ class FakeElement {
       remove: (name) => this.classes.delete(name),
       toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
     };
-    Object.assign(this, { textContent: '', hidden: false, disabled: false }, properties);
+    Object.assign(this, { textContent: '', hidden: false, disabled: false, options: [] }, properties);
   }
 
-  setAttribute(name, value) { this.attributes.set(name, value); }
+  setAttribute(name, value) {
+    this.attributes.set(name, value);
+    if (name === 'value') this.value = value;
+  }
 
   removeAttribute(name) { this.attributes.delete(name); }
 
@@ -47,6 +50,18 @@ class FakeElement {
   close() { this.open = false; }
 
   reportValidity() { return true; }
+
+  append(...children) {
+    this.textContent += children.filter((child) => typeof child === 'string').join('');
+  }
+
+  replaceChildren(...children) {
+    this.options = children.filter((child) => typeof child !== 'string');
+  }
+
+  reset() {}
+
+  select() {}
 }
 
 function fakeDom() {
@@ -62,6 +77,19 @@ function fakeDom() {
     ...make(names),
     notifyDialog: new FakeElement({ open: false }),
     notifyForm: new FakeElement({ elements: make(fields) }),
+    ...make(['folderTitle', 'folderSave', 'folderError']),
+    folderDialog: new FakeElement({ open: false }),
+    folderForm: new FakeElement({ elements: make(['name', 'parent']) }),
+    ...make(['folderDeleteTitle', 'folderDeleteText', 'folderDeleteConfirm', 'folderDeleteError']),
+    folderDeleteDialog: new FakeElement({ open: false }),
+    ruleDialog: new FakeElement({ open: false }),
+    ruleError: new FakeElement(),
+    ruleForm: new FakeElement({
+      elements: {
+        folder_id: new FakeElement({ dataset: {} }),
+        mark_read: new FakeElement({ dataset: {}, checked: false }),
+      },
+    }),
   };
 }
 
@@ -85,7 +113,11 @@ function load({ stored = {}, permission = 'granted' } = {}) {
     ResizeObserver: class {},
     isSecureContext: true,
     Notification: { permission, requestPermission: async () => permission },
-    document: { documentElement: new FakeElement({ dataset: {} }), addEventListener() {} },
+    document: {
+      documentElement: new FakeElement({ dataset: {} }),
+      addEventListener() {},
+      createElement: () => new FakeElement(),
+    },
   });
   context.window = context;
   vm.runInContext(fs.readFileSync(SCRIPT, 'utf8'), context, { filename: SCRIPT });
@@ -298,4 +330,263 @@ test('a choice follows its account to a new address', () => {
 
   assert.deepEqual([same, page.app.desktopWanted(renamed)], [false, false]);
   assert.equal(page.localStorage.getItem(key), null);
+});
+
+// Folders as the server lists them: in display order, each with its depth.
+const FOLDERS = [
+  ['Inbox', 0, 'inbox'], ['Archive', 0, 'archive'], ['2025', 1, null],
+  ['Homelab', 0, null], ['Alerts', 1, null], ['Disks', 2, null], ['Travel', 0, null],
+].map(([name, depth, role], index) => ({ id: index + 1, name, depth, role, total: 0, unread: 0 }));
+
+const named = (page, name) => page.state.folders.find((folder) => folder.name === name);
+// The server's answer to what a call of the page asked for.
+const answer = (call, folderId, error = null) => ({
+  type: 'folder_result', account_id: WORK.id, request: call.body.request, folder_id: folderId, error,
+});
+
+// Opens the form for a new folder, fills it in and submits it.
+function submitNewFolder(page, name) {
+  page.app.openFolderDialog();
+  page.dom.folderForm.elements.name.value = name;
+  return page.app.saveFolder(submitted);
+}
+
+test('a folder knows the one it is in, and those inside it', () => {
+  const page = load();
+  page.state.folders = FOLDERS;
+  const parent = (name) => page.app.parentOf(named(page, name))?.name;
+  const inside = (name) => page.app.foldersInside(named(page, name)).map((folder) => folder.name);
+
+  assert.equal(parent('2025'), 'Archive');
+  assert.equal(parent('Disks'), 'Alerts');
+  assert.equal(parent('Homelab'), undefined);
+  assert.equal(inside('Homelab').join(), 'Alerts,Disks');
+  assert.equal(inside('Archive').join(), '2025');
+  assert.equal(inside('Travel').length, 0);
+});
+
+test('a new folder can be there before the request for it is answered', async () => {
+  const page = load();
+
+  const saving = submitNewFolder(page, '  Invoices ');
+  const asked = page.calls.at(-1);
+  const busy = page.dom.folderSave.disabled;
+  await page.app.applyFolderResult(answer(asked, 9));
+  asked.answer(null);
+  await saving;
+
+  const { request, ...body } = asked.body;
+  assert.equal(`${asked.method} ${asked.url}`, 'POST /api/accounts/1/folders');
+  assert.equal(JSON.stringify(body), '{"name":"Invoices","parent":null}');
+  assert.match(request, /./);
+  assert.equal(busy, true);
+  assert.equal(page.dom.folderDialog.open, false);
+  assert.equal(page.toasts.join(), 'Created Invoices.');
+});
+
+test('two new folders of the same name each get their own answer', async () => {
+  const page = load();
+  const refusal = 'There is already a folder called 2025 there.';
+
+  const first = submitNewFolder(page, '2025');
+  const firstCall = page.calls.at(-1);
+  // Closed while the server is slow, and another one asked for, elsewhere.
+  vm.runInContext('folderDraft = null', page.app);
+  const second = submitNewFolder(page, '2025');
+  const secondCall = page.calls.at(-1);
+  await page.app.applyFolderResult(answer(firstCall, 8));
+  await first;
+  const waiting = page.dom.folderSave.disabled;
+  await page.app.applyFolderResult(answer(secondCall, null, refusal));
+  await second;
+
+  assert.notEqual(firstCall.body.request, secondCall.body.request);
+  assert.equal(page.toasts.join(), 'Created 2025.');
+  assert.equal(waiting, true);
+  assert.equal(page.dom.folderDialog.open, true);
+  assert.equal(page.dom.folderError.textContent, refusal);
+});
+
+test('a refused folder change shows in its form, or in a message once that is closed', async () => {
+  const page = load();
+  const refusal = 'There is already a folder called Trips there.';
+
+  const refused = submitNewFolder(page, 'Trips');
+  await page.app.applyFolderResult(answer(page.calls.at(-1), null, refusal));
+  await refused;
+  const shown = page.dom.folderError.textContent;
+  const saving = page.app.saveFolder(submitted);
+  vm.runInContext('folderDraft = null', page.app);
+  await page.app.applyFolderResult(answer(page.calls.at(-1), null, refusal));
+  await saving;
+
+  assert.equal(shown, refusal);
+  assert.equal(page.toasts.join(), `Could not create Trips: ${refusal}`);
+});
+
+test('a new folder for a rule is told in its form, also once the folder form is closed', async () => {
+  const page = load();
+  page.state.folders = FOLDERS;
+  const { folder_id: target } = page.dom.ruleForm.elements;
+  vm.runInContext('ruleDraft = {}', page.app);
+  page.app.fillRuleTargets(4);
+  // Asks for a folder and closes the form before the mail server answers.
+  const ask = (name) => {
+    target.value = target.options.at(-1).value;
+    const choosing = page.app.chooseRuleTarget();
+    page.dom.folderForm.elements.name.value = name;
+    const saving = page.app.saveFolder(submitted);
+    vm.runInContext('folderDraft = null', page.app);
+    return Promise.all([choosing, saving]);
+  };
+
+  const refused = ask('Trips');
+  await page.app.applyFolderResult(answer(page.calls.at(-1), null, 'No.'));
+  await refused;
+  const kept = target.value;
+  const error = page.dom.ruleError.textContent;
+  const made = ask('Trips');
+  page.state.folders = [...FOLDERS, { ...FOLDERS[6], id: 8, name: 'Trips' }];
+  await page.app.applyFolderResult({ ...answer(page.calls.at(-1), 8), account_id: HOME.id });
+  await made;
+
+  assert.deepEqual([kept, error], ['4', 'Could not create Trips: No.']);
+  assert.equal(target.value, '8');
+  assert.equal(page.toasts.length, 0, 'they would be behind the form');
+});
+
+test('a change that failed after its form gave up waiting is told', async () => {
+  const page = load();
+
+  const saving = submitNewFolder(page, 'Trips');
+  const asked = page.calls.at(-1);
+  page.app.dropFolderRequests();
+  await saving;
+  const late = { ...answer(asked, null, 'No.'), account_id: HOME.id };
+  await page.app.applyFolderResult(late);
+  await page.app.applyFolderResult({ ...late, request: 'another-tab-1' });
+
+  assert.deepEqual(page.toasts, ['A folder change could not be finished: No.']);
+});
+
+test('a change asked for before the live connection was there does not wait forever', async () => {
+  const page = load();
+  const listeners = {};
+  page.app.given.WebSocket = class {
+    addEventListener(name, listener) { listeners[name] = listener; }
+  };
+  vm.runInContext(`
+    WebSocket = given.WebSocket;
+    location = { protocol: 'https:', host: 'mail.example.com' };
+    loadAccounts = scheduleRefresh = () => {};
+  `, page.app);
+
+  const saving = submitNewFolder(page, 'Trips');
+  page.app.connectLive();
+  listeners.open();
+  await saving;
+
+  assert.match(page.dom.folderError.textContent, /connection to rsmail dropped/);
+});
+
+test('a form does not wait for an answer that a dropped connection may have lost', async () => {
+  const page = load();
+
+  const saving = submitNewFolder(page, 'Trips');
+  page.app.dropFolderRequests();
+  await saving;
+
+  assert.match(page.dom.folderError.textContent, /connection to rsmail dropped/);
+  assert.equal(page.dom.folderSave.disabled, false);
+  assert.equal(page.dom.folderDialog.open, true);
+});
+
+test('a folder in one the server does not list can go to the top level', () => {
+  const page = load();
+  const hidden = { ...named({ state: { folders: FOLDERS } }, 'Travel'), within: 'Old' };
+  page.state.folders = [...FOLDERS.filter((folder) => folder.id !== hidden.id), hidden];
+  const { parent, name } = page.dom.folderForm.elements;
+  // The place sent for what the form says.
+  const spot = (choice) => {
+    page.app.openFolderDialog({ folder: hidden });
+    if (choice === undefined) name.value = 'Trips';
+    else parent.value = choice;
+    page.app.saveFolder(submitted);
+    return JSON.stringify(page.calls.at(-1).body.spot);
+  };
+
+  const untouched = spot();
+  const shown = parent.options.slice(0, 2).map((option) => option.textContent).join();
+
+  assert.equal(untouched, '"stay"');
+  assert.equal(shown, 'Old,Top level');
+  assert.equal(spot(''), '"top"');
+  assert.equal(spot('4'), '{"inside":4}');
+  const asked = page.calls.length;
+  page.app.openFolderDialog({ folder: hidden });
+  page.app.saveFolder(submitted);
+  assert.equal(page.calls.length, asked, 'nothing to change');
+  assert.equal(page.dom.folderDialog.open, false);
+});
+
+test('the question before a deletion is not asked in another account', async () => {
+  const page = load();
+  page.state.folders = FOLDERS;
+
+  const asking = page.app.openFolderDeletion(named(page, 'Travel'));
+  page.state.activeId = HOME.id;
+  page.calls.at(-1).answer([]);
+  await asking;
+
+  assert.equal(page.calls.at(-1).url, '/api/accounts/1/rules');
+  assert.equal(page.dom.folderDeleteDialog.open, false);
+});
+
+test('the lists of folders on screen follow the folders', () => {
+  const page = load();
+  page.state.folders = FOLDERS;
+  const move = new FakeElement({ value: '', closest: () => null });
+  const { folder_id: target } = page.dom.ruleForm.elements;
+  vm.runInContext('fitToolbar = () => {}', page.app);
+  page.app.given.reader = { querySelector: () => move };
+  vm.runInContext('view = { reader: given.reader }', page.app);
+  page.app.renderFolderChoices();
+  page.dom.ruleDialog.open = true;
+  page.app.fillRuleTargets(7);
+  const untouched = target.options;
+  page.app.renderFolderChoices();
+  const same = target.options === untouched;
+
+  page.state.folders = [...FOLDERS, { ...FOLDERS[6], id: 8, name: 'Trips' }];
+  page.app.renderFolderChoices();
+  const names = (select) => select.options.map((option) => option.textContent.trim());
+  const chosen = target.value;
+  page.state.folders = FOLDERS.slice(0, 6);
+  page.app.renderFolderChoices();
+
+  assert.equal(same, true, 'an open list is left alone');
+  assert.equal(chosen, '7');
+  assert.equal(names(move).includes('Trips'), false, 'and gone again');
+  assert.equal(names(target).at(-1), 'New folder...');
+  assert.equal(target.value, '', 'its folder is gone');
+});
+
+test('a folder that goes away leaves the message being written on screen', async () => {
+  const panes = async (composing) => {
+    const page = load();
+    page.app.given.composer = composing ? {} : null;
+    vm.runInContext(`
+      composer = given.composer;
+      view = { accountId: 1, searchInput: {}, listPane: {}, root: { dataset: { view: 'reader' } } };
+      applyDensity = renderFolders = renderMessages = renderReader = loadFirstPage = scheduleHistory = () => {};
+    `, page.app);
+    Object.assign(page.state, { folders: FOLDERS, folderId: 7 });
+    const loading = page.app.loadFolders();
+    page.calls.at(-1).answer(FOLDERS.slice(0, 6));
+    await loading;
+    return [page.state.folderId, vm.runInContext('view.root.dataset.view', page.app)].join();
+  };
+
+  assert.equal(await panes(true), '1,reader');
+  assert.equal(await panes(false), '1,list');
 });

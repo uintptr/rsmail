@@ -5,6 +5,9 @@
   --pico-font-family-sans-serif: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --pico-font-family: var(--pico-font-family-sans-serif);
   --pico-border-radius: 0.6rem;
+  /* Behind the white words of a button that deletes, in either theme. */
+  --rs-bad-fill: #c92a2a;
+  --rs-bad-fill-hover: #a61e1e;
 }
 
 /* app.js always sets data-theme (saved choice, else the OS setting), so each theme is
@@ -572,6 +575,82 @@ body {
   margin-right: auto;
   --pico-color: var(--rs-bad);
   --pico-border-color: var(--rs-bad);
+}
+
+/* Folders: the form for one, and the question before one is deleted. */
+#folder-dialog,
+#folder-delete-dialog {
+  --pico-form-element-spacing-vertical: 0.6rem;
+}
+
+#folder-dialog article,
+#folder-delete-dialog article {
+  width: min(30rem, 100%);
+}
+
+#folder-dialog h2,
+#folder-delete-dialog h2 {
+  overflow-wrap: anywhere;
+}
+
+#folder-form,
+#folder-form label:last-of-type select {
+  margin-bottom: 0;
+}
+
+/* After the form, so what is above it stays where it is. */
+#folder-error,
+#folder-delete-error {
+  margin: 0.75rem 0 0;
+}
+
+.folder-note {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.folder-note + .folder-note {
+  margin-top: 1rem;
+}
+
+.folder-note .icon {
+  flex: none;
+  margin-top: 0.15rem;
+  color: var(--pico-muted-color);
+}
+
+.folder-note p {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.folder-note strong {
+  font-weight: 600;
+}
+
+#folder-dialog footer,
+#folder-delete-dialog footer {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: flex-end;
+}
+
+#folder-dialog footer button,
+#folder-delete-dialog footer button {
+  width: auto;
+  margin: 0;
+}
+
+button.danger {
+  --pico-background-color: var(--rs-bad-fill);
+  --pico-border-color: var(--rs-bad-fill);
+  --pico-color: #ffffff;
+}
+
+button.danger:is(:hover, :active, :focus) {
+  --pico-background-color: var(--rs-bad-fill-hover);
+  --pico-border-color: var(--rs-bad-fill-hover);
 }
 
 /* Mail rules: the form for one, and the list of an account's rules. */
@@ -1312,7 +1391,8 @@ body[data-resizing] iframe {
   text-decoration: none;
 }
 
-.folder-link:hover {
+.folder-link:hover,
+.folder-item:hover .folder-link:not([aria-current="true"]) {
   background: var(--pico-dropdown-hover-background-color);
   color: var(--rs-text);
 }
@@ -1349,6 +1429,49 @@ body[data-resizing] iframe {
   color: var(--pico-primary);
   font-size: 0.8rem;
   font-weight: 700;
+}
+
+/* An ordinary folder: the button for its menu lies over the unread count, and shows in its
+   place while the pointer is on the folder, the button has the focus or its menu is open. */
+.folder-item {
+  position: relative;
+}
+
+.folder-item .folder-count {
+  min-width: 1.3rem;
+  text-align: right;
+}
+
+.folder-tool {
+  position: absolute;
+  top: 0;
+  right: 0.25rem;
+  bottom: 0;
+  align-items: center;
+  width: auto;
+  height: 1.75rem;
+  margin: auto 0;
+  padding: 0 0.35rem;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.folder-tool:hover,
+.folder-tool:focus-visible,
+.folder-tool[aria-expanded="true"] {
+  background: var(--pico-muted-border-color);
+}
+
+.folder-item:hover .folder-tool,
+.folder-tool:focus-visible,
+.folder-tool[aria-expanded="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.folder-item:hover .folder-count,
+.folder-item:has(.folder-tool:is(:focus-visible, [aria-expanded="true"])) .folder-count {
+  visibility: hidden;
 }
 
 /* Message list */
@@ -2091,6 +2214,36 @@ body[data-resizing] iframe {
   background-position: center right 0.6rem;
 }
 
+.menu-item.danger,
+.menu-item.danger .icon {
+  color: var(--rs-bad);
+}
+
+/* Muted rather than faded, as Pico has it: on a phone it says why it cannot be used. */
+.menu-item:disabled {
+  color: var(--pico-muted-color);
+  opacity: 1;
+}
+
+.menu-item:disabled .icon {
+  color: var(--pico-muted-color);
+  opacity: 0.6;
+}
+
+.menu-item small {
+  display: block;
+}
+
+.menu-heading {
+  margin: 0;
+  padding: 0.4rem 0.9rem;
+  overflow: hidden;
+  color: var(--pico-muted-color);
+  font-size: 0.9rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* On a phone the sheet's rows are finger-sized. */
 .sheet .menu-item {
   padding: 0.8rem 0.9rem;
@@ -2753,6 +2906,24 @@ body[data-resizing] iframe {
   .list-search input[type="search"],
   .search-scope {
     height: 2.75rem;
+  }
+
+  /* Nothing hovers here: the button is always there, beside the count. */
+  .folder-item .folder-link {
+    padding-right: 2.75rem;
+  }
+
+  .folder-item .folder-tool {
+    right: 0;
+    height: auto;
+    margin: 0;
+    background: transparent;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .folder-item .folder-link .folder-count {
+    visibility: visible;
   }
 
   .folder-link,

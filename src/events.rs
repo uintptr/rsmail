@@ -104,6 +104,17 @@ pub enum Event<'a> {
         /// Why it could not be made, if it could not.
         error: Option<&'a str>,
     },
+    /// A folder was created, renamed or deleted as the user asked, or could not be.
+    FolderResult {
+        /// The folder's account.
+        account_id: AccountId,
+        /// What the tab that asked called its request, to know the answer by.
+        request: &'a str,
+        /// The folder; `None` for one that could not be created.
+        folder_id: Option<FolderId>,
+        /// Why it could not be done, if it could not.
+        error: Option<&'a str>,
+    },
     /// A test push requested from the notifications dialog was sent, or failed.
     NtfyResult {
         /// The account whose settings it tried.

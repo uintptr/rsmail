@@ -44,9 +44,10 @@ a SQLite database, the attachment cache and an encryption key.
   sent for you. rsmail remembers which senders you asked.
 - **The usual mail work:** folders, archive, delete, move (or drag a message onto a
   folder), star, mark read or unread, mark a whole folder read, empty Trash and Junk,
-  and keyboard shortcuts (`r` reply, `a` reply all, `f` forward, `e` archive, `#`
-  delete, `s` star, `u` read or unread, `c` new message). rsmail can also handle
-  `mailto:` links, and shows how full the mailbox is when the server says.
+  create, rename and delete folders, and keyboard shortcuts (`r` reply, `a` reply all,
+  `f` forward, `e` archive, `#` delete, `s` star, `u` read or unread, `c` new message).
+  rsmail can also handle `mailto:` links, and shows how full the mailbox is when the
+  server says.
 - **Your layout:** reader beside the list, below it or full width; resizable panes; a
   compact list, or one with previews; light and dark themes; and a phone layout with one
   pane at a time.

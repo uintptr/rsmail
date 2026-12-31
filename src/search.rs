@@ -947,6 +947,7 @@ mod tests {
             depth: 0,
             position: u32::try_from(position).expect("small"),
             role: Some(role),
+            within: None,
         })
         .collect();
         let folders = mailbox::reconcile_folders(&conn, account, &plans).expect("folders");

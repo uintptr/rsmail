@@ -358,6 +358,10 @@ function buildMailView(account) {
     type: 'button', class: 'icon-button', 'data-action': 'refresh',
     title: 'Check for new mail', 'aria-label': 'Check for new mail',
   }, icon('refresh'));
+  const newFolder = element('button', {
+    type: 'button', class: 'icon-button', 'data-action': 'new-folder',
+    title: 'New folder', 'aria-label': 'New folder',
+  }, icon('plus'));
   // Sync state lives on the refresh button, so nothing on screen moves when it changes. This
   // hidden live region only lets screen readers hear about problems.
   const status = element('p', { class: 'visually-hidden', role: 'status' });
@@ -373,7 +377,7 @@ function buildMailView(account) {
   const quota = element('div', { class: 'quota', hidden: '' },
     element('div', { class: 'quota-words' }, quotaWords, quotaShare), quotaBar);
   const foldersPane = element('div', { class: 'pane folders-pane', role: 'navigation', 'aria-label': 'Folders' },
-    element('div', { class: 'pane-head' }, title, refresh), status, folderList, quota);
+    element('div', { class: 'pane-head' }, title, newFolder, refresh), status, folderList, quota);
 
   const listTitle = element('h2', {});
   // Only in Trash and Junk, disabled while empty. Right after the title, so the buttons
@@ -957,27 +961,64 @@ function renderQuota() {
   view.quotaBar.setAttribute('aria-valuetext', `${words}, ${shareText}`);
 }
 
+// A folder's line in the folders pane. An ordinary folder, unlike the special ones, has a
+// button for its menu, which takes the unread count's place while the pointer is there. So
+// the count has its room there also without a number, and the name never moves.
+function folderItem(folder) {
+  const ordinary = folder.role === null;
+  const link = element('a', {
+    href: '#', class: 'folder-link', 'data-folder-id': String(folder.id),
+    'aria-current': String(folder.id === state.folderId),
+  },
+  folder.role === 'trash' ? trashIcon() : icon(ROLE_ICONS[folder.role] ?? 'folder'),
+  element('span', { class: 'folder-name' }, folder.name),
+  ordinary || folder.unread > 0
+    ? element('span', { class: 'folder-count' }, folder.unread > 0 ? String(folder.unread) : '') : null);
+  link.style.setProperty('--depth', String(folder.depth));
+  if (!ordinary) return element('li', {}, link);
+  const label = `Actions for ${folder.name}`;
+  return element('li', { class: 'folder-item' }, link, element('button', {
+    type: 'button', class: 'icon-button folder-tool', 'data-action': 'folder-menu',
+    'data-menu-folder': String(folder.id), title: label, 'aria-label': label,
+    'aria-haspopup': 'menu', 'aria-expanded': 'false',
+  }, icon('dots')));
+}
+
 function renderFolders() {
   if (!view) return;
-  const items = state.folders.map((folder) => {
-    const link = element('a', {
-      href: '#', class: 'folder-link', 'data-folder-id': String(folder.id),
-      'aria-current': String(folder.id === state.folderId),
-    },
-    folder.role === 'trash' ? trashIcon() : icon(ROLE_ICONS[folder.role] ?? 'folder'),
-    element('span', { class: 'folder-name' }, folder.name),
-    folder.unread > 0 ? element('span', { class: 'folder-count' }, String(folder.unread)) : null);
-    link.style.setProperty('--depth', String(folder.depth));
-    return element('li', {}, link);
-  });
+  const items = state.folders.map(folderItem);
   if (items.length === 0) {
     items.push(element('li', { class: 'muted folder-placeholder' }, 'Loading folders...'));
   }
   view.folderList.replaceChildren(...items);
+  keepFolderMenu();
+  renderFolderChoices();
   resumeLanding();
   renderListTitle();
   const inbox = state.folders.find((folder) => folder.role === 'inbox');
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
+}
+
+// Gives `select` other options, and keeps its choice if that is still there. The same ones
+// leave it alone: the user may have it open. Tells whether they changed.
+function setOptions(select, options) {
+  const spell = (list) => [...list].map((option) => `${option.value} ${option.textContent}`).join('\n');
+  if (spell(options) === spell(select.options)) return false;
+  const { value } = select;
+  select.replaceChildren(...options);
+  select.value = options.some((option) => option.value === value) ? value : '';
+  return true;
+}
+
+// The lists of folders on screen: the open message's "Move to..." and the rule form's.
+function renderFolderChoices() {
+  const move = view.reader.querySelector('.move-select');
+  // It is as wide as its longest name.
+  if (move && fillMoveSelect(move)) fitToolbar(move.closest('.reader-toolbar'));
+  if (dom.ruleDialog.open) {
+    fillRuleTargets(Number(dom.ruleForm.elements.folder_id.dataset.chosen));
+    renderRuleTarget();
+  }
 }
 
 // The list header's title (the folder, or how many messages a search found) and what
@@ -1365,20 +1406,30 @@ function closeToolMenu() {
 }
 
 // One entry of a toolbar menu: a separator ('-'), an element as is, or an action
-// ({ action, icon, label, title }) as a button.
+// ({ action, icon, label, title, danger, refused }) as a button. `refused` says why the
+// action cannot be used now.
 function menuEntry(item) {
   if (item === '-') return element('div', { class: 'menu-separator', role: 'separator' });
   if (item instanceof Element) return item;
   const button = element('button', {
-    type: 'button', role: 'menuitem', class: 'menu-item', 'data-action': item.action,
+    type: 'button', role: 'menuitem', class: item.danger ? 'menu-item danger' : 'menu-item',
   }, icon(item.icon), element('span', {}, item.label));
   if (item.title) button.title = item.title;
+  if (item.refused) {
+    button.disabled = true;
+    button.title = item.refused;
+    // A phone has no tooltips.
+    if (phoneScreen.matches) button.lastChild.append(element('small', {}, item.refused));
+  } else {
+    button.dataset.action = item.action;
+  }
   return button;
 }
 
 // Opens a menu of `items` for the toolbar button `anchor`: under it, or on a phone as a
-// sheet from the bottom. A second click on the button closes it.
-function toggleToolMenu(anchor, label, items) {
+// sheet from the bottom. It ends where the button does, or with `side: 'left'` starts where
+// it starts. A second click on the button closes it.
+function toggleToolMenu(anchor, label, items, { side = 'right' } = {}) {
   if (toolMenu?.anchor === anchor) {
     closeToolMenu();
     return;
@@ -1391,8 +1442,12 @@ function toggleToolMenu(anchor, label, items) {
   if (!phoneScreen.matches) {
     // Set through the style object: the page's CSP forbids inline style attributes.
     const box = anchor.getBoundingClientRect();
-    menu.style.top = `${box.bottom + 4}px`;
-    menu.style.right = `${Math.max(8, document.documentElement.clientWidth - box.right)}px`;
+    const { clientWidth, clientHeight } = document.documentElement;
+    // Above the button when there is no room under it.
+    const fits = box.bottom + 4 + menu.offsetHeight <= clientHeight - 8;
+    menu.style.top = `${fits ? box.bottom + 4 : Math.max(8, box.top - 4 - menu.offsetHeight)}px`;
+    if (side === 'left') menu.style.left = `${Math.min(box.left, clientWidth - 8 - menu.offsetWidth)}px`;
+    else menu.style.right = `${Math.max(8, clientWidth - box.right)}px`;
   }
   anchor.setAttribute('aria-expanded', 'true');
   toolMenu = { layer, menu, anchor };
@@ -1652,6 +1707,14 @@ function deletesForGood(folderId) {
   return !trash || trash.id === folderId;
 }
 
+// Lists the folders the open message can move to. Tells whether the list changed.
+function fillMoveSelect(select) {
+  const from = folderOf(state.messageId);
+  const others = state.folders.filter((folder) => folder.id !== from);
+  select.disabled = others.length === 0;
+  return setOptions(select, [element('option', { value: '' }, 'Move to...'), ...others.map(folderOption)]);
+}
+
 function moveActions() {
   const actions = [];
   if (archiveTarget()) actions.push(toolButton('archive', 'archive', 'Archive', 'Archive (e)'));
@@ -1659,17 +1722,12 @@ function moveActions() {
   const forever = deletesForGood(from);
   const label = forever ? 'Delete forever' : 'Delete';
   actions.push(toolButton('delete', 'trash', label, `${label} (#)`, forever ? 'delete-forever' : ''));
-  const others = state.folders.filter((folder) => folder.id !== from);
-  if (others.length) {
-    const select = element('select', { class: 'move-select', 'aria-label': 'Move to folder' },
-      element('option', { value: '' }, 'Move to...'),
-      ...others.map((folder) => element('option', { value: String(folder.id) },
-        `${'\u00a0'.repeat(folder.depth * 3)}${folder.name}`)));
-    select.addEventListener('change', () => {
-      if (select.value) relocate(Number(select.value));
-    });
-    actions.push(select);
-  }
+  const select = element('select', { class: 'move-select', 'aria-label': 'Move to folder' });
+  fillMoveSelect(select);
+  select.addEventListener('change', () => {
+    if (select.value) relocate(Number(select.value));
+  });
+  actions.push(select);
   // Not for the user's own mail: rules look at what arrives.
   const holder = state.folders.find((folder) => folder.id === from);
   if (!['drafts', 'sent'].includes(holder?.role)) {
@@ -1741,7 +1799,7 @@ async function loadFolders() {
   if (!folders.some((folder) => folder.id === state.folderId)) {
     const inbox = folders.find((folder) => folder.role === 'inbox') ?? folders[0];
     if (inbox) {
-      selectFolder(inbox.id);
+      selectFolder(inbox.id, { stay: composer !== null });
       return;
     }
     state.folderId = null;
@@ -1750,7 +1808,9 @@ async function loadFolders() {
   renderFolders();
 }
 
-function selectFolder(id) {
+// Opens a folder, and on a phone shows its list, unless the user is to `stay` where they are:
+// a folder that goes away must not hide the message they are writing.
+function selectFolder(id, { stay = false } = {}) {
   if (view) view.searchInput.value = '';
   Object.assign(state, {
     folderId: id, messages: [], next: null, messageId: null, message: null, search: null,
@@ -1759,7 +1819,7 @@ function selectFolder(id) {
   renderFolders();
   renderMessages();
   renderReader();
-  setPane('list');
+  if (!stay) setPane('list');
   view.listPane.scrollTop = 0;
   loadFirstPage();
 }
@@ -2660,18 +2720,22 @@ function formPayload() {
   };
 }
 
+function setBusy(button, busy) {
+  if (busy) button.setAttribute('aria-busy', 'true');
+  else button.removeAttribute('aria-busy');
+  button.disabled = busy;
+}
+
 // Runs `action` with its button busy, and shows with `showError` why it failed.
 async function withBusy(button, action, showError = showFormError) {
   showError('');
-  button.setAttribute('aria-busy', 'true');
-  button.disabled = true;
+  setBusy(button, true);
   try {
     await action();
   } catch (error) {
     showError(error.message);
   } finally {
-    button.removeAttribute('aria-busy');
-    button.disabled = false;
+    setBusy(button, false);
   }
 }
 
@@ -2713,6 +2777,304 @@ async function deleteAccount() {
 // Browser notifications. The server says when mail arrives; each open tab shows it only
 // while rsmail is not in front, and a shared tag stops several tabs from stacking up.
 
+// Folders: the + above them makes one, and each ordinary folder has a menu to rename, move or
+// delete it. The mail server decides, so the browser asks and waits for a live event with
+// the answer.
+
+// The folder whose menu is open, or was last.
+let menuFolder = null;
+// The folder form that is open: { accountId, folder (null for a new one), parent (the choice
+// that means where it is now), waiting (for the mail server), tell, settle }.
+let folderDraft = null;
+// The folder whose deletion is being confirmed.
+let folderToDelete = null;
+// Changes the mail server has not answered yet: what each request is called, to know its
+// answer by -> { resolve, reject }. Other tabs get the answers too, so no two may use the
+// same names.
+const folderRequests = new Map();
+const tabName = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let folderRequestCount = 0;
+
+const isGmail = (account) => ['imap.gmail.com', 'imap.googlemail.com'].includes(account?.imap_host.toLowerCase());
+const messageCount = (count) => `${count.toLocaleString()} ${count === 1 ? 'message' : 'messages'}`;
+
+function folderOption(folder) {
+  return element('option', { value: String(folder.id) }, `${'\u00a0'.repeat(folder.depth * 3)}${folder.name}`);
+}
+
+// The choice in the folder form for a place the sidebar does not show.
+const HIDDEN_PLACE = 'hidden';
+
+// The folder that `folder` is shown in, if any: the nearest one above it, further out.
+function parentOf(folder) {
+  const above = state.folders.slice(0, state.folders.indexOf(folder));
+  return above.findLast((candidate) => candidate.depth < folder.depth) ?? null;
+}
+
+// The folders shown in `folder`, at any depth.
+function foldersInside(folder) {
+  const below = state.folders.slice(state.folders.indexOf(folder) + 1);
+  const end = below.findIndex((other) => other.depth <= folder.depth);
+  return end === -1 ? below : below.slice(0, end);
+}
+
+function openFolderMenu(anchor) {
+  const folder = state.folders.find((candidate) => candidate.id === Number(anchor.dataset.menuFolder));
+  if (!folder) return;
+  menuFolder = folder.id;
+  const [inside] = foldersInside(folder);
+  const items = [
+    { action: 'new-subfolder', icon: 'plus', label: 'New subfolder' },
+    { action: 'rename-folder', icon: 'pen', label: 'Rename or move' },
+    '-',
+    {
+      action: 'delete-folder', icon: 'trash', label: 'Delete folder', danger: true,
+      refused: inside ? `Delete its subfolder ${inside.name} first` : null,
+    },
+  ];
+  // The sheet covers the folder it is about.
+  if (phoneScreen.matches) {
+    items.unshift(element('p', { class: 'menu-heading' }, `${folder.name}, ${messageCount(folder.total)}`));
+  }
+  toggleToolMenu(anchor, `Actions for ${folder.name}`, items, { side: 'left' });
+}
+
+// The folders pane was drawn again: an open folder menu belongs to its folder's new button,
+// and goes with a folder that is gone.
+function keepFolderMenu() {
+  if (!toolMenu?.anchor.dataset.menuFolder || toolMenu.anchor.isConnected) return;
+  const anchor = view.folderList.querySelector(`[data-menu-folder="${menuFolder}"]`);
+  if (!anchor) {
+    closeToolMenu();
+    return;
+  }
+  anchor.setAttribute('aria-expanded', 'true');
+  toolMenu.anchor = anchor;
+}
+
+// Asks for a change to a folder, and waits for the mail server's answer. Gives the folder's
+// id.
+function changeFolder(method, url, body) {
+  folderRequestCount += 1;
+  const request = `${tabName}-${folderRequestCount}`;
+  return new Promise((resolve, reject) => {
+    // Before asking: the live event can be here sooner than the response.
+    folderRequests.set(request, { resolve, reject });
+    api(method, url, { ...body, request }).catch((error) => {
+      folderRequests.delete(request);
+      reject(error);
+    });
+  });
+}
+
+async function applyFolderResult(event) {
+  // The folders first, so whoever waits for a new one finds it there.
+  if (event.account_id === state.activeId) await loadFolders();
+  const waiting = folderRequests.get(event.request);
+  folderRequests.delete(event.request);
+  if (!event.error) waiting?.resolve(event.folder_id);
+  else if (waiting) waiting.reject(new Error(event.error));
+  // One of this tab's that had to wait for the mail server, after its form said so.
+  else if (event.request.startsWith(`${tabName}-`)) {
+    showToast(`A folder change could not be finished: ${event.error}`, { failed: true });
+  }
+}
+
+// The live connection dropped: the answers may have come meanwhile.
+function dropFolderRequests() {
+  for (const { reject } of folderRequests.values()) {
+    reject(new Error('The connection to rsmail dropped before the answer came. The folder list will show it.'));
+  }
+  folderRequests.clear();
+}
+
+function showFolderError(text) {
+  dom.folderError.textContent = text;
+  dom.folderError.hidden = !text;
+}
+
+function showFolderDeleteError(text) {
+  dom.folderDeleteError.textContent = text;
+  dom.folderDeleteError.hidden = !text;
+}
+
+// Opens the form for a new folder, inside `inside` if given, or for `folder`, to rename or
+// move it. Resolves with the folder's id once the change is made, also when the form was
+// closed meanwhile, or with null if there is none. `tell` says how it went, as a toast does.
+function openFolderDialog({ folder = null, inside = null, tell = showToast } = {}) {
+  const fields = dom.folderForm.elements;
+  const parent = folder ? parentOf(folder) : inside;
+  // Not inside itself, nor with the server's own folders; Archive is one people sort. One it
+  // is in already stays a choice.
+  const excluded = folder ? [folder, ...foldersInside(folder)] : [];
+  const parents = state.folders.filter((candidate) => candidate === parent
+    || ([null, 'archive'].includes(candidate.role) && !excluded.includes(candidate)));
+  dom.folderForm.reset();
+  // In a folder the server does not list, say: a choice of its own, or "Top level" would seem
+  // to be where it is.
+  const hidden = folder?.within ? element('option', { value: HIDDEN_PLACE }, folder.within) : '';
+  fields.parent.replaceChildren(hidden, element('option', { value: '' }, 'Top level'), ...parents.map(folderOption));
+  fields.parent.value = parent ? String(parent.id) : '';
+  if (hidden) fields.parent.value = HIDDEN_PLACE;
+  fields.name.value = folder?.name ?? '';
+  dom.folderTitle.textContent = folder ? `Rename or move ${folder.name}` : 'New folder';
+  dom.folderSave.textContent = folder ? 'Save' : 'Create folder';
+  setBusy(dom.folderSave, false);
+  showFolderError('');
+  dom.folderDialog.showModal();
+  fields.name.select();
+  return new Promise((settle) => {
+    folderDraft = {
+      accountId: state.activeId, folder, parent: fields.parent.value, waiting: false, tell, settle,
+    };
+  });
+}
+
+// Sends the open folder form, and closes it once the mail server has made the change. The
+// user may close it sooner: a message then says how it went.
+async function saveFolder(event) {
+  event.preventDefault();
+  const draft = folderDraft;
+  const { accountId, folder, parent } = draft;
+  const fields = dom.folderForm.elements;
+  // One way to write an accented letter, whatever the keyboard: servers compare bytes.
+  const name = fields.name.value.trim().normalize();
+  const chosen = fields.parent.value;
+  const inside = chosen === '' ? null : Number(chosen);
+  if (folder && chosen === parent && name === folder.name) {
+    dom.folderDialog.close();
+    return;
+  }
+  showFolderError('');
+  setBusy(dom.folderSave, true);
+  draft.waiting = true;
+  let id;
+  try {
+    if (folder) {
+      let spot = 'stay';
+      if (chosen !== parent) spot = inside === null ? 'top' : { inside };
+      id = await changeFolder('PUT', `/api/folders/${folder.id}`, { name, spot });
+    } else {
+      id = await changeFolder('POST', `/api/accounts/${accountId}/folders`, { name, parent: inside });
+    }
+  } catch (error) {
+    draft.waiting = false;
+    if (folderDraft === draft) {
+      setBusy(dom.folderSave, false);
+      showFolderError(error.message);
+    } else {
+      draft.settle(null);
+      draft.tell(`Could not ${folder ? `change ${folder.name}` : `create ${name}`}: ${error.message}`, { failed: true });
+    }
+    return;
+  }
+  draft.settle(id);
+  if (folderDraft === draft) dom.folderDialog.close();
+  let done = `Created ${name}.`;
+  if (folder) done = name === folder.name ? `Moved ${name}.` : `Renamed ${folder.name} to ${name}.`;
+  draft.tell(done, { timeout: MARKED_TOAST_MS });
+}
+
+function ruleConditionsText(rule) {
+  return rule.conditions
+    .map(({ field, how, text }) => `${RULE_FIELDS[field]} ${RULE_COMPARISONS[how]} \u201c${text}\u201d`)
+    .join(' and ');
+}
+
+// What deleting `folder` does to its messages, and to the rules that file mail there.
+function deletionNotes(account, folder, filing) {
+  const { total } = folder;
+  const gmail = isGmail(account);
+  const its = total === 1 ? 'Its message' : `Its ${messageCount(total)}`;
+  let mail;
+  if (gmail) {
+    mail = 'On Gmail this folder is a label. ';
+    if (total === 0) mail += 'No message has it.';
+    else mail += `${its} ${total === 1 ? 'loses the label and stays' : 'lose the label and stay'} in All Mail.`;
+  } else if (total === 0) {
+    mail = 'It is empty. It will be deleted from the mail server.';
+  } else {
+    mail = `${its} ${total === 1 ? 'moves' : 'move'} to Trash. Then the folder is deleted from the mail server.`;
+  }
+  const notes = [element('div', { class: 'folder-note' },
+    icon(gmail ? 'archive' : 'trash'), element('p', {}, mail))];
+  if (filing.length > 0) {
+    const text = filing.length === 1
+      ? ['The rule ', element('strong', {}, ruleConditionsText(filing[0])),
+        ' files mail here. It pauses until you give it another folder.']
+      : [`${filing.length} rules file mail here. They pause until you give them another folder.`];
+    notes.push(element('div', { class: 'folder-note' }, icon('rule'), element('p', {}, ...text)));
+  }
+  return notes;
+}
+
+async function openFolderDeletion(folder) {
+  const account = activeAccount();
+  let filing = [];
+  try {
+    const all = await api('GET', `/api/accounts/${account.id}/rules`);
+    filing = all.filter((rule) => rule.folder_id === folder.id);
+  } catch {
+    // Only the note about them is missing then.
+  }
+  // The user went to another account meanwhile.
+  if (state.activeId !== account.id) return;
+  folderToDelete = { account, folder };
+  dom.folderDeleteTitle.textContent = `Delete ${folder.name}?`;
+  dom.folderDeleteText.replaceChildren(...deletionNotes(account, folder, filing));
+  showFolderDeleteError('');
+  setBusy(dom.folderDeleteConfirm, false);
+  dom.folderDeleteDialog.showModal();
+}
+
+async function deleteFolder() {
+  const deletion = folderToDelete;
+  const { account, folder } = deletion;
+  showFolderDeleteError('');
+  setBusy(dom.folderDeleteConfirm, true);
+  try {
+    await changeFolder('DELETE', `/api/folders/${folder.id}`, {});
+  } catch (error) {
+    if (folderToDelete === deletion) {
+      setBusy(dom.folderDeleteConfirm, false);
+      showFolderDeleteError(error.message);
+    } else {
+      showToast(`Could not delete ${folder.name}: ${error.message}`, { failed: true });
+    }
+    return;
+  }
+  if (folderToDelete === deletion) dom.folderDeleteDialog.close();
+  let text = `Deleted ${folder.name}.`;
+  if (folder.total > 0) {
+    text += folder.total === 1 ? ' Its message is' : ` Its ${messageCount(folder.total)} are`;
+    text += isGmail(account) ? ' still in All Mail.' : ' in Trash.';
+  }
+  showToast(text, { timeout: MARKED_TOAST_MS });
+}
+
+// The actions of the folder whose menu was used.
+function runFolderAction(name) {
+  const folder = state.folders.find((candidate) => candidate.id === menuFolder);
+  if (!folder) return;
+  if (name === 'new-subfolder') openFolderDialog({ inside: folder });
+  else if (name === 'rename-folder') openFolderDialog({ folder });
+  else openFolderDeletion(folder);
+}
+
+function setUpFolders() {
+  dom.folderForm.addEventListener('submit', saveFolder);
+  document.getElementById('folder-cancel').addEventListener('click', () => dom.folderDialog.close());
+  dom.folderDialog.addEventListener('close', () => {
+    if (!folderDraft?.waiting) folderDraft?.settle(null);
+    folderDraft = null;
+  });
+  dom.folderDeleteConfirm.addEventListener('click', deleteFolder);
+  document.getElementById('folder-delete-cancel').addEventListener('click', () => dom.folderDeleteDialog.close());
+  dom.folderDeleteDialog.addEventListener('close', () => {
+    folderToDelete = null;
+  });
+}
+
 // Mail rules: which folder new mail goes to as it arrives. They belong to an account, as
 // folders do. The funnel in the reader's toolbar makes one from the open message; the
 // account menu's Rules lists them.
@@ -2721,6 +3083,8 @@ const RULE_FIELDS = { from: 'From', to: 'To or Cc', subject: 'Subject' };
 const RULE_COMPARISONS = { contains: 'contains', is: 'is exactly' };
 const MAX_RULE_CONDITIONS = 10;
 const MATCH_COUNT_DELAY_MS = 300;
+// The choice that makes a folder, in the rule form's list of them.
+const NEW_FOLDER = 'new';
 
 // The rules listed in the open dialog, in the order they are checked.
 let rules = [];
@@ -2837,6 +3201,40 @@ function ruleTargets() {
   return state.folders.filter((folder) => !['inbox', 'drafts', 'sent'].includes(folder.role));
 }
 
+// The form's list of folders, with `wanted` (an id) chosen if it is one of them.
+function fillRuleTargets(wanted) {
+  const select = dom.ruleForm.elements.folder_id;
+  const targets = ruleTargets();
+  setOptions(select, [element('option', { value: '' }, 'Choose a folder...'),
+    ...targets.map(folderOption), element('option', { value: NEW_FOLDER }, 'New folder...')]);
+  select.value = targets.some((folder) => folder.id === wanted) ? String(wanted) : '';
+  select.dataset.chosen = select.value;
+}
+
+// Choosing "New folder..." asks for one, and the rule keeps the folder it had until there is
+// a new one.
+async function chooseRuleTarget() {
+  const select = dom.ruleForm.elements.folder_id;
+  if (select.value !== NEW_FOLDER) {
+    select.dataset.chosen = select.value;
+    renderRuleTarget();
+    return;
+  }
+  const { chosen } = select.dataset;
+  select.value = chosen;
+  const draft = ruleDraft;
+  // A toast would be behind this form, which shows the new folder by choosing it.
+  const tell = (text, options) => {
+    if (ruleDraft !== draft) showToast(text, options);
+    else if (options.failed) showRuleError(text);
+  };
+  const created = await openFolderDialog({ tell });
+  // Closed, or another folder was chosen meanwhile.
+  if (created === null || ruleDraft !== draft || select.dataset.chosen !== chosen) return;
+  fillRuleTargets(created);
+  renderRuleTarget();
+}
+
 // Mail put in Trash is always marked read, as mail the user deletes is.
 function renderRuleTarget() {
   const { folder_id: folder, mark_read: markRead } = dom.ruleForm.elements;
@@ -2872,13 +3270,7 @@ function openRuleDialog({ rule = null, message = null } = {}) {
   dom.ruleConditions.replaceChildren(...conditions.map(conditionRow));
   renderConditionCount();
   // A message the user already filed somewhere says where its kind goes.
-  const targets = ruleTargets();
-  const wanted = rule ? rule.folder_id : message && folderOf(message.id);
-  const target = targets.find((folder) => folder.id === wanted);
-  fields.folder_id.replaceChildren(element('option', { value: '' }, 'Choose a folder...'),
-    ...targets.map((folder) => element('option', { value: String(folder.id) },
-      `${'\u00a0'.repeat(folder.depth * 3)}${folder.name}`)));
-  fields.folder_id.value = target ? String(target.id) : '';
+  fillRuleTargets(rule ? rule.folder_id : message && folderOf(message.id));
   fields.mark_read.disabled = false;
   fields.mark_read.checked = rule?.mark_read ?? false;
   fields.notify.checked = rule?.notify ?? false;
@@ -3067,7 +3459,7 @@ async function manageRule(action) {
 
 function setUpRules() {
   dom.ruleForm.addEventListener('submit', saveRule);
-  dom.ruleForm.elements.folder_id.addEventListener('change', renderRuleTarget);
+  dom.ruleForm.elements.folder_id.addEventListener('change', chooseRuleTarget);
   for (const change of ['input', 'change']) dom.ruleConditions.addEventListener(change, countMatches);
   dom.ruleAdd.addEventListener('click', addCondition);
   dom.ruleUp.addEventListener('click', () => manageRule((id) => shiftRule(id, 'up')));
@@ -3514,6 +3906,9 @@ function handleLiveMessage(message) {
     case 'unsubscribe_result':
       applyUnsubscribeResult(event);
       break;
+    case 'folder_result':
+      applyFolderResult(event);
+      break;
     case 'indexing':
       searchWork.indexing = event.messages;
       renderSpinner();
@@ -3539,7 +3934,9 @@ function connectLive() {
   const socket = new WebSocket(`${scheme}//${location.host}/api/live`);
   socket.addEventListener('open', () => {
     liveRetryMs = 1000;
-    if (liveWasConnected) {
+    // Also a change asked for before the first connection: its answer may have been missed.
+    if (liveWasConnected || folderRequests.size > 0) {
+      dropFolderRequests();
       loadAccounts();
       scheduleRefresh(true);
     }
@@ -3548,6 +3945,7 @@ function connectLive() {
   socket.addEventListener('message', handleLiveMessage);
   socket.addEventListener('close', () => {
     forgetSearchWork();
+    dropFolderRequests();
     setTimeout(connectLive, liveRetryMs);
     liveRetryMs = Math.min(liveRetryMs * 2, LIVE_RETRY_MAX_MS);
   });
@@ -4387,7 +4785,8 @@ function closeSwitcher() {
   dom.switcher.open = false;
 }
 
-function runAction(name) {
+// Runs the action `name`, of the button `target` when a click asked for it.
+function runAction(name, target = null) {
   switch (name) {
     case 'add-account': openAccountDialog(null); break;
     case 'edit-account': openAccountDialog(activeAccount()); break;
@@ -4411,6 +4810,11 @@ function runAction(name) {
       break;
     case 'mark-folder-read': markFolderRead(); break;
     case 'empty-folder': emptyFolder(); break;
+    case 'new-folder': openFolderDialog(); break;
+    case 'folder-menu': openFolderMenu(target); break;
+    case 'new-subfolder':
+    case 'rename-folder':
+    case 'delete-folder': runFolderAction(name); break;
     case 'show-headers': showHeaders(); break;
     case 'unsubscribe': openUnsubscribeDialog(); break;
     case 'image-menu': {
@@ -4597,7 +5001,7 @@ function handleClick(event) {
   else if (accountId) setActive(Number(accountId));
   else if (folderId) selectFolder(Number(folderId));
   else if (messageId) openMessage(Number(messageId));
-  else runAction(action);
+  else runAction(action, target);
 }
 
 // Hovering the name types it out, r(eal)s(nappy)mail(!), with a typist's uneven rhythm:
@@ -4754,6 +5158,16 @@ document.addEventListener('DOMContentLoaded', () => {
     unsubscribeTitle: document.getElementById('unsubscribe-dialog-title'),
     unsubscribeText: document.getElementById('unsubscribe-text'),
     unsubscribeConfirm: document.getElementById('unsubscribe-confirm'),
+    folderDialog: document.getElementById('folder-dialog'),
+    folderTitle: document.getElementById('folder-dialog-title'),
+    folderForm: document.getElementById('folder-form'),
+    folderError: document.getElementById('folder-error'),
+    folderSave: document.getElementById('folder-save'),
+    folderDeleteDialog: document.getElementById('folder-delete-dialog'),
+    folderDeleteTitle: document.getElementById('folder-delete-title'),
+    folderDeleteText: document.getElementById('folder-delete-text'),
+    folderDeleteError: document.getElementById('folder-delete-error'),
+    folderDeleteConfirm: document.getElementById('folder-delete-confirm'),
     ruleDialog: document.getElementById('rule-dialog'),
     ruleTitle: document.getElementById('rule-dialog-title'),
     ruleForm: document.getElementById('rule-form'),
@@ -4820,6 +5234,7 @@ document.addEventListener('DOMContentLoaded', () => {
   dom.unsubscribeDialog.addEventListener('close', () => {
     unsubscribeFor = null;
   });
+  setUpFolders();
   setUpRules();
   setUpNotifications();
   window.addEventListener('pagehide', handlePageHide);

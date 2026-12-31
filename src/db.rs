@@ -404,6 +404,19 @@ ALTER TABLE user_settings DROP COLUMN ntfy_token_enc;
 ALTER TABLE user_settings DROP COLUMN ntfy_detail;
 ALTER TABLE user_settings DROP COLUMN ntfy_open;
 ",
+    r"
+-- The highest id a folder ever had. SQLite would give the newest folder's id, once it is
+-- deleted, to the next one, and a tab or a queued job that still means the old folder would
+-- then act on the new one.
+CREATE TABLE folder_ids (last INTEGER NOT NULL) STRICT;
+INSERT INTO folder_ids (last) SELECT coalesce(max(id), 0) FROM folders;
+CREATE TRIGGER folder_id_given AFTER INSERT ON folders BEGIN
+    UPDATE folder_ids SET last = new.id WHERE last < new.id;
+END;
+-- The folder it is in, as shown to the user, where the sidebar does not show it there: one
+-- the server does not list, or the inbox. Filled in by the next sync.
+ALTER TABLE folders ADD COLUMN within TEXT;
+",
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
@@ -641,6 +654,35 @@ mod tests {
             ]
         );
         assert_eq!(layout, "below");
+    }
+
+    #[test]
+    fn folder_ids_go_on_from_the_highest_an_older_version_gave() {
+        let mut conn = Connection::open_in_memory().expect("in-memory database opens");
+        configure(&mut conn).expect("pragmas apply");
+        migrate_with(&mut conn, &MIGRATIONS[..15]).expect("schema 15");
+        let folder = "INSERT INTO folders (id, account_id, name, display_name, depth, position)";
+        conn.execute_batch(&format!(
+            "INSERT INTO users (id, username) VALUES (1, 'joe');
+             INSERT INTO accounts (id, user_id, label, email, login, password_enc, imap_host,
+                 imap_port, smtp_host, smtp_port)
+                 VALUES (1, 1, 'x', 'x@example.com', 'x', X'', 'h', 1, 'h', 1);
+             {folder} VALUES (41, 1, 'a', 'a', 0, 0);"
+        ))
+        .expect("rows of an older version");
+        let last = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT last FROM folder_ids", [], |row| row.get(0))
+                .expect("one row")
+        };
+
+        migrate(&mut conn).expect("migrates");
+        let before = last(&conn);
+        conn.execute_batch(&format!(
+            "{folder} VALUES (42, 1, 'b', 'b', 0, 0); DELETE FROM folders;"
+        ))
+        .expect("added and deleted");
+
+        assert_eq!((before, last(&conn)), (41, 42));
     }
 
     #[test]

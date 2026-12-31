@@ -8,6 +8,7 @@ use thiserror::Error;
 use crate::accounts::AccountError;
 use crate::compose::ComposeError;
 use crate::drafts::DraftError;
+use crate::folders::Refusal;
 use crate::notifications::NotificationError;
 use crate::rules::RuleError;
 use crate::settings::SettingsError;
@@ -35,6 +36,12 @@ pub enum AppError {
     /// A server-side failure. Logged in full; the browser sees a generic message.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<Refusal> for AppError {
+    fn from(refusal: Refusal) -> Self {
+        Self::BadRequest(refusal.to_string())
+    }
 }
 
 impl From<rusqlite::Error> for AppError {

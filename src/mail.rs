@@ -165,6 +165,13 @@ pub enum MailError {
         /// The server's answer.
         reason: String,
     },
+    /// The server refused to create, rename or delete a folder.
+    #[error("The mail server refused: {0}")]
+    FolderRefused(String),
+    /// A folder could not be deleted, and the messages moved out of it for that could not
+    /// all be put back. Holds what stopped the deletion.
+    #[error("{0}. Some of its messages may now be in Trash.")]
+    LeftInTrash(Box<MailError>),
     /// The SMTP server refused the login or could not be reached.
     #[error("SMTP: {0}")]
     Smtp(#[from] lettre::transport::smtp::Error),
@@ -195,6 +202,27 @@ impl MailError {
         matches!(
             self,
             Self::Smtp(_) | Self::SmtpSocket(_) | Self::SmtpNoAnswer(_) | Self::SmtpNoResponse
+        )
+    }
+
+    /// Whether the connection was lost on the way: the server may or may not have done what
+    /// it was asked.
+    pub fn is_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::NoAnswer(_)
+                | Self::Goodbye(_)
+                | Self::Imap(
+                    imap::Error::Io(_) | imap::Error::ConnectionLost | imap::Error::Bye(_)
+                )
+        )
+    }
+
+    /// Whether the IMAP server could not even be logged in to, so it was asked nothing.
+    pub fn is_no_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable { .. } | Self::ServerName(_) | Self::Tls(_) | Self::LoginRefused(_)
         )
     }
 

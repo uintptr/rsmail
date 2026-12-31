@@ -347,6 +347,43 @@
     </article>
   </dialog>
 
+  <!-- A new folder, or another name or place for one. It can open over a rule, so it comes
+       before it here, as a rule does before the list of rules. -->
+  <dialog id="folder-dialog" aria-labelledby="folder-dialog-title">
+    <article>
+      <header>
+        <h2 id="folder-dialog-title">New folder</h2>
+      </header>
+      <form id="folder-form">
+        <label>Name
+          <input type="text" name="name" required maxlength="100" autocomplete="off">
+        </label>
+        <label>Inside
+          <select name="parent"></select>
+        </label>
+        <p class="form-error" id="folder-error" role="alert" hidden></p>
+      </form>
+      <footer>
+        <button type="button" class="secondary outline" id="folder-cancel">Cancel</button>
+        <button type="submit" form="folder-form" id="folder-save">Create folder</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <dialog id="folder-delete-dialog" aria-labelledby="folder-delete-title">
+    <article>
+      <header>
+        <h2 id="folder-delete-title">Delete folder?</h2>
+      </header>
+      <div id="folder-delete-text"></div>
+      <p class="form-error" id="folder-delete-error" role="alert" hidden></p>
+      <footer>
+        <button type="button" class="secondary outline" id="folder-delete-cancel">Cancel</button>
+        <button type="button" class="danger" id="folder-delete-confirm">Delete folder</button>
+      </footer>
+    </article>
+  </dialog>
+
   <!-- One rule. It can open over the list of rules, and comes before it here so that Back
        closes it first (openOverlay in app.js takes the first open dialog). -->
   <dialog id="rule-dialog" aria-labelledby="rule-dialog-title">

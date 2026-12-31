@@ -27,6 +27,8 @@ pub struct FolderPlan {
     pub position: u32,
     /// Its special purpose, if any.
     pub role: Option<Role>,
+    /// The folder it is in, as shown to the user, when that is not the one it is shown in.
+    pub within: Option<String>,
 }
 
 /// Where the sync of a stored folder stands.
@@ -154,11 +156,16 @@ pub fn delete_orphans(conn: &Connection, candidates: &[MessageId]) -> rusqlite::
 
 /// Forgets every message of a folder.
 fn clear_folder(conn: &Connection, folder: FolderId) -> rusqlite::Result<()> {
-    let removed: Vec<MessageId> = conn
-        .prepare_cached("DELETE FROM folder_messages WHERE folder_id = ?1 RETURNING message_id")?
-        .query_map([folder], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let removed = detach_messages(conn, folder)?;
     delete_orphans(conn, &removed)
+}
+
+/// Forgets a folder and its messages.
+fn drop_folder(conn: &Connection, folder: FolderId) -> rusqlite::Result<()> {
+    clear_folder(conn, folder)?;
+    conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?
+        .execute([folder])?;
+    Ok(())
 }
 
 /// Stores the server's folder list: adds new folders, updates names and order, and deletes
@@ -183,10 +190,11 @@ pub fn reconcile_folders(
     plans: &[FolderPlan],
 ) -> rusqlite::Result<Vec<SyncFolder>> {
     let mut upsert = conn.prepare_cached(
-        "INSERT INTO folders (account_id, name, display_name, depth, position, role) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+        "INSERT INTO folders (id, account_id, name, display_name, depth, position, role, within) \
+         VALUES ((SELECT last + 1 FROM folder_ids), ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT (account_id, name) DO UPDATE SET display_name = excluded.display_name, \
-         depth = excluded.depth, position = excluded.position, role = excluded.role \
+         depth = excluded.depth, position = excluded.position, role = excluded.role, \
+         within = excluded.within \
          RETURNING id, uid_validity, synced_uid, highest_modseq, server_status, \
          flags_checked_at",
     )?;
@@ -199,7 +207,8 @@ pub fn reconcile_folders(
                 plan.display_name,
                 plan.depth,
                 plan.position,
-                plan.role
+                plan.role,
+                plan.within
             ],
             |row| {
                 Ok(SyncFolder {
@@ -225,12 +234,81 @@ pub fn reconcile_folders(
         .collect::<Result<_, _>>()?;
     for id in stored {
         if !kept.iter().any(|folder| folder.id == id) {
-            clear_folder(conn, id)?;
-            conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?
-                .execute([id])?;
+            drop_folder(conn, id)?;
         }
     }
     Ok(kept)
+}
+
+/// Gives a folder the name the server now has for it, so it keeps its messages. Without
+/// this, a sync would take the renamed folder for a new one. Does nothing if no folder is
+/// stored as `from`. Run it in a transaction.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn rename_folder(
+    conn: &Connection,
+    account: AccountId,
+    from: &str,
+    to: &str,
+) -> rusqlite::Result<()> {
+    let find = |name: &str| -> rusqlite::Result<Option<FolderId>> {
+        conn.prepare_cached("SELECT id FROM folders WHERE account_id = ?1 AND name = ?2")?
+            .query_row(params![account, name], |row| row.get(0))
+            .optional()
+    };
+    let Some(folder) = find(from)? else {
+        return Ok(());
+    };
+    // Nothing on the server had the new name, so a folder stored under it was deleted there
+    // and not synced since.
+    if let Some(stale) = find(to)? {
+        drop_folder(conn, stale)?;
+    }
+    conn.prepare_cached("UPDATE folders SET name = ?2 WHERE id = ?1")?
+        .execute(params![folder, to])?;
+    Ok(())
+}
+
+/// Takes the messages out of a folder but keeps them: the next sync links those it finds, in
+/// this folder or another, instead of downloading them again. Run it in a transaction.
+///
+/// # Returns
+///
+/// The messages it held, for [`delete_orphans`] after that sync.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn detach_messages(conn: &Connection, folder: FolderId) -> rusqlite::Result<Vec<MessageId>> {
+    let held = conn
+        .prepare_cached("DELETE FROM folder_messages WHERE folder_id = ?1 RETURNING message_id")?
+        .query_map([folder], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    conn.prepare_cached(
+        "UPDATE folders SET synced_uid = 0, highest_modseq = NULL, server_status = NULL, \
+         flags_checked_at = 0 WHERE id = ?1",
+    )?
+    .execute([folder])?;
+    Ok(held)
+}
+
+/// Forgets a folder the server deleted, but keeps the messages it held, as
+/// [`detach_messages`] does: they may be in Trash now. Run it in a transaction.
+///
+/// # Returns
+///
+/// The messages it held.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn remove_folder(conn: &Connection, folder: FolderId) -> rusqlite::Result<Vec<MessageId>> {
+    let held = detach_messages(conn, folder)?;
+    conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?
+        .execute([folder])?;
+    Ok(held)
 }
 
 /// Forgets a folder's messages after its UIDVALIDITY changed, and records the new value.
@@ -244,11 +322,8 @@ pub fn reset_folder(
     uid_validity: u32,
 ) -> rusqlite::Result<()> {
     clear_folder(conn, folder)?;
-    conn.prepare_cached(
-        "UPDATE folders SET uid_validity = ?2, synced_uid = 0, highest_modseq = NULL, \
-         server_status = NULL, flags_checked_at = 0 WHERE id = ?1",
-    )?
-    .execute(params![folder, uid_validity])?;
+    conn.prepare_cached("UPDATE folders SET uid_validity = ?2 WHERE id = ?1")?
+        .execute(params![folder, uid_validity])?;
     Ok(())
 }
 
@@ -629,6 +704,7 @@ pub struct FolderView {
     role: Option<String>,
     total: u32,
     unread: u32,
+    within: Option<String>,
 }
 
 /// Lists an account's folders in display order.
@@ -649,7 +725,7 @@ pub fn list_folders(
         return Ok(None);
     }
     conn.prepare_cached(
-        "SELECT id, display_name, depth, role, total, unread FROM folders \
+        "SELECT id, display_name, depth, role, total, unread, within FROM folders \
          WHERE account_id = ?1 ORDER BY position",
     )?
     .query_map([account], |row| {
@@ -660,6 +736,7 @@ pub fn list_folders(
             role: row.get(3)?,
             total: row.get(4)?,
             unread: row.get(5)?,
+            within: row.get(6)?,
         })
     })?
     .collect::<Result<_, _>>()
@@ -1413,6 +1490,8 @@ pub struct FolderInfo {
     pub name: String,
     /// Whether it is the account's Trash.
     pub trash: bool,
+    /// Whether it has a special purpose (the inbox, Sent, Trash, ...).
+    pub special: bool,
 }
 
 /// Looks up one of the user's folders.
@@ -1426,7 +1505,7 @@ pub fn folder_info(
     folder: FolderId,
 ) -> rusqlite::Result<Option<FolderInfo>> {
     conn.prepare_cached(
-        "SELECT f.account_id, f.name, f.role IS 'trash' FROM folders f \
+        "SELECT f.account_id, f.name, f.role IS 'trash', f.role IS NOT NULL FROM folders f \
          JOIN accounts a ON a.id = f.account_id WHERE f.id = ?1 AND a.user_id = ?2",
     )?
     .query_row(params![folder, user], |row| {
@@ -1434,6 +1513,7 @@ pub fn folder_info(
             account: row.get(0)?,
             name: row.get(1)?,
             trash: row.get(2)?,
+            special: row.get(3)?,
         })
     })
     .optional()
@@ -1680,6 +1760,7 @@ mod tests {
             depth: 0,
             position: 0,
             role: Some(Role::Inbox),
+            within: None,
         };
         let folder = reconcile_folders(conn, account, &[plan]).expect("folder")[0].id;
         for number in 0..count {
@@ -1747,6 +1828,7 @@ mod tests {
             depth: 0,
             position: u32::try_from(position).expect("small"),
             role,
+            within: None,
         })
         .collect();
         let ids: Vec<FolderId> = reconcile_folders(&conn, account, &plans)
@@ -2011,6 +2093,7 @@ mod tests {
             depth: 0,
             position,
             role,
+            within: None,
         };
         let plans = [plan("INBOX", 0, Some(Role::Inbox)), plan("Work", 1, None)];
         let label = reconcile_folders(&conn, account, &plans).expect("folders")[1].id;

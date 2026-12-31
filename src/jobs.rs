@@ -5,6 +5,7 @@
 //! row as it takes it. Jobs survive a restart because they are rows in SQLite.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::mem;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use anyhow::Context;
 
@@ -23,11 +25,13 @@ use crate::db::{AccountId, DraftId, FolderId, MessageId, UserId};
 use crate::drafts::{self, Copied, Pending};
 use crate::events::Event;
 use crate::extract::{self, ToRead};
+use crate::folders::{self, Emptying, Refusal, Spot, Target};
 use crate::mail::MailError;
 use crate::mailbox::{self, MessageFlag, Place, Subscription};
 use crate::mime;
 use crate::notify::Notice;
 use crate::remote::{Change, Flags, MailStore, Section, Summary};
+use crate::rules;
 use crate::services::Services;
 use crate::sync::{self, EarlyMail, SyncError, SyncEvent};
 use crate::traced::Purpose;
@@ -44,12 +48,18 @@ const INBOX: &str = "INBOX";
 /// it is decoded.
 const MAX_PART_BYTES: u64 = 100 * 1024 * 1024;
 /// Gmail's IMAP server. Gmail files mail sent through its SMTP server in Sent by itself.
-const GMAIL_IMAP: &str = "imap.gmail.com";
+const GMAIL_IMAP: [&str; 2] = ["imap.gmail.com", "imap.googlemail.com"];
 /// Most messages in one `SetFlags` job.
 const FLAG_BATCH: usize = 500;
 /// Messages per job when a folder is emptied, or when mail rules file mail: as with
 /// `FLAG_BATCH`, one job's UID list stays a short IMAP command.
 const MOVE_BATCH: usize = 500;
+/// How often a change to a folder is tried when the server is lost on the way each time, but
+/// answers in between.
+const CHANGE_TRIES: u32 = 5;
+/// The `run_at` of a job that waits for the next sync, which runs it first; see [`Unfinished`].
+/// No clock gets there.
+const WITH_SYNC: i64 = i64::MAX;
 
 /// A message's structure, and sections of it as fetched (`None` where the server sent
 /// nothing).
@@ -190,17 +200,89 @@ pub enum Job {
         /// The message.
         message: MessageId,
     },
+    /// Create a folder. A `folder_result` event reports how it went, as for the next two.
+    CreateFolder {
+        /// The folder to put it in; `None` for the top level.
+        parent: Option<FolderId>,
+        /// What the user called it.
+        name: String,
+        /// What the tab that asked calls this request; the event says it again.
+        request: String,
+    },
+    /// Rename a folder, move it into another, or both.
+    RenameFolder(Rename),
+    /// Move a folder's messages to Trash, then delete it. On Gmail the messages stay in All
+    /// Mail.
+    DeleteFolder(Deletion),
+}
+
+/// A folder's new name or place; see [`Job::RenameFolder`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rename {
+    /// The folder.
+    pub folder: FolderId,
+    /// Where it goes.
+    pub spot: Spot<FolderId>,
+    /// What the user called it.
+    pub name: String,
+    /// What the tab that asked calls this request; the event says it again.
+    pub request: String,
+    /// Its new name on the server, once that is known and nothing there is called that. A job
+    /// that was interrupted then knows a folder of that name for its own doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Target>,
+}
+
+/// A folder to delete; see [`Job::DeleteFolder`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deletion {
+    /// The folder.
+    pub folder: FolderId,
+    /// As in [`Rename`].
+    pub request: String,
+    /// Where its messages go, once that is known: from then on some may be there. A job that
+    /// was interrupted then finds them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emptying: Option<Emptying>,
 }
 
 impl Job {
-    /// Whether the job finishes a change made here first, taking mail out of a folder that
+    /// Whether the job has to be done to the end, also when rsmail stops in the middle.
+    ///
+    /// Most such jobs finish a change made here first, taking mail out of a folder that
     /// still has it on the server. Were the job lost, the message would stay missing here:
-    /// a sync only looks for messages newer than those it knows.
-    fn finishes_a_move(&self) -> bool {
+    /// a sync only looks for messages newer than those it knows. A folder renamed on the
+    /// server but not here would look like a new one, and its rules would lose it; one
+    /// half deleted would stay, with part of its mail in Trash.
+    fn must_finish(&self) -> bool {
         matches!(
             self,
-            Self::Move { .. } | Self::Delete { .. } | Self::Empty { .. } | Self::File { .. }
+            Self::Move { .. }
+                | Self::Delete { .. }
+                | Self::Empty { .. }
+                | Self::File { .. }
+                | Self::RenameFolder(_)
+                | Self::DeleteFolder(_)
         )
+    }
+}
+
+/// A change to a folder that lost the server on the way: it may be made, or half made. Its job
+/// stays queued, and the next sync runs it first (a sync alone would take a folder renamed
+/// on the server for a new one).
+#[derive(Debug, Error)]
+#[error("{0:#}. rsmail will finish this once the mail server answers again.")]
+struct Unfinished(anyhow::Error);
+
+fn is_unfinished(outcome: &anyhow::Result<()>) -> bool {
+    outcome.as_ref().is_err_and(anyhow::Error::is::<Unfinished>)
+}
+
+/// What kept a change from being finished, where nobody waits for that change.
+fn cause(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<Unfinished>() {
+        Ok(Unfinished(cause)) => cause,
+        Err(error) => error,
     }
 }
 
@@ -231,6 +313,32 @@ pub fn enqueue_at(
          WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE account_id = ?1 AND payload = ?2)",
     )?
     .execute(params![account, payload, run_at])?;
+    Ok(())
+}
+
+/// Whether the same job as `job` is waiting.
+fn is_waiting(conn: &Connection, account: AccountId, job: &Job) -> anyhow::Result<bool> {
+    let payload = serde_json::to_string(job)?;
+    let waiting = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE account_id = ?1 AND payload = ?2)",
+        )?
+        .query_row(params![account, payload], |row| row.get(0))?;
+    Ok(waiting)
+}
+
+/// Queues a sync, which links `messages` in the folder they moved to, and the purge of those it
+/// does not find.
+fn enqueue_relinking(
+    conn: &Connection,
+    account: AccountId,
+    messages: &[MessageId],
+) -> anyhow::Result<()> {
+    enqueue(conn, account, &Job::Sync)?;
+    for batch in messages.chunks(MOVE_BATCH) {
+        let messages = batch.to_vec();
+        enqueue(conn, account, &Job::PurgeAll { messages })?;
+    }
     Ok(())
 }
 
@@ -383,23 +491,68 @@ pub fn enqueue_filing(
     Ok(())
 }
 
+/// A job taken off the queue.
+struct Taken {
+    /// Its row. A job that must be finished keeps it while it runs.
+    row: i64,
+    /// The job as stored, for the log.
+    payload: String,
+    /// The job, unless it cannot be read.
+    job: serde_json::Result<Job>,
+}
+
 /// Takes the account's oldest job that may run at `now` off the queue. The job is deleted
 /// as it is taken, so a job queued while it runs (a refresh during a sync) is a new row and
 /// runs afterwards.
-fn take_job(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result<Option<String>> {
+///
+/// One that must be finished stays until it is done: if rsmail stops in the middle, the next
+/// start runs it again. It keeps its place, before the jobs queued after it: a sync that ran
+/// first would take a folder renamed on the server for a new one.
+fn take_job(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result<Option<Taken>> {
+    loop {
+        let oldest = conn
+            .prepare_cached(
+                "SELECT id, payload FROM jobs WHERE account_id = ?1 AND run_at <= ?2 \
+                 ORDER BY id LIMIT 1",
+            )?
+            .query_row(params![account, now], |row| {
+                Ok((row.get(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        let Some((row, payload)) = oldest else {
+            return Ok(None);
+        };
+        let job = serde_json::from_str::<Job>(&payload);
+        let taken = job.as_ref().is_ok_and(Job::must_finish)
+            || conn
+                .prepare_cached("DELETE FROM jobs WHERE id = ?1 AND payload = ?2")?
+                .execute(params![row, payload])?
+                > 0;
+        // Otherwise it was cancelled since it was read (an undone send): look again.
+        if taken {
+            return Ok(Some(Taken { row, payload, job }));
+        }
+    }
+}
+
+/// Whether `folder` is waiting to be deleted, or being deleted right now.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn is_deleting(conn: &Connection, folder: FolderId) -> rusqlite::Result<bool> {
     conn.prepare_cached(
-        "DELETE FROM jobs WHERE id = (SELECT id FROM jobs WHERE account_id = ?1 \
-         AND run_at <= ?2 ORDER BY id LIMIT 1) RETURNING payload",
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE payload ->> 'kind' = 'delete_folder' \
+         AND payload ->> 'folder' = ?1)",
     )?
-    .query_row(params![account, now], |row| row.get(0))
-    .optional()
+    .query_row([folder], |row| row.get(0))
 }
 
 /// How long until the account's next waiting job may run; `None` without one.
 fn next_due(conn: &Connection, account: AccountId, now: i64) -> rusqlite::Result<Option<Duration>> {
     let run_at: Option<i64> = conn
-        .prepare_cached("SELECT min(run_at) FROM jobs WHERE account_id = ?1")?
-        .query_row([account], |row| row.get(0))?;
+        .prepare_cached("SELECT min(run_at) FROM jobs WHERE account_id = ?1 AND run_at < ?2")?
+        .query_row(params![account, WITH_SYNC], |row| row.get(0))?;
     Ok(run_at.map(|run_at| {
         let left = run_at.saturating_sub(now);
         Duration::from_secs(u64::try_from(left).unwrap_or(0))
@@ -569,7 +722,7 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn log_replaced(&self, error: &MailError) {
+    fn log_replaced(&self, error: &impl Display) {
         tracing::info!(
             account = ?self.account,
             "the kept IMAP session failed, trying again on a new one: {error}"
@@ -668,6 +821,7 @@ impl<'a> Worker<'a> {
     ///
     /// Whether new messages are left for another pass.
     fn sync_pass(&mut self, owner: UserId, credentials: &Credentials) -> anyhow::Result<bool> {
+        self.finish_changes(i64::MAX).map_err(cause)?;
         let reused = self.session.is_some();
         let mut store = match self.session.take() {
             Some(store) => store,
@@ -756,6 +910,28 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Runs `work` once, on the kept session or a new one; see [`Self::on_server`].
+    fn on_session<T, F>(&mut self, work: F) -> anyhow::Result<Option<T>>
+    where
+        F: FnOnce(&mut dyn MailStore) -> Result<T, MailError>,
+    {
+        let Some(credentials) = load_credentials(self.services, self.account)? else {
+            // No credentials: the account was deleted, or its password no longer decrypts
+            // (already shown on the account).
+            let exists = accounts::owner(&*self.services.pool.get()?, self.account)?.is_some();
+            anyhow::ensure!(!exists, "the account's password cannot be decrypted");
+            return Ok(None);
+        };
+        let mut store = match self.session.take() {
+            Some(store) => store,
+            None => self.open_session(&credentials)?,
+        };
+        // A session that failed may be broken: `?` drops it, and only a good one is kept.
+        let done = work(store.as_mut())?;
+        self.session = Some(store);
+        Ok(Some(done))
+    }
+
     /// Runs `work` (a write, or a download) on the kept session, or a new one. A kept
     /// session may have been dropped by the server meanwhile, so a failure there gets one
     /// more try on a new session; all such work can safely be repeated.
@@ -773,29 +949,51 @@ impl<'a> Worker<'a> {
     where
         F: Fn(&mut dyn MailStore) -> Result<T, MailError>,
     {
-        let Some(credentials) = load_credentials(self.services, self.account)? else {
-            // No credentials: the account was deleted, or its password no longer decrypts
-            // (already shown on the account).
-            let exists = accounts::owner(&*self.services.pool.get()?, self.account)?.is_some();
-            anyhow::ensure!(!exists, "the account's password cannot be decrypted");
-            return Ok(None);
-        };
         let reused = self.session.is_some();
-        let mut store = match self.session.take() {
-            Some(store) => store,
-            None => self.open_session(&credentials)?,
-        };
-        let mut outcome = work(store.as_mut());
-        if reused && let Err(error) = &outcome {
-            self.log_replaced(error);
-            store = self.open_session(&credentials)?;
-            outcome = work(store.as_mut());
+        match self.on_session(&work) {
+            Err(error) if reused => {
+                self.log_replaced(&error);
+                self.on_session(work)
+            }
+            outcome => outcome,
         }
-        // A session that failed may be broken: only a good one is kept.
-        if outcome.is_ok() {
-            self.session = Some(store);
+    }
+
+    /// Like [`Self::on_server`], for a change to the folders that takes up what an earlier try
+    /// left. It is tried again only when the connection is lost on the way, also if it was a
+    /// new one: the server may have made the change before that, and only another look tells.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unfinished` when the server cannot be asked any more, and otherwise what
+    /// `on_server` does.
+    fn change_on_server<T, F>(&mut self, work: F) -> anyhow::Result<Option<T>>
+    where
+        F: Fn(&mut dyn MailStore) -> Result<T, MailError>,
+    {
+        let mut tries = CHANGE_TRIES;
+        loop {
+            let error = match self.on_session(&work) {
+                Err(error) => error,
+                done => return done,
+            };
+            let failure = error.downcast_ref::<MailError>();
+            if failure.is_some_and(MailError::is_no_session) {
+                return Err(Unfinished(error).into());
+            }
+            tries = tries.saturating_sub(1);
+            if !failure.is_some_and(MailError::is_lost) {
+                return Err(error);
+            }
+            if let Err(down) = self.on_server(|store| store.folders()) {
+                return Err(Unfinished(down).into());
+            }
+            // The server is there, and it is this change that it breaks off on.
+            if tries == 0 {
+                return Err(error);
+            }
+            tracing::info!(account = ?self.account, "trying the folder change again: {error:#}");
         }
-        Ok(Some(outcome?))
     }
 
     /// After a write the server refused: the next sync compares every flag of `folders`
@@ -1496,7 +1694,9 @@ impl<'a> Worker<'a> {
                 enqueue_flag(&conn, self.account, message, MessageFlag::Answered, true)?;
             }
         }
-        let gmail = credentials.imap_host.eq_ignore_ascii_case(GMAIL_IMAP);
+        let gmail = GMAIL_IMAP
+            .iter()
+            .any(|host| credentials.imap_host.eq_ignore_ascii_case(host));
         let sent = self.folder("sent")?.filter(|_| !gmail);
         let saved = self.folder("drafts")?.zip(pending.saved_id.clone());
         if sent.is_some() || saved.is_some() {
@@ -1577,28 +1777,249 @@ impl<'a> Worker<'a> {
         enqueue(&*self.services.pool.get()?, self.account, &Job::Sync)
     }
 
-    /// Forgets moved messages that no folder picked up.
-    fn purge(&self, messages: &[MessageId]) -> anyhow::Result<()> {
-        Ok(mailbox::delete_orphans(
-            &*self.services.pool.get()?,
-            messages,
-        )?)
+    /// A folder's name on the server, for a change that needs it to be there.
+    fn name_of(&self, folder: FolderId) -> anyhow::Result<String> {
+        mailbox::folder_name(&*self.services.pool.get()?, folder)?.context(Refusal::Gone)
     }
 
-    /// Runs a job that was just taken off the queue. One that finishes a move goes back on
-    /// it until it is done: if rsmail stops in the middle, the next start runs it again,
-    /// which does no harm to messages that did move.
-    fn run_taken(&mut self, job: Job) -> anyhow::Result<()> {
-        if !job.finishes_a_move() {
-            return self.run_job(job);
+    /// Stores what the job in `row` has found out, for when it has to be run again.
+    fn save_progress(&self, row: i64, job: &Job) -> anyhow::Result<()> {
+        self.services.pool.get()?.execute(
+            "UPDATE jobs SET payload = ?2 WHERE id = ?1",
+            params![row, serde_json::to_string(job)?],
+        )?;
+        Ok(())
+    }
+
+    /// Creates a folder on the server, then here.
+    ///
+    /// # Returns
+    ///
+    /// The new folder; `None` for an account that was deleted meanwhile.
+    fn create_folder(
+        &mut self,
+        parent: Option<FolderId>,
+        name: &str,
+    ) -> anyhow::Result<Option<FolderId>> {
+        let parent = parent.map(|parent| self.name_of(parent)).transpose()?;
+        // Two steps, so a retry of the second does not take the folder the first try made
+        // for one that was there before.
+        let target = self.on_server(|store| folders::new_target(store, parent.as_deref(), name))?;
+        let Some(target) = target.transpose()? else {
+            return Ok(None);
+        };
+        let created = self.change_on_server(|store| folders::create(store, &target))?;
+        let Some((path, listed)) = created.transpose()? else {
+            return Ok(None);
+        };
+        let mut conn = self.services.pool.get()?;
+        let tx = conn.transaction()?;
+        let stored = sync::store_folders(&tx, self.account, &listed)?;
+        tx.commit()?;
+        Ok(stored
+            .into_iter()
+            .find(|folder| folder.name == path)
+            .map(|folder| folder.id))
+    }
+
+    /// Works out what the folder `from` is to be called on the server; `None` for an account
+    /// that was deleted meanwhile.
+    fn rename_target(&mut self, from: &str, rename: &Rename) -> anyhow::Result<Option<Target>> {
+        let spot = match &rename.spot {
+            Spot::Stay => Spot::Stay,
+            Spot::Top => Spot::Top,
+            Spot::Inside(parent) => Spot::Inside(self.name_of(*parent)?),
+        };
+        let target =
+            self.on_server(|store| folders::rename_target(store, from, &spot, &rename.name))?;
+        Ok(target.transpose()?)
+    }
+
+    /// Renames a folder on the server, then here: it keeps its messages, and its rules
+    /// follow it. So do the folders inside it. `row` is the job's.
+    fn rename_folder(&mut self, row: i64, mut rename: Rename) -> anyhow::Result<()> {
+        let from = self.name_of(rename.folder)?;
+        if rename.target.is_none() {
+            rename.target = self.rename_target(&from, &rename)?;
+            self.save_progress(row, &Job::RenameFolder(rename.clone()))?;
         }
-        enqueue(&*self.services.pool.get()?, self.account, &job)?;
-        let outcome = self.run_job(job.clone());
-        cancel(&*self.services.pool.get()?, self.account, &job)?;
+        let Some(target) = rename.target.filter(|target| target.path != from) else {
+            return Ok(());
+        };
+        let renamed = self.change_on_server(|store| folders::rename(store, &from, &target))?;
+        let Some(renamed) = renamed.transpose()? else {
+            return Ok(());
+        };
+        let mut conn = self.services.pool.get()?;
+        let tx = conn.transaction()?;
+        for (old, new) in &renamed.names {
+            mailbox::rename_folder(&tx, self.account, old, new)?;
+        }
+        sync::store_folders(&tx, self.account, &renamed.listed)?;
+        for (old, new) in &renamed.names {
+            rules::follow_folder(&tx, self.account, old, new)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Has the next sync look for the messages of a folder where they are now, after a
+    /// deletion that failed: those that went to Trash and back are new ones to the server.
+    fn look_again(&self, folder: FolderId) -> anyhow::Result<()> {
+        let mut conn = self.services.pool.get()?;
+        let tx = conn.transaction()?;
+        let held = mailbox::detach_messages(&tx, folder)?;
+        enqueue_relinking(&tx, self.account, &held)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Deletes a folder on the server, its messages moved to Trash first, then here. The
+    /// next sync finds the messages in Trash. `row` is the job's.
+    fn delete_folder(&mut self, row: i64, mut deletion: Deletion) -> anyhow::Result<()> {
+        let folder = deletion.folder;
+        let Some(name) = mailbox::folder_name(&*self.services.pool.get()?, folder)? else {
+            // Gone, as asked: another tab was first, or a sync found it deleted.
+            return Ok(());
+        };
+        if deletion.emptying.is_none() {
+            let emptying = self.on_server(|store| folders::emptying(store, &name))?;
+            deletion.emptying = emptying.transpose()?.flatten();
+            self.save_progress(row, &Job::DeleteFolder(deletion.clone()))?;
+        }
+        let emptying = deletion.emptying.as_ref();
+        let deleted = self.change_on_server(|store| folders::delete(store, &name, emptying));
+        let listed = match deleted {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Ok(()),
+            Err(error) if emptying.is_none() || error.is::<Unfinished>() => return Err(error),
+            Err(error) => {
+                self.look_again(folder)?;
+                let lost = error
+                    .downcast_ref::<MailError>()
+                    .is_some_and(MailError::is_lost);
+                return Err(if lost {
+                    error.context("Some of its messages may now be in Trash")
+                } else {
+                    error
+                });
+            }
+        };
+        let mut conn = self.services.pool.get()?;
+        let tx = conn.transaction()?;
+        let held = mailbox::remove_folder(&tx, folder)?;
+        sync::store_folders(&tx, self.account, &listed)?;
+        enqueue_relinking(&tx, self.account, &held)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Tells the owner's tabs how a change to a folder went, and has the folders looked at
+    /// again: after a refusal the ones here may not be the server's. One that is not finished
+    /// is told once, and waits for the next sync. `row` is the job's.
+    fn report_folder(
+        &self,
+        row: i64,
+        request: &str,
+        folder: Option<FolderId>,
+        outcome: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let conn = self.services.pool.get()?;
+        let unfinished = is_unfinished(&outcome);
+        let told_before = unfinished
+            && conn.execute(
+                "UPDATE jobs SET run_at = ?2 WHERE id = ?1 AND run_at != ?2",
+                params![row, WITH_SYNC],
+            )? == 0;
+        if let Some(owner) = accounts::owner(&conn, self.account)?.filter(|_| !told_before) {
+            let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+            self.services.events.publish(
+                owner,
+                &Event::FolderResult {
+                    account_id: self.account,
+                    request,
+                    folder_id: folder,
+                    error: error.as_deref(),
+                },
+            );
+            if !unfinished {
+                enqueue(&conn, self.account, &Job::Sync)?;
+            }
+        }
+        match outcome {
+            // The user was told what to change. Nothing is wrong here.
+            Err(error) if error.is::<Refusal>() => {
+                tracing::info!(account = ?self.account, "folder left as it was: {error}");
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// Forgets the moved messages of the purge `job` that no folder picked up. While a sync
+    /// waits the job goes behind it: a pass links only so many messages of a folder, and
+    /// queues another for the rest.
+    fn purge(&self, job: &Job, messages: &[MessageId]) -> anyhow::Result<()> {
+        let conn = self.services.pool.get()?;
+        if is_waiting(&conn, self.account, &Job::Sync)? {
+            return enqueue(&conn, self.account, job);
+        }
+        Ok(mailbox::delete_orphans(&conn, messages)?)
+    }
+
+    /// Takes the job in `row` off the queue.
+    fn forget(&self, row: i64) -> anyhow::Result<()> {
+        self.services.pool.get()?.execute(
+            "DELETE FROM jobs WHERE id = ?1 AND account_id = ?2",
+            params![row, self.account],
+        )?;
+        Ok(())
+    }
+
+    /// Runs a job that was just taken off the queue. One that must be finished is still on it,
+    /// in `row`, and leaves it once it is.
+    fn run_taken(&mut self, row: i64, job: Job) -> anyhow::Result<()> {
+        let stays = job.must_finish();
+        let outcome = self.run_job(row, job);
+        if stays && !is_unfinished(&outcome) {
+            self.forget(row)?;
+        }
         outcome
     }
 
-    fn run_job(&mut self, job: Job) -> anyhow::Result<()> {
+    /// Finishes the changes to folders that lost the server on the way, of the jobs queued
+    /// before the one in `row`, in their order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unfinished` if the server is still not there. Other failures are reported as
+    /// each change's own, and are not in the way of what comes next.
+    fn finish_changes(&mut self, row: i64) -> anyhow::Result<()> {
+        let waiting: Vec<(i64, String)> = {
+            let conn = self.services.pool.get()?;
+            let mut query = conn.prepare_cached(
+                "SELECT id, payload FROM jobs WHERE account_id = ?1 AND run_at = ?2 AND id < ?3 \
+                 ORDER BY id",
+            )?;
+            query
+                .query_map(params![self.account, WITH_SYNC, row], |found| {
+                    Ok((found.get(0)?, found.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?
+        };
+        for (row, payload) in waiting {
+            let finished = match serde_json::from_str(&payload) {
+                Ok(job) => self.run_taken(row, job),
+                Err(error) => self.forget(row).and(Err(error.into())),
+            };
+            if is_unfinished(&finished) {
+                return finished;
+            }
+            if let Err(error) = finished {
+                tracing::error!(account = ?self.account, job = %payload, "job failed: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    fn run_job(&mut self, row: i64, job: Job) -> anyhow::Result<()> {
         match job {
             Job::CheckConnection => {
                 // Checks follow a save: the kept session may use the old password.
@@ -1636,8 +2057,8 @@ impl<'a> Worker<'a> {
                 };
                 self.file(folder, &messages, filing)
             }
-            Job::Purge { message } => self.purge(&[message]),
-            Job::PurgeAll { messages } => self.purge(&messages),
+            Job::Purge { message } => self.purge(&job, &[message]),
+            Job::PurgeAll { ref messages } => self.purge(&job, messages),
             Job::FetchParts { message, sections } => self.fetch_parts(message, &sections),
             Job::FetchHeaders { message } => self.fetch_headers(message),
             Job::Refresh { message } => self.refresh(message),
@@ -1646,6 +2067,33 @@ impl<'a> Worker<'a> {
             Job::DeleteDraftCopy { message_id } => self.delete_draft_copy(&message_id),
             Job::ReadAttachments => self.read_attachments(),
             Job::Unsubscribe { message } => self.unsubscribe(message),
+            Job::CreateFolder {
+                parent,
+                name,
+                request,
+            } => {
+                // A folder that was made after all shows up with the next sync.
+                let created = self
+                    .finish_changes(row)
+                    .and_then(|()| self.create_folder(parent, &name))
+                    .map_err(cause);
+                let folder = created.as_ref().ok().copied().flatten();
+                self.report_folder(row, &request, folder, created.map(drop))
+            }
+            Job::RenameFolder(rename) => {
+                let (folder, request) = (rename.folder, rename.request.clone());
+                let renamed = self
+                    .finish_changes(row)
+                    .and_then(|()| self.rename_folder(row, rename));
+                self.report_folder(row, &request, Some(folder), renamed)
+            }
+            Job::DeleteFolder(deletion) => {
+                let (folder, request) = (deletion.folder, deletion.request.clone());
+                let deleted = self
+                    .finish_changes(row)
+                    .and_then(|()| self.delete_folder(row, deletion));
+                self.report_folder(row, &request, Some(folder), deleted)
+            }
         }
     }
 
@@ -1663,13 +2111,13 @@ impl<'a> Worker<'a> {
             // Not `while let`: its scrutinee's temporaries (the pooled connection) would
             // stay alive for the whole loop body, including the job's network calls.
             let next = take_job(&*self.services.pool.get()?, account, sync::unix_now())?;
-            let Some(payload) = next else {
+            let Some(Taken { row, payload, job }) = next else {
                 return Ok(ran);
             };
             ran = ran.saturating_add(1);
-            match serde_json::from_str(&payload) {
+            match job {
                 Ok(job) => {
-                    if let Err(error) = self.run_taken(job) {
+                    if let Err(error) = self.run_taken(row, job) {
                         tracing::error!(?account, job = %payload, "job failed: {error:#}");
                     }
                 }
@@ -2098,7 +2546,7 @@ pub(crate) mod tests {
     use crate::mail::MailConnector;
     use crate::notify::Notifier;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
-    use crate::remote::{Flags, Quota, Role};
+    use crate::remote::{Flags, FolderKind, Quota, Role};
     use crate::rules::tests::add_rule;
     use crate::search::SearchIndex;
     use crate::traced::tests::logged;
@@ -4017,5 +4465,490 @@ pub(crate) mod tests {
             )]
         );
         assert_eq!(notes, ("4".to_owned(), None), "not read yet");
+    }
+
+    /// An account synced from a server with an inbox, a Trash and the folders "Bills" (two
+    /// messages, one in the inbox too) and "Bills/2025" (one), with a rule that files mail
+    /// in "Bills".
+    fn synced_with_bills(test: &TestServices) -> (UserId, AccountId) {
+        {
+            let mut server = test.server.lock().expect("server lock");
+            server
+                .folders
+                .push(FakeFolder::new("Trash", Some(Role::Trash)));
+            server.folders.push(FakeFolder {
+                messages: vec![
+                    FakeMessage::text(3, "hello@x", "Hello", "Welcome"),
+                    FakeMessage::text(8, "bill@x", "Bill", "Pay"),
+                ],
+                ..FakeFolder::new("Bills", None)
+            });
+            server.folders.push(FakeFolder {
+                messages: vec![FakeMessage::text(1, "old@x", "Old bill", "Paid")],
+                ..FakeFolder::new("Bills/2025", None)
+            });
+        }
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        let form = json!({
+            "conditions": [{ "field": "subject", "how": "contains", "text": "bill" }]
+        });
+        add_rule(
+            &services.pool.get().expect("connection"),
+            account,
+            "Bills",
+            &form,
+        );
+        (user, account)
+    }
+
+    fn folder_named(services: &Services, name: &str) -> Option<FolderId> {
+        let conn = services.pool.get().expect("connection");
+        conn.query_row("SELECT id FROM folders WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()
+        .expect("looked up")
+    }
+
+    fn create_job(parent: Option<FolderId>, name: &str) -> Job {
+        Job::CreateFolder {
+            parent,
+            name: name.to_owned(),
+            request: name.to_lowercase(),
+        }
+    }
+
+    fn rename_job(folder: FolderId, spot: Spot<FolderId>, name: &str) -> Job {
+        Job::RenameFolder(Rename {
+            folder,
+            spot,
+            name: name.to_owned(),
+            request: "r1".to_owned(),
+            target: None,
+        })
+    }
+
+    fn delete_job(folder: FolderId) -> Job {
+        Job::DeleteFolder(Deletion {
+            folder,
+            request: "d1".to_owned(),
+            emptying: None,
+        })
+    }
+
+    /// The rule's folder as the browser gets it: its id, and its name.
+    fn rule_target(services: &Services, account: AccountId) -> (Value, Value) {
+        let conn = services.pool.get().expect("connection");
+        let rules = json!(rules::list(&conn, account).expect("listed"));
+        (rules[0]["folder_id"].clone(), rules[0]["folder"].clone())
+    }
+
+    /// The last `folder_result` event a tab received.
+    fn folder_result(tab: &Receiver<Arc<str>>) -> Value {
+        received(tab)
+            .iter()
+            .filter_map(|event| serde_json::from_str::<Value>(event).ok())
+            .rfind(|event| event["type"] == "folder_result")
+            .expect("a folder result")
+    }
+
+    #[test]
+    fn a_created_folder_is_listed_and_reported() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let parent = folder_named(services, "Bills");
+        let tab = services.events.subscribe(user);
+        // The connection drops right after, though it was a new one: the next look finds it.
+        test.server.lock().expect("server lock").lost_answers = 1;
+
+        queue(services, account, &[create_job(parent, "Reçus")]);
+        drain(services, account).expect("created");
+        let created = folder_result(&tab);
+        queue(services, account, &[create_job(parent, "Reçus")]);
+        drain(services, account).expect("refused");
+        let again = folder_result(&tab);
+
+        let folder = folder_named(services, "Bills/Re&AOc-us").expect("stored");
+        assert_eq!(
+            created,
+            json!({
+                "type": "folder_result", "account_id": account, "request": "reçus",
+                "folder_id": folder, "error": null
+            })
+        );
+        assert_eq!(again["folder_id"], Value::Null);
+        assert_eq!(
+            again["error"],
+            "There is already a folder called Reçus there."
+        );
+    }
+
+    #[test]
+    fn a_renamed_folder_keeps_its_messages_and_its_rules() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let bills = folder_named(services, "Bills").expect("stored");
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let fetches_before = test.server.lock().expect("server lock").section_fetches;
+        let tab = services.events.subscribe(user);
+        // Deleted in another app, which rsmail has not noticed yet.
+        services
+            .pool
+            .get()
+            .expect("connection")
+            .execute(
+                "INSERT INTO folders (account_id, name, display_name, depth, position) \
+                 VALUES (?1, 'Paid', 'Paid', 0, 9)",
+                [account],
+            )
+            .expect("stale folder");
+
+        // The connection drops right after, though it was a new one: the next look finds it.
+        test.server.lock().expect("server lock").lost_answers = 1;
+        queue(services, account, &[rename_job(bills, Spot::Stay, "Paid")]);
+        drain(services, account).expect("renamed");
+
+        assert_eq!(folder_result(&tab)["error"], Value::Null);
+        assert_eq!(folder_named(services, "Bills"), None);
+        assert_eq!(folder_named(services, "Paid"), Some(bills));
+        assert_eq!(folder_named(services, "Paid/2025"), Some(inner));
+        assert_eq!((links(services, bills), links(services, inner)), (2, 1));
+        assert_eq!(
+            test.server.lock().expect("server lock").section_fetches,
+            fetches_before,
+            "not downloaded again"
+        );
+        assert_eq!(
+            rule_target(services, account),
+            (json!(bills), json!("Paid"))
+        );
+    }
+
+    #[test]
+    fn a_rename_cut_short_by_a_restart_is_finished_before_the_next_sync() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = synced_with_bills(&test);
+        let bills = folder_named(services, "Bills").expect("stored");
+        let jobs = [rename_job(bills, Spot::Stay, "Paid"), Job::Sync];
+        queue(services, account, &jobs);
+        // Stopped once the server had renamed it: what is stored of the job says what to.
+        let conn = services.pool.get().expect("connection");
+        conn.execute(
+            "UPDATE jobs SET payload = json_set(payload, '$.target', json(?1)) \
+             WHERE payload ->> 'kind' = 'rename_folder'",
+            [r#"{"path": "Paid", "under_inbox": null}"#],
+        )
+        .expect("saved");
+        let taken = take_job(&conn, account, 0).expect("read").expect("a job");
+        drop(conn);
+        test.server
+            .lock()
+            .expect("server lock")
+            .rename_folder("Bills", "Paid")
+            .expect("renamed");
+
+        drain(services, account).expect("finished");
+
+        assert!(taken.job.is_ok_and(|job| job.must_finish()));
+        assert_eq!(folder_named(services, "Paid"), Some(bills));
+        assert_eq!(links(services, bills), 2);
+        assert_eq!(
+            rule_target(services, account),
+            (json!(bills), json!("Paid"))
+        );
+        assert_eq!(pending(services).first(), None);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_does_not_take_over_another_of_the_new_name() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        queue(services, account, &[create_job(None, "Work")]);
+        drain(services, account).expect("created");
+        let bills = folder_named(services, "Bills").expect("stored");
+        let work = folder_named(services, "Work").expect("stored");
+        // Deleted in another app, which rsmail has not noticed yet.
+        test.server
+            .lock()
+            .expect("server lock")
+            .folders
+            .retain(|folder| !folder.name.starts_with("Bills"));
+        let tab = services.events.subscribe(user);
+
+        queue(
+            services,
+            account,
+            &[rename_job(bills, Spot::Stay, "Work"), delete_job(bills)],
+        );
+        drain(services, account).expect("refused");
+
+        let answers: Vec<Value> = received(&tab)
+            .iter()
+            .filter_map(|event| serde_json::from_str::<Value>(event).ok())
+            .filter(|event| event["type"] == "folder_result")
+            .map(|event| event["error"].clone())
+            .collect();
+        // Deleting it is done, though: it is gone.
+        assert_eq!(
+            answers,
+            [
+                json!("The folder is no longer on the mail server."),
+                Value::Null
+            ]
+        );
+        assert_eq!(folder_named(services, "Work"), Some(work));
+        assert_eq!(
+            rule_target(services, account),
+            (Value::Null, json!("Bills"))
+        );
+    }
+
+    #[test]
+    fn a_new_folder_never_gets_the_id_of_a_deleted_one() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = synced_with_bills(&test);
+        queue(services, account, &[create_job(None, "Newest")]);
+        drain(services, account).expect("created");
+        let newest = folder_named(services, "Newest").expect("stored");
+
+        queue(
+            services,
+            account,
+            &[delete_job(newest), create_job(None, "Trips")],
+        );
+        drain(services, account).expect("deleted and created");
+
+        let trips = folder_named(services, "Trips").expect("stored");
+        assert!(i64::from(trips) > i64::from(newest));
+    }
+
+    #[test]
+    fn a_deleted_folders_messages_are_in_trash_without_downloading_them_again() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let bills = folder_named(services, "Bills").expect("stored");
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        let fetches_before = test.server.lock().expect("server lock").section_fetches;
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[delete_job(bills)]);
+        drain(services, account).expect("refused");
+        let with_subfolder = folder_result(&tab);
+        queue(services, account, &[inner, bills].map(delete_job));
+        drain(services, account).expect("deleted");
+
+        assert_eq!(with_subfolder["error"], "Delete its subfolder 2025 first.");
+        assert_eq!(folder_result(&tab)["error"], Value::Null);
+        assert_eq!(folder_named(services, "Bills"), None);
+        assert_eq!(links(services, trash), 3);
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(server.folders.len(), 2);
+        assert_eq!(server.folders[1].messages.len(), 3);
+        assert_eq!(
+            server.section_fetches, fetches_before,
+            "not downloaded again"
+        );
+        assert_eq!(
+            rule_target(services, account),
+            (Value::Null, json!("Bills")),
+            "the rule pauses"
+        );
+    }
+
+    #[test]
+    fn deleting_a_gmail_label_leaves_its_mail_where_it_is() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = synced_with_bills(&test);
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        test.server.lock().expect("server lock").folder_kind = FolderKind::Label;
+
+        queue(services, account, &[delete_job(inner)]);
+        drain(services, account).expect("deleted");
+
+        assert_eq!(folder_named(services, "Bills/2025"), None);
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(server.folders.len(), 3);
+        assert_eq!(server.writes, 0, "nothing was moved");
+    }
+
+    #[test]
+    fn a_refused_folder_change_changes_nothing_here() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        let fetches_before = {
+            let mut server = test.server.lock().expect("server lock");
+            server.folder_failure =
+                Some(|| MailError::FolderRefused("Permission denied".to_owned()));
+            server.section_fetches
+        };
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[rename_job(inner, Spot::Top, "2025")]);
+        drain(services, account).expect("refused");
+        let renamed = folder_result(&tab);
+        queue(services, account, &[delete_job(inner)]);
+        drain(services, account).expect("refused");
+
+        assert_eq!(
+            renamed["error"],
+            "The mail server refused: Permission denied"
+        );
+        assert_eq!(folder_result(&tab)["folder_id"], json!(inner));
+        // Its mail went to Trash and back.
+        assert_eq!(folder_named(services, "Bills/2025"), Some(inner));
+        assert_eq!((links(services, inner), links(services, trash)), (1, 0));
+        let server = test.server.lock().expect("server lock");
+        assert_eq!(server.folders[3].messages[0].uid, 2, "a new one there");
+        assert_eq!(
+            server.section_fetches, fetches_before,
+            "not downloaded again"
+        );
+    }
+
+    /// The errors of the `folder_result` events a tab received.
+    fn folder_errors(tab: &Receiver<Arc<str>>) -> Vec<Value> {
+        received(tab)
+            .iter()
+            .filter_map(|event| serde_json::from_str::<Value>(event).ok())
+            .filter(|event| event["type"] == "folder_result")
+            .map(|event| event["error"].clone())
+            .collect()
+    }
+
+    /// Has the server make one more change to a folder and then say nothing any more.
+    fn lose_server(test: &TestServices) {
+        let mut server = test.server.lock().expect("server lock");
+        server.lost_answers = 1;
+        server.silence = Some(Arc::clone(&test.silent));
+    }
+
+    #[test]
+    fn a_change_that_lost_the_server_is_finished_before_the_next_sync() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let bills = folder_named(services, "Bills").expect("stored");
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        let tab = services.events.subscribe(user);
+        lose_server(&test);
+
+        // The server renames the folder. The deletion has to wait for what became of that.
+        let jobs = [rename_job(bills, Spot::Stay, "Paid"), delete_job(inner)];
+        queue(services, account, &jobs);
+        drain(services, account).expect("lost");
+        let lost = folder_errors(&tab);
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("still not there");
+        let quiet = folder_errors(&tab);
+        let kept = (folder_named(services, "Bills"), pending(services).len());
+        test.silent.store(false, Ordering::SeqCst);
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("finished");
+
+        assert_eq!(lost.len(), 2);
+        for error in &lost {
+            let error = error.as_str().expect("an error");
+            assert!(
+                error.ends_with("rsmail will finish this once the mail server answers again."),
+                "{error}"
+            );
+        }
+        assert_eq!(quiet.first(), None, "told once");
+        assert_eq!(kept, (Some(bills), 2));
+        assert_eq!(folder_errors(&tab), [Value::Null, Value::Null]);
+        assert_eq!(folder_named(services, "Paid"), Some(bills));
+        assert_eq!(folder_named(services, "Paid/2025"), None);
+        assert_eq!((links(services, bills), links(services, trash)), (2, 1));
+        assert_eq!(
+            rule_target(services, account),
+            (json!(bills), json!("Paid"))
+        );
+        assert_eq!(pending(services).first(), None);
+    }
+
+    #[test]
+    fn a_change_the_server_breaks_off_on_is_given_up() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = synced_with_bills(&test);
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        test.server.lock().expect("server lock").folder_failure =
+            Some(|| MailError::Imap(imap::Error::ConnectionLost));
+        let tab = services.events.subscribe(user);
+
+        queue(services, account, &[delete_job(inner)]);
+        drain(services, account).expect("given up");
+
+        let errors = folder_errors(&tab);
+        let error = errors[0].as_str().expect("an error");
+        assert!(
+            error.starts_with("Some of its messages may now be in Trash"),
+            "{error}"
+        );
+        assert_eq!(pending(services).first(), None, "syncs go on");
+        assert_eq!((links(services, inner), links(services, trash)), (0, 1));
+    }
+
+    #[test]
+    fn a_big_folders_messages_are_kept_until_trash_is_synced_to_the_end() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = synced_with_bills(&test);
+        // More than one sync pass takes.
+        test.server.lock().expect("server lock").folders[3].messages = (2..2502)
+            .map(|uid| FakeMessage::text(uid, &format!("many{uid}@x"), "Many", "x"))
+            .collect();
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("synced");
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        let fetches_before = test.server.lock().expect("server lock").section_fetches;
+
+        queue(services, account, &[delete_job(inner)]);
+        drain(services, account).expect("deleted");
+
+        assert_eq!(links(services, trash), 2500);
+        assert_eq!(
+            test.server.lock().expect("server lock").section_fetches,
+            fetches_before,
+            "not downloaded again"
+        );
+    }
+
+    #[test]
+    fn a_folder_deletion_cut_short_by_a_restart_runs_again() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = synced_with_bills(&test);
+        let inner = folder_named(services, "Bills/2025").expect("stored");
+        let trash = folder_named(services, "Trash").expect("stored");
+        test.server.lock().expect("server lock").crash_writes = true;
+
+        queue(services, account, &[delete_job(inner)]);
+        let crashed = panic::catch_unwind(AssertUnwindSafe(|| drain(services, account)));
+        test.server.clear_poison();
+        test.server.lock().expect("server lock").crash_writes = false;
+        drain(services, account).expect("deleted");
+
+        assert!(crashed.is_err());
+        assert_eq!(folder_named(services, "Bills/2025"), None);
+        assert_eq!(links(services, trash), 1);
+        assert_eq!(pending(services).first(), None, "and done once");
     }
 }

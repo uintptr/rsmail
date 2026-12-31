@@ -27,8 +27,9 @@ use crate::drafts::{self, DraftInput, NewDraft};
 use crate::error::AppError;
 use crate::events::{self, Event};
 use crate::extract;
-use crate::jobs::{self, Job, Workers};
-use crate::mailbox::{self, Found, MessageFlag, MessageRow, MessageView, PageCursor};
+use crate::folders::{self, Refusal, Spot};
+use crate::jobs::{self, Deletion, Job, Rename, Workers};
+use crate::mailbox::{self, FolderInfo, Found, MessageFlag, MessageRow, MessageView, PageCursor};
 use crate::notifications::{self, NotificationsInput};
 use crate::notify::Notice;
 use crate::rules::{self, Condition, Direction, RuleError, RuleInput, RuleView};
@@ -724,6 +725,17 @@ struct FlagsInput {
     flagged: Option<bool>,
 }
 
+/// Whether each of `folders` is being deleted. A change to a message that is only there would
+/// find it gone from the folder.
+fn all_deleting(conn: &Connection, folders: &[FolderId]) -> rusqlite::Result<bool> {
+    for folder in folders {
+        if !jobs::is_deleting(conn, *folder)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Sets or clears a message's read and flagged state: at once in the local copy (and in
 /// the user's other tabs), then on the server through the account's worker.
 fn set_flags(
@@ -747,6 +759,13 @@ fn set_flags(
         account = Some(change.account);
         // Nothing changed locally: the server already agrees, or a waiting job will make it.
         if !change.folders.is_empty() {
+            // Reading is no trouble: the messages of a deleted folder get marked read anyway.
+            if (flag, on) != (MessageFlag::Seen, true) && all_deleting(&tx, &change.folders)? {
+                return Err(AppError::Conflict(
+                    "This folder is being deleted, so its messages cannot be changed now."
+                        .to_owned(),
+                ));
+            }
             jobs::enqueue_flag(&tx, change.account, id, flag, on)?;
             touched.extend(change.folders);
         }
@@ -828,6 +847,135 @@ struct FolderEmptiedView {
     deleted: usize,
 }
 
+/// A folder to create.
+#[derive(Deserialize)]
+struct NewFolderInput {
+    name: String,
+    /// The folder to put it in; `None` for the top level.
+    parent: Option<FolderId>,
+    /// What the tab calls this request, for the event that answers it.
+    request: String,
+}
+
+/// A folder's new name, and where it goes.
+#[derive(Deserialize)]
+struct RenameInput {
+    name: String,
+    spot: Spot<FolderId>,
+    /// As in `NewFolderInput`.
+    request: String,
+}
+
+/// The deletion of a folder.
+#[derive(Deserialize)]
+struct FolderDeletionInput {
+    /// As in `NewFolderInput`.
+    request: String,
+}
+
+/// Queues a change to `account`'s folders. The mail server decides about it, so the answer
+/// is `202 Accepted`: a `folder_result` event says how it went.
+fn queue_folder_job(
+    state: &AppState,
+    conn: &Connection,
+    account: AccountId,
+    job: &Job,
+) -> Result<Response, AppError> {
+    jobs::enqueue(conn, account, job)?;
+    state.workers.wake(account);
+    Ok(Response::empty_204().with_status_code(202))
+}
+
+/// Checks that `parent` is a folder of `account`, one of the user's.
+fn require_parent(
+    conn: &Connection,
+    user: UserId,
+    account: AccountId,
+    parent: FolderId,
+) -> Result<(), AppError> {
+    let parent = mailbox::folder_info(conn, user, parent)?.ok_or(AppError::NotFound)?;
+    if parent.account != account {
+        return Err(AppError::BadRequest(
+            "Choose a folder of the same account.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Has a folder created in one of the user's accounts.
+fn create_folder(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    account: AccountId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let input: NewFolderInput = json_input(request)?;
+    require_account(conn, user, account)?;
+    let name = folders::clean_name(&input.name)?;
+    if let Some(parent) = input.parent {
+        require_parent(conn, user, account, parent)?;
+    }
+    let job = Job::CreateFolder {
+        parent: input.parent,
+        name,
+        request: input.request,
+    };
+    queue_folder_job(state, conn, account, &job)
+}
+
+/// Looks up a folder of the user's that can be renamed or deleted: not one with a special
+/// purpose.
+fn ordinary_folder(conn: &Connection, user: UserId, id: FolderId) -> Result<FolderInfo, AppError> {
+    let folder = mailbox::folder_info(conn, user, id)?.ok_or(AppError::NotFound)?;
+    if folder.special {
+        return Err(Refusal::Special.into());
+    }
+    Ok(folder)
+}
+
+/// Has one of the user's folders renamed, moved into another, or both.
+fn rename_folder(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: FolderId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let input: RenameInput = json_input(request)?;
+    let account = ordinary_folder(conn, user, id)?.account;
+    let name = folders::clean_name(&input.name)?;
+    if let Spot::Inside(parent) = &input.spot {
+        require_parent(conn, user, account, *parent)?;
+    }
+    let job = Job::RenameFolder(Rename {
+        folder: id,
+        spot: input.spot,
+        name,
+        request: input.request,
+        target: None,
+    });
+    queue_folder_job(state, conn, account, &job)
+}
+
+/// Has one of the user's folders deleted, its messages moved to Trash first.
+fn delete_folder(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: FolderId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let input: FolderDeletionInput = json_input(request)?;
+    let account = ordinary_folder(conn, user, id)?.account;
+    let job = Job::DeleteFolder(Deletion {
+        folder: id,
+        request: input.request,
+        emptying: None,
+    });
+    queue_folder_job(state, conn, account, &job)
+}
+
 /// A move of a message out of `from` into `to`.
 #[derive(Deserialize)]
 struct MoveInput {
@@ -866,6 +1014,12 @@ fn relocate(
         to_trash = target.trash;
     }
     let unlinked = mailbox::unlink(&tx, user, id, from)?.ok_or(AppError::NotFound)?;
+    if jobs::is_deleting(&tx, from)? {
+        // The message goes to Trash with the rest, before this move could run.
+        return Err(AppError::Conflict(
+            "This folder is being deleted, so its messages cannot be moved now.".to_owned(),
+        ));
+    }
     let job = match to {
         Some(to) => Job::Move {
             message: id,
@@ -1508,6 +1662,15 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
             let folders = mailbox::list_folders(&conn, user, id)?.ok_or(AppError::NotFound)?;
             Ok(Response::json(&folders))
         },
+        (POST) (/api/accounts/{id: AccountId}/folders) => {
+            create_folder(state, &conn, user, id, request)
+        },
+        (PUT) (/api/folders/{id: FolderId}) => {
+            rename_folder(state, &conn, user, id, request)
+        },
+        (DELETE) (/api/folders/{id: FolderId}) => {
+            delete_folder(state, &conn, user, id, request)
+        },
         (GET) (/api/folders/{id: FolderId}/messages) => {
             list_messages(&conn, user, id, request)
         },
@@ -2102,6 +2265,112 @@ mod tests {
     }
 
     #[test]
+    fn folders_can_be_created_renamed_and_deleted_over_the_api() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let folder: i64 = {
+            let conn = state.services.pool.get().expect("connection");
+            conn.query_row(
+                "INSERT INTO folders (account_id, name, display_name, depth, position) \
+                 VALUES (?1, 'Bills', 'Bills', 0, 9) RETURNING id",
+                [account],
+                |row| row.get(0),
+            )
+            .expect("folder")
+        };
+        let inbox = &json_body(send(&state, "GET", &folders_url, None))[0]["id"];
+        let url = format!("/api/folders/{folder}");
+        let inbox_url = format!("/api/folders/{inbox}");
+
+        let accepted = [
+            send(
+                &state,
+                "POST",
+                &folders_url,
+                Some(json!({ "name": " Trips ", "parent": folder, "request": "a" })),
+            ),
+            send(
+                &state,
+                "PUT",
+                &url,
+                Some(json!({ "name": "Paid", "spot": { "inside": folder }, "request": "b" })),
+            ),
+            send(&state, "DELETE", &url, Some(json!({ "request": "c" }))),
+        ];
+        let refused = [
+            send(
+                &state,
+                "POST",
+                &folders_url,
+                Some(json!({ "name": " ", "request": "d" })),
+            ),
+            send(
+                &state,
+                "PUT",
+                &inbox_url,
+                Some(json!({ "name": "In", "spot": "stay", "request": "d" })),
+            ),
+            send(
+                &state,
+                "DELETE",
+                &inbox_url,
+                Some(json!({ "request": "d" })),
+            ),
+        ];
+        let missing = [
+            send(
+                &state,
+                "POST",
+                &folders_url,
+                Some(json!({ "name": "Trips", "parent": 999, "request": "d" })),
+            ),
+            send_as(
+                &state,
+                "eve",
+                "POST",
+                &folders_url,
+                Some(json!({ "name": "Trips", "request": "d" })),
+            ),
+            send_as(
+                &state,
+                "eve",
+                "DELETE",
+                &url,
+                Some(json!({ "request": "d" })),
+            ),
+        ];
+
+        let queued: Vec<Value> = state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .prepare("SELECT payload FROM jobs WHERE payload LIKE '%_folder%' ORDER BY id")
+            .expect("query prepares")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query runs")
+            .map(|payload| serde_json::from_str(&payload.expect("row")).expect("JSON"))
+            .collect();
+        assert_eq!(
+            queued,
+            [
+                json!({
+                    "kind": "create_folder", "parent": folder, "name": "Trips", "request": "a"
+                }),
+                json!({
+                    "kind": "rename_folder", "folder": folder,
+                    "spot": { "inside": folder }, "name": "Paid", "request": "b"
+                }),
+                json!({ "kind": "delete_folder", "folder": folder, "request": "c" }),
+            ]
+        );
+        assert_eq!(accepted.map(|response| response.status_code), [202; 3]);
+        assert_eq!(refused.map(|response| response.status_code), [400; 3]);
+        assert_eq!(missing.map(|response| response.status_code), [404; 3]);
+    }
+
+    #[test]
     fn unread_mail_put_in_trash_is_marked_read_on_the_way() {
         // The move job queued for the inbox's message, moved to a new folder with `role`
         // after it was marked read (`read`) or not.
@@ -2171,6 +2440,51 @@ mod tests {
             None,
             "nothing to mark when already read"
         );
+    }
+
+    #[test]
+    fn a_message_in_a_folder_that_is_being_deleted_stays_as_it_is() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        let id = only_message(&state);
+        let news = news_folder(&state, account);
+        let inbox: FolderId = {
+            let conn = state.services.pool.get().expect("connection");
+            let inbox = conn
+                .query_row("SELECT id FROM folders WHERE role = 'inbox'", [], |row| {
+                    row.get(0)
+                })
+                .expect("inbox");
+            let deletion = Job::DeleteFolder(Deletion {
+                folder: inbox,
+                request: "a".to_owned(),
+                emptying: None,
+            });
+            jobs::enqueue(&conn, account, &deletion).expect("queued");
+            inbox
+        };
+
+        let moved = send(
+            &state,
+            "POST",
+            &format!("/api/messages/{id}/move"),
+            Some(json!({ "from": inbox, "to": news })),
+        );
+        let flag = |change: Value| {
+            let url = format!("/api/messages/{id}/flags");
+            send(&state, "PUT", &url, Some(change)).status_code
+        };
+        let starred = flag(json!({ "flagged": true }));
+        // Opening a message does this, and it ends up read in Trash anyway.
+        let read = flag(json!({ "seen": true }));
+        let unread = flag(json!({ "seen": false }));
+
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let folders = json_body(send(&state, "GET", &folders_url, None));
+        assert_eq!(moved.status_code, 409);
+        assert_eq!((starred, read, unread), (409, 204, 409));
+        assert_eq!(folders[0]["total"], 1, "it is still there");
+        assert_eq!(folders[0]["unread"], 0);
     }
 
     /// Adds a folder named "News" to `account` and returns its id.

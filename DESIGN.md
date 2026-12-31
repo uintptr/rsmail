@@ -65,7 +65,8 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
 - **Worker**, one per account (`jobs.rs`). It runs the account's durable `jobs` rows one at
   a time: connection checks, sync passes, flags, move (`UID MOVE` if the server has
   MOVE, otherwise COPY, STORE `\Deleted`, `UID EXPUNGE`), delete, filing what the mail
-  rules matched (`File`, below), downloads of
+  rules matched (`File`, below), creating, renaming and deleting folders (`CreateFolder`,
+  `RenameFolder`, `DeleteFolder`, below), downloads of
   attachments and inline images (`FetchParts`), a message's whole header block
   (`FetchHeaders`), re-reading old messages (`Refresh`), unsubscribing from a list
   (`Unsubscribe`, below), sending (`Send`), copying drafts to the Drafts folder (`SaveDraft`,
@@ -194,7 +195,10 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
   logged and the sync still counts as done.
 - Folder roles come from SPECIAL-USE attributes; servers without them get roles from
   common names ("Sent", "Spam", ...) at the top level or under INBOX. Folder names are
-  decoded from modified UTF-7 for display.
+  decoded from modified UTF-7 for display. Special folders come first, each with the
+  folders inside it nested under it (*2025* in Archive), then the others as a tree. INBOX
+  is never shown as a parent: some servers keep every folder under it (`INBOX.Work`). A folder
+  in one that is not shown (`folders.within`) says so in the form that moves it.
 - Local changes are optimistic. SQLite is updated and a live event is sent at once, then
   the job runs.
 - Writes. rsmail keeps every folder it opens read-only (EXAMINE), because the STATUS
@@ -235,6 +239,58 @@ Each account uses at most 2 IMAP connections, which keeps it under provider limi
     (a moved message is put back), the folder's stored STATUS and flag-check time are
     cleared, and a sync is queued: the full flag check that follows puts the local copy
     back in line with the server.
+
+### Creating, renaming and deleting folders
+
+The server decides (`folders.rs`): unlike flags and moves, these changes are not made here
+first. The request is answered `202 Accepted`, the worker's job changes the server, and only
+then the local copy. Each job reads the server's own list of folders before and after, since
+the stored one may be behind.
+
+- **Create** (`CreateFolder`). The name is what the user typed, encoded as modified UTF-7,
+  after its parent's name and the parent's delimiter. A name with the delimiter in it is
+  refused, rather than creating two folders.
+- **The top level** is `INBOX.` on servers that keep every folder under INBOX. Their NAMESPACE
+  answer would say so, but the `imap` crate cannot read it, and a list with nothing at the top
+  level proves nothing: Gmail's own folders are all in `[Gmail]`. So the plain name is asked for
+  first, and the one under INBOX if the server refuses that (`Target`).
+- **Rename** (`RenameFolder`) also moves a folder into another, or to the top level: to IMAP
+  both are a new name. The folders inside it come along. Their rows keep their ids, so the
+  messages are not downloaded again, and the rules that file mail in them follow. A server may
+  spell the name in its own way: then the folder is the one its list did not have before.
+- **Delete** (`DeleteFolder`). An IMAP DELETE destroys the messages in the folder, so they
+  are first moved to Trash, with any that arrive meanwhile, and marked read there once the
+  folder is gone. If a move or the DELETE is refused, they are moved back, still unread; when
+  that cannot be done the user is told that some may be in Trash. Without a Trash, only an
+  empty folder can be deleted. The same goes for a server with neither MOVE nor UIDPLUS: it
+  keeps a copy of what is moved out, so messages moved back would be there twice. Where folders
+  are labels (Gmail, by its `X-GM-EXT-1` capability) the messages stay in All Mail and nothing
+  is moved. A folder with others inside it is refused: they go first, one by one.
+- **Messages of a folder being deleted** can be neither moved nor starred until it is gone, since
+  that would run after they went to Trash. Wherever they end up, the next sync links them by
+  Message-ID. One pass links at most 2,000, so the purge that follows waits until no sync is
+  queued: a big folder is not downloaded again.
+- **Special folders** (INBOX, Sent, Trash, ...) can be neither renamed nor deleted, nor can a
+  folder be renamed that holds one. Where the server does not mark the special folder, its role
+  goes to the folder with the best name for it (*Trash* before *Bin*), so a name as good as that
+  of the folder that has the role is refused.
+- Created and renamed folders are subscribed, and the old names unsubscribed, as other apps
+  may list only subscribed folders.
+- **Interruptions.** Working out what to ask for, and that it can be, is a step of its own. The
+  change itself can then be run again: what it finds done was its own doing. Renames and
+  deletions stay in the queue while they run, as moves do, with what that first step found: the
+  new name, or how many messages the folder held and the last UID in Trash before them. A job
+  that stays keeps its place, so after a restart it runs before a sync that would take the
+  renamed folder for a new one.
+- **A lost server.** When the connection is lost on the way, the server may have made the change
+  before that, so it is tried again (up to five times) as long as the server answers otherwise.
+  When it does not, a rename or deletion waits for the next sync, which finishes it first; the
+  user is told so. Other changes to folders wait for it too.
+- **Ids.** A folder never gets the id of a deleted one (`folder_ids`), so a queued job or a tab
+  that still shows the old folder cannot act on a new one.
+- The outcome is a `folder_result` event, with the name the tab gave its request. A refusal
+  that rsmail words itself (`Refusal`: a name already taken, say) is not logged as a failure,
+  nor shown on the account.
 
 ### Mail rules
 
@@ -287,7 +343,9 @@ notifications   (account_id, push, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_de
                  ntfy_open)                  -- no row: pushes are off
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
-                 server_status, flags_checked_at)
+                 server_status, flags_checked_at,
+                 within)           -- the folder it is in, if not shown there
+folder_ids      (last)             -- the highest folder id ever given
 messages        (id, account_id, message_id, date, subject, from_name, from_addr,
                  to_addrs, cc_addrs, reply_to, refs, snippet, text_body,
                  html_body (cleaned), has_attachments, size,
@@ -531,6 +589,18 @@ Fonts and are chosen in the UI milestone.
   those only, as *Delete* does, never `1:*`, so mail that reaches the folder meanwhile
   stays. The message rows go once the server has deleted them; a refusal puts the
   messages back and checks the folder again.
+- **Folders.** A *+* in the folder pane's header opens the form for a new one: its name,
+  and the folder it goes in (the top level, an ordinary folder or Archive). An ordinary
+  folder's menu offers *New subfolder*, *Rename or move* and *Delete folder*. Its button,
+  three dots, takes the unread count's place while the pointer is over the row; on a touch
+  screen it always shows, and the menu is a sheet from the bottom. *Delete folder* is
+  disabled while the folder has others inside it, with the reason in its tooltip, or under
+  it on a phone. Its confirmation says what becomes of the messages, and which rules will pause.
+  (`POST /api/accounts/{id}/folders`, `PUT` and `DELETE /api/folders/{id}`.) The form for a
+  name stays open, its button busy, until the live `folder_result` arrives, so a refusal
+  shows next to the name that caused it. If the live connection drops first, the form says
+  so instead of waiting for an answer that may be lost. The open message's *Move to...* and the
+  rule form's list follow the folders as they change.
 - **List density.** The list is compact by default: the sender and date on one line, the
   subject and the row's icons on the next, with little padding, so nearly twice as many
   rows fit as with previews. *Show previews*, a toggle in the list's header between the
@@ -584,7 +654,8 @@ Fonts and are chosen in the UI milestone.
 - **Rules** (see *Mail rules* above). The funnel opens a form filled in from the open
   message: *From contains* its sender's address. Choosing another part of the message
   swaps in that part's text, unless the user wrote one. If the message was filed
-  somewhere already, that folder is chosen. *Also move the 3 matching messages in the
+  somewhere already, that folder is chosen; *New folder...*, the last of the choices,
+  creates one without leaving the form. *Also move the 3 matching messages in the
   inbox* (ticked for a new rule) applies the rule to what is there; the number comes from
   `POST /api/accounts/{id}/rules/matches` as the form changes. The account menu's *Rules*
   lists an account's rules in their order, with arrows, a switch, *Edit* and *Delete*. On
@@ -696,7 +767,8 @@ Fonts and are chosen in the UI milestone.
   `parts_ready` (parts of a message were downloaded, or the reason they could not be),
   `headers_ready` (a message's whole header block was downloaded, or why not),
   `message_changed` (a message was read again; the reader reloads it) and `send_result`
-  (a draft was sent, or the reason it was not), `indexing` (how many of the user's
+  (a draft was sent, or the reason it was not), `folder_result` (a folder was created,
+  renamed or deleted, or the reason it was not), `indexing` (how many of the user's
   messages wait for the search index, every 2 s while a backlog lasts, then 0) and
   `reading_attachments` (an account's attachments left to read, before each batch, then
   0) and `quota_changed` (an account's quota after a sync, when it changed; `null` when
@@ -850,8 +922,9 @@ starts.
    `--logout-url`).
 7. **Search (built, in testing).** The tantivy index, its indexer thread, the search box,
    and the text inside attachments, read in the background within a daily allowance.
-8. **Mail rules (built, in testing).** Filing new mail in folders as it arrives. rsmail
-   cannot create folders yet: a rule's folder has to exist.
+8. **Mail rules (built, in testing).** Filing new mail in folders as it arrives.
+9. **Folders (built, in testing).** Creating, renaming, moving and deleting them. Not tried
+   on a Gmail account yet.
 
 ## Risks
 

@@ -359,6 +359,34 @@ pub fn update(
     get(conn, user, id)
 }
 
+/// Has the rules that file mail in a folder follow it to its new name. Run it once the
+/// folder is stored under that name.
+///
+/// # Arguments
+///
+/// * `conn` - Connection or transaction to write with
+/// * `account` - The folder's account
+/// * `from` - The folder's old name, as the server spelled it
+/// * `to` - Its new name, spelled the same way
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn follow_folder(
+    conn: &Connection,
+    account: AccountId,
+    from: &str,
+    to: &str,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE rules SET folder = ?3, folder_label = coalesce((SELECT display_name \
+         FROM folders WHERE account_id = ?1 AND name = ?3), folder_label) \
+         WHERE account_id = ?1 AND folder = ?2",
+    )?
+    .execute(params![account, from, to])?;
+    Ok(())
+}
+
 /// Switches one of `user`'s rules on or off.
 ///
 /// # Errors

@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::db::{AccountId, FolderId, MessageId, Pool};
 use crate::display;
+use crate::folders;
 use crate::mail::MailError;
 use crate::mailbox::{self, FolderPlan, FolderState, NewAttachment, NewMessage, SyncFolder};
 use crate::mime::{self, Envelope};
@@ -103,14 +104,16 @@ fn sync_rank(role: Option<Role>) -> u8 {
 
 /// Works out display names, nesting and order of the server's folders.
 ///
-/// Special folders are listed first, unindented. The others follow as a tree, sorted by
-/// name. A special folder is not shown as a parent: on servers that keep every folder
-/// under INBOX ("INBOX.Work"), "Work" is shown at the top level.
+/// Special folders are listed first, unindented, each with the folders inside it ("2025"
+/// in Archive). The others follow as a tree, sorted by name. The inbox is not shown as a
+/// parent: on servers that keep every folder under it ("INBOX.Work"), "Work" is shown at
+/// the top level.
 fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
     let roles: HashMap<&str, Option<Role>> = remote
         .iter()
         .map(|folder| (folder.name.as_str(), folder.role))
         .collect();
+    let inbox_is_root = folders::root(remote).is_some();
     let mut planned: Vec<(u8, Vec<String>, FolderPlan)> = remote
         .iter()
         .map(|folder| {
@@ -125,23 +128,43 @@ fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
                 .iter()
                 .map(|segment| mime::decode_folder_name(segment))
                 .collect();
-            let (depth, key) = if folder.role.is_some() {
-                (0, decoded.clone())
-            } else {
-                // Levels up to and including the innermost special ancestor are dropped.
-                let skip = (1..segments.len())
-                    .filter(|length| ancestor(*length).flatten().is_some())
-                    .max()
-                    .unwrap_or(0);
-                let depth = (1..segments.len())
+            // The innermost special ancestor: how many segments name it, and its role.
+            let special = (1..segments.len())
+                .rev()
+                .find_map(|length| Some((length, ancestor(length)??)));
+            // How many listed folders it is shown in below the first `length` segments.
+            let ordinary = |length: usize| {
+                (length.saturating_add(1)..segments.len())
                     .filter_map(ancestor)
-                    .filter(Option::is_none)
-                    .count();
-                (depth, decoded.iter().skip(skip).cloned().collect())
+                    .count()
+            };
+            let (rank, depth, key) = match (folder.role, special) {
+                (Some(role), _) => (display_rank(Some(role)), 0, decoded.clone()),
+                (None, None) => (display_rank(None), ordinary(0), decoded.clone()),
+                (None, Some((length, Role::Inbox))) => (
+                    display_rank(None),
+                    ordinary(length),
+                    decoded.iter().skip(length).cloned().collect(),
+                ),
+                // The whole name as the key puts it right after that folder.
+                (None, Some((length, role))) => (
+                    display_rank(Some(role)),
+                    ordinary(length).saturating_add(1),
+                    decoded.clone(),
+                ),
             };
             let display_name = match folder.role {
                 Some(Role::Inbox) => "Inbox".to_owned(),
                 _ => decoded.last().cloned().unwrap_or_default(),
+            };
+            // The folder it is in, if the sidebar does not show it there.
+            let outer = segments.len().saturating_sub(1);
+            let within = match ancestor(outer) {
+                _ if outer == 0 => None,
+                // Unless that is where this server has its top level.
+                Some(Some(Role::Inbox)) => (!inbox_is_root).then(|| "Inbox".to_owned()),
+                Some(_) => None,
+                None => decoded.iter().take(outer).next_back().cloned(),
             };
             let sort_key = key.iter().map(|segment| segment.to_lowercase()).collect();
             let plan = FolderPlan {
@@ -150,8 +173,9 @@ fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
                 depth: u32::try_from(depth).unwrap_or(u32::MAX),
                 position: 0,
                 role: folder.role,
+                within,
             };
-            (display_rank(folder.role), sort_key, plan)
+            (rank, sort_key, plan)
         })
         .collect();
     planned.sort_by(|(rank_a, key_a, _), (rank_b, key_b, _)| (rank_a, key_a).cmp(&(rank_b, key_b)));
@@ -159,6 +183,32 @@ fn plan_folders(remote: &[RemoteFolder]) -> Vec<FolderPlan> {
         .zip(planned)
         .map(|(position, (_, _, plan))| FolderPlan { position, ..plan })
         .collect()
+}
+
+/// Stores the server's folder list: adds new folders, updates names and order, and forgets
+/// folders that are gone, with their messages. Run it in a transaction.
+///
+/// # Arguments
+///
+/// * `conn` - Connection or transaction to write with
+/// * `account` - The account
+/// * `listed` - Every folder on the server
+///
+/// # Returns
+///
+/// The stored folders, in the order to sync them in.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn store_folders(
+    conn: &Connection,
+    account: AccountId,
+    listed: &[RemoteFolder],
+) -> rusqlite::Result<Vec<SyncFolder>> {
+    let mut plans = plan_folders(listed);
+    plans.sort_by_key(|plan| (sync_rank(plan.role), plan.position));
+    mailbox::reconcile_folders(conn, account, &plans)
 }
 
 /// Downloaded body parts: for each UID, the sections and their encoded content.
@@ -732,12 +782,11 @@ fn sync_account_at<F>(
 where
     F: FnMut(SyncEvent),
 {
-    let mut plans = plan_folders(&store.folders()?);
-    plans.sort_by_key(|plan| (sync_rank(plan.role), plan.position));
+    let listed = store.folders()?;
     let folders = {
         let mut conn = pool.get()?;
         let tx = conn.transaction()?;
-        let folders = mailbox::reconcile_folders(&tx, account, &plans)?;
+        let folders = store_folders(&tx, account, &listed)?;
         tx.commit()?;
         folders
     };
@@ -1296,6 +1345,7 @@ mod tests {
             name: name.to_owned(),
             delimiter: Some(".".to_owned()),
             role,
+            ..RemoteFolder::default()
         };
         let remote = [
             folder("INBOX.Zeta", None),
@@ -1304,6 +1354,8 @@ mod tests {
             folder("INBOX.Alpha.Child", None),
             folder("INBOX.Alpha", None),
             folder("INBOX.Sent", Some(Role::Sent)),
+            folder("INBOX.Sent.2025.May", None),
+            folder("INBOX.Sent.2025", None),
             folder("Entw&APw-rfe", None),
         ];
 
@@ -1318,12 +1370,48 @@ mod tests {
             vec![
                 ("Inbox", 0, 0),
                 ("Sent", 0, 1),
-                ("Trash", 0, 2),
-                ("Alpha", 0, 3),
-                ("Child", 1, 4),
-                ("Entwürfe", 0, 5),
-                ("Zeta", 0, 6),
+                ("2025", 1, 2),
+                ("May", 2, 3),
+                ("Trash", 0, 4),
+                ("Alpha", 0, 5),
+                ("Child", 1, 6),
+                ("Entwürfe", 0, 7),
+                ("Zeta", 0, 8),
             ]
+        );
+    }
+
+    #[test]
+    fn a_folder_says_what_it_is_in_when_the_sidebar_does_not_show_it() {
+        let within = |delimiter: &str, names: &[&str]| -> Vec<Option<String>> {
+            let remote: Vec<RemoteFolder> = names
+                .iter()
+                .map(|name| RemoteFolder {
+                    name: (*name).to_owned(),
+                    delimiter: Some(delimiter.to_owned()),
+                    role: (*name == "INBOX").then_some(Role::Inbox),
+                    ..RemoteFolder::default()
+                })
+                .collect();
+            let mut plans = plan_folders(&remote);
+            // In the order given, not the sidebar's.
+            plans.sort_by_key(|plan| names.iter().position(|name| *name == plan.name));
+            plans.into_iter().map(|plan| plan.within).collect()
+        };
+        let text = |name: &str| Some(name.to_owned());
+
+        // "Old" is not listed, and the inbox is never shown as a parent.
+        assert_eq!(
+            within(
+                "/",
+                &["INBOX", "Old/Work", "Old/Work/A", "INBOX/Lists", "Home"]
+            ),
+            [None, text("Old"), None, text("Inbox"), None]
+        );
+        // Here the inbox is where the top level is.
+        assert_eq!(
+            within(".", &["INBOX", "INBOX.Work", "INBOX.Old.Work"]),
+            [None, None, text("Old")]
         );
     }
 }
