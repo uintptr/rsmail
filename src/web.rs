@@ -56,7 +56,7 @@ const ORIGIN_PLACEHOLDER: &str = "{{PUBLIC_ORIGIN}}";
 const VERSION_PLACEHOLDER: &str = "{{VERSION}}";
 /// rsmail's version: Cargo.toml's, which also names the release and its image.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Where the page links to rsmail's source, in its status bar.
+/// Where the page links to rsmail's source and release notes, in its status bar.
 const REPOSITORY_PLACEHOLDER: &str = "{{REPOSITORY}}";
 /// rsmail's source repository: Cargo.toml's `repository`.
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -1843,6 +1843,8 @@ mod tests {
         assert!(html.contains(&format!(">rsmail {VERSION}<")));
         assert!(!html.contains(REPOSITORY_PLACEHOLDER));
         assert!(html.contains(r#"href="https://github.com/uintptr/rsmail""#));
+        let notes = format!("https://github.com/uintptr/rsmail/releases/tag/v{VERSION}");
+        assert!(html.contains(&format!("href=\"{notes}\"")));
         assert_eq!(revalidated.status_code, 304);
     }
 

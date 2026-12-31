@@ -154,4 +154,5 @@ page is plain JavaScript with [Pico CSS](https://picocss.com), with no build ste
 static files are compiled into the binary. [DESIGN.md](DESIGN.md) has the architecture,
 the sync rules and the decisions behind them, and [CLAUDE_RUST.md](CLAUDE_RUST.md) the
 code rules. CI checks `cargo fmt`, `cargo clippy -D warnings` and the tests on every
-push, and a change to the version in `Cargo.toml` publishes a new image.
+push, and a change to the version in `Cargo.toml` publishes a new image and its release
+notes.

@@ -1,6 +1,7 @@
 # Checks every push and pull request. A push to main whose Cargo.toml version has no
 # v<version> tag yet is a release: the image is published to ghcr.io/<owner>/rsmail for
-# linux/arm64 (linux/amd64 is off for now: see the image job), and the tag is created.
+# linux/arm64 (linux/amd64 is off for now: see the image job), the tag is created, and a
+# GitHub release gives the notes.
 name: CI
 
 on:
@@ -119,13 +120,16 @@ jobs:
     needs: [version, image]
     runs-on: ubuntu-latest
     permissions:
-      # To create the v<version> tag.
+      # To create the v<version> tag and its GitHub release.
       contents: write
       packages: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The whole history and its tags, for the release notes.
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
@@ -150,8 +154,15 @@ jobs:
             "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$VERSION"
       # Marks the version as released, so later pushes with the same version build
-      # nothing. A tag pushed with this workflow's token starts no new run.
+      # nothing. A tag pushed with this workflow's token starts no new run. Pushing it
+      # again does nothing, so this job can be restarted if the next step fails.
       - name: Tag the release
+        run: git push origin "$GITHUB_SHA:refs/tags/v$VERSION"
+      # The page's status bar links its version to these notes.
+      - name: Publish the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git tag "v$VERSION" "$GITHUB_SHA"
-          git push origin "v$VERSION"
+          python3 .github/release_notes.py "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --verify-tag --title "rsmail $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"

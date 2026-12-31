@@ -398,8 +398,11 @@ body {
   color: var(--rs-bad);
 }
 
+/* The link to this version's release notes. */
 .statusbar-version {
   flex: none;
+  color: inherit;
+  text-decoration: none;
   white-space: nowrap;
 }
 
@@ -411,6 +414,8 @@ body {
   color: inherit;
 }
 
+.statusbar-version:hover,
+.statusbar-version:focus-visible,
 .statusbar-repo:hover,
 .statusbar-repo:focus-visible {
   color: var(--pico-primary-hover);

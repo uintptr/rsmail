@@ -729,9 +729,10 @@ Fonts and are chosen in the UI milestone.
   mail...", "Personal checked at 6:14 PM", or the failure in red. That covers checks from
   the refresh button and those that come on their own. A check that ends at once still
   shows "Checking" for 0.8 s. The bar is always there, one line high, with rsmail's
-  version (Cargo.toml's, put in the page by the server) on the right, followed by the
-  GitHub mark, a link to the source (Cargo.toml's `repository`). Its text changes,
-  nothing moves. Status changes never move the page's content.
+  version (Cargo.toml's, put in the page by the server) on the right, a link to that
+  version's release notes, followed by the GitHub mark, a link to the source (Cargo.toml's
+  `repository`). Its text changes, nothing moves. Status changes never move the page's
+  content.
 - **Quota.** When the mail server reports a storage limit, the bottom of the folder pane
   shows how much of it the active account uses: "6.3 GB of 15 GB" and the percentage
   over a thin bar (1024-based units, like attachment sizes). The bar is grey; from 80% it
@@ -919,7 +920,9 @@ starts.
   the lints, `clippy.toml` exempts tests from those against panicking. The version in `Cargo.toml` decides releases:
   a push to `main` whose version has no `v<version>` tag yet publishes
   `ghcr.io/uintptr/rsmail:<version>`, `:<major>.<minor>` and `:latest`, then creates the
-  tag. Other pushes publish nothing. Images are for linux/arm64 only for now, the
+  tag and a GitHub release. Its notes are the messages of the commits since the release
+  before (`.github/release_notes.py`), so a commit's message is written for them too.
+  Other pushes publish nothing. Images are for linux/arm64 only for now, the
   server's architecture; linux/amd64 is commented out of the workflow's matrix, ready to
   come back. Each architecture builds natively on its own runner (GitHub's arm64 runners
   are free for public repositories; Rust under emulation would take many times longer),
