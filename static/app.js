@@ -4062,6 +4062,23 @@ function filePill(file, pending = false) {
     remove);
 }
 
+// Tab goes through what one fills in: the recipients, the subject, the text. It skips the
+// buttons in between (Cc, Bcc, Write, Preview); Shift+Tab still stops at them.
+function tabForward(event, stops) {
+  if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+  // An input method's Tab: it chooses among the words offered (Japanese, for one).
+  if (event.isComposing) return;
+  const index = stops.indexOf(event.target);
+  if (index < 0) return;
+  // The Cc and Bcc rows are hidden until asked for, and the text while previewing.
+  const next = stops.slice(index + 1).find((stop) => !stop.closest('[hidden]'));
+  if (!next) return;
+  event.preventDefault();
+  next.focus();
+  // As the browser does for a one-line field it tabs to.
+  if (next.matches('input')) next.select();
+}
+
 function buildComposer(draft, fresh) {
   const account = accountOf(draft);
   const from = account?.display_name ? `${account.display_name} <${account.email}>` : (account?.email ?? '');
@@ -4126,8 +4143,9 @@ function buildComposer(draft, fresh) {
   });
 
   const root = element('div', { class: 'composer' }, toolbar, fields, tabs, body, preview, files, fileInput);
+  const inputs = [to.input, cc.input, bcc.input, subject.input, body];
   if (!editing) {
-    for (const input of [to.input, cc.input, bcc.input, subject.input, body]) input.readOnly = true;
+    for (const input of inputs) input.readOnly = true;
   }
   root.addEventListener('input', (event) => {
     if (event.target.matches('.compose-row input, .compose-body')) markDirty();
@@ -4136,6 +4154,8 @@ function buildComposer(draft, fresh) {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       sendDraft();
+    } else if (event.key === 'Tab') {
+      tabForward(event, inputs);
     }
   });
   return {
@@ -4279,13 +4299,18 @@ function closeComposer() {
 
 function focusComposer(current, kind) {
   const { to, body } = current.els;
-  if (kind !== 'reply' && !to.value.trim()) {
+  const toFirst = kind !== 'reply' && !to.value.trim();
+  // One writes above the quote and the signature, also when getting there with Tab later. In
+  // a draft opened again to fill in its recipients, that is after what was written so far.
+  const caret = toFirst && kind === 'edit'
+    ? body.value.search(/\n+(?:-- \n|-{10} Forwarded message |.+ wrote:\n>)|$/)
+    : 0;
+  body.setSelectionRange(caret, caret);
+  if (toFirst) {
     to.focus();
     return;
   }
-  // Replies are written above the quote.
   body.focus();
-  body.setSelectionRange(0, 0);
   body.scrollTop = 0;
 }
 

@@ -163,6 +163,68 @@ const lastCall = (page) => {
 };
 const submitted = { preventDefault() {} };
 
+test('Tab goes from the recipients to the subject to the text of a message', () => {
+  const page = load();
+  const field = (name, tag = 'input') => ({
+    name,
+    hidden: false,
+    selected: false,
+    closest() { return this.hidden ? this : null; },
+    matches: (selector) => selector === tag,
+    focus() { page.focused = name; },
+    select() { this.selected = true; },
+  });
+  const [to, cc, bcc, subject, body] = [
+    field('to'), field('cc'), field('bcc'), field('subject'), field('body', 'textarea'),
+  ];
+  const press = (target, keys = {}) => {
+    page.focused = null;
+    page.app.tabForward({ target, preventDefault() {}, ...keys }, [to, cc, bcc, subject, body]);
+    return page.focused;
+  };
+
+  cc.hidden = true;
+  bcc.hidden = true;
+  const plain = [press(to), press(subject), press(body), press({}), press(subject, { shiftKey: true })];
+  const composing = press(subject, { isComposing: true });
+  cc.hidden = false;
+  const withCc = [press(to), press(cc)];
+  body.hidden = true;
+  const previewing = press(subject);
+
+  assert.deepEqual(plain, ['subject', 'body', null, null, null]);
+  assert.equal(composing, null, 'the Tab is for the input method');
+  assert.deepEqual(withCc, ['cc', 'subject']);
+  assert.equal(previewing, null, 'the browser goes on to the tabs');
+  assert.equal(subject.selected, true);
+});
+
+test('the caret waits where one writes in the text of a message', () => {
+  const page = load();
+  const open = (kind, to, text) => {
+    const seen = {};
+    const body = {
+      value: text,
+      setSelectionRange(start) { seen.caret = start; },
+      focus() { seen.focused = 'body'; },
+    };
+    page.app.focusComposer({ els: { to: { value: to, focus() { seen.focused = 'to'; } }, body } }, kind);
+    return [seen.focused, seen.caret];
+  };
+  const forwarded = '\n\n---------- Forwarded message ---------\nFrom: Ann';
+
+  assert.deepEqual(open('new', '', '\n\n-- \nJoe'), ['to', 0]);
+  assert.deepEqual(open('forward', '', forwarded), ['to', 0]);
+  assert.deepEqual(open('reply', '', '\n\n> Hi'), ['body', 0]);
+  assert.deepEqual(open('edit', 'ann@example.com', 'Hi Ann'), ['body', 0]);
+  // Opened again without recipients: after what was written.
+  assert.deepEqual(open('edit', '', 'Hi\n\nall'), ['to', 7]);
+  assert.deepEqual(open('edit', '', 'Hi\n\nall\n\n-- \nJoe'), ['to', 7]);
+  assert.deepEqual(open('edit', '', `See below${forwarded}`), ['to', 9]);
+  assert.deepEqual(open('edit', '', 'Thanks\n\nOn Monday, Ann wrote:\n> Hi\n> all'), ['to', 6]);
+  assert.deepEqual(open('edit', '', '\n\n-- \nJoe'), ['to', 0]);
+});
+
 test('a late answer to a test push leaves the dialog of another account alone', async () => {
   const page = load();
   await openDialog(page, WORK, settings('work'));

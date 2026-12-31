@@ -760,6 +760,10 @@ Fonts and are chosen in the UI milestone.
   if saving failed, and a click tries again) and *Close*. Below: From, To (with *Cc* and
   *Bcc* toggles), Subject, *Write* and *Preview* tabs, the Markdown textarea with
   `spellcheck="true"`, and the attached files as pills.
+  - Tab goes from To to Subject to the text, by way of Cc and Bcc once they are shown, and
+    skips the buttons in between. Shift+Tab stops at those too, so the keyboard reaches
+    everything. The caret starts above the signature, and after what was written so far in a
+    draft opened again without recipients.
   - Drafts live on the server (`POST /api/drafts`, `GET`/`PUT`/`DELETE
     /api/drafts/{id}`). Typing saves 1.5 s after it pauses. The account's worker copies
     a draft to its Drafts folder at most once a minute and when the composer closes
