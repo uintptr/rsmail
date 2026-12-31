@@ -17,6 +17,7 @@ use crate::folders;
 use crate::mail::MailError;
 use crate::mailbox::{self, FolderPlan, FolderState, NewAttachment, NewMessage, SyncFolder};
 use crate::mime::{self, Envelope};
+use crate::pushes::ReadBy;
 use crate::remote::{Flags, FolderStatus, MailStore, Part, RemoteFolder, Role, Section, Summary};
 use crate::rules::{self, Filed, Incoming};
 
@@ -42,7 +43,7 @@ pub enum SyncEvent {
     /// The stored messages of a folder changed.
     FolderChanged(FolderId),
     /// Unread messages arrived in the inbox since the previous pass.
-    NewMail(FolderId, Vec<MessageId>),
+    NewMail(FolderId, Vec<MessageId>, ReadBy),
 }
 
 /// Unix time now, in seconds.
@@ -642,7 +643,9 @@ fn store_new(
             .collect();
         news = news.saturating_add(arrived.len());
         if !arrived.is_empty() {
-            on_event(SyncEvent::NewMail(folder.id, arrived));
+            let by_rule = arrived.iter().any(|id| stored.filed.read.contains(id));
+            let read_by = if by_rule { ReadBy::Rule } else { ReadBy::User };
+            on_event(SyncEvent::NewMail(folder.id, arrived, read_by));
         }
     }
     if inbox && !new.is_empty() {
@@ -1205,7 +1208,7 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                SyncEvent::NewMail(_, messages) => Some(messages.len()),
+                SyncEvent::NewMail(_, messages, _) => Some(messages.len()),
                 SyncEvent::FolderChanged(_) => None,
             })
             .collect()

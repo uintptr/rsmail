@@ -131,9 +131,38 @@ browser --HTTPS--> reverse proxy + Authelia --HTTP--> rouille request threads
     id of a deleted account to a later one, which may be another user's.
   - The waiting pushes live in memory (at most 100), so a restart forgets them. A test
     push from the notifications dialog is never retried: its error shows in the dialog.
+  - **Removing pushes.** Unless the account turns it off (`ntfy_clear`), a push goes from
+    the phone once none of its messages is news any more: each was read, archived, moved or
+    deleted, here or in another mail app.
+    - A push goes out with a random ID (ntfy's `sequence_id`), and `pushes` and
+      `push_messages` remember which messages it is about. If they cannot be written, the
+      push goes out without, and stays on the phone.
+    - A message is news while an unread copy of it is in the folder it belongs in: the
+      inbox, or the folder a rule filed it in. This is looked up after a change in rsmail
+      and after every sync pass, not tracked by triggers: a sync drops and links the rows
+      of a message in any order. A folder that is not completely synced (no
+      `server_status`) proves nothing, so its messages stay news until it is. A message
+      that was downloaded anew is found by its Message-ID.
+    - A push with mail that a rule marks read always stays: nothing tells whether the user
+      has seen it. So does one with filed mail that has no Message-ID, since its copy in
+      the new folder cannot be told.
+    - For each push that is over, the notifier sends `DELETE /<topic>/<ID>`, ten at a time
+      with a minute in between: ntfy allows an address 60 requests at once and then 12 a
+      minute, and new mail must get through. A removal counts as a message for the daily
+      limit of a public server.
+    - A removal that fails is tried again like a push, a refused token included, since the
+      user may save a new one. When the tries run out, or after a restart, the next change
+      starts again. If ntfy does not know the request (404 or 405, before 2.16), the push is
+      forgotten.
+    - A waiting push whose mail was read meanwhile does not go out at all.
+    - Pushes are forgotten after 30 days, when ntfy's Android app deletes them by itself.
+      One that went to another server or topic than the account's present one stays.
+    - ntfy's Android app (1.22.2) and web page remove the push. Its iPhone app (1.9) shows a
+      blank line instead, hence the switch.
   - Every push logs one line at info or warn: sent (with the ntfy server, never the topic,
-    which is all it takes to read the pushes), off for the account, failed and tried
-    again in N, or dropped. A sync that stores new inbox mail logs how many messages
+    which is all it takes to read the pushes), off for the account, too late since its mail
+    was read, failed and tried again in N, or dropped. Removals are logged the same way,
+    with how many went. A sync that stores new inbox mail logs how many messages
     came, how many are news, and how many were already read on arrival (no push for
     those); after a first sync, that it is not news. No sender or subject is logged.
 
@@ -340,7 +369,12 @@ accounts        (id, user_id, label, email, display_name, signature, sort_order,
                  capabilities, last_error,
                  quota_used, quota_limit)    -- bytes, from QUOTA; NULL without one
 notifications   (account_id, push, ntfy_url, ntfy_topic, ntfy_token_enc, ntfy_detail,
-                 ntfy_open)                  -- no row: pushes are off
+                 ntfy_open, ntfy_clear)      -- no row: pushes are off
+pushes          (id, account_id, ntfy_url, ntfy_topic, made_at)
+                                             -- those that may still show on a phone
+push_messages   (push_id, message_id, header, folder_id)
+                                             -- header: its Message-ID; folder_id: where
+                                             -- it is news while unread, NULL on its way
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
                  server_status, flags_checked_at,
@@ -797,8 +831,9 @@ Fonts and are chosen in the UI milestone.
     about one message whose Message-ID is known opens it in Apple Mail
     (`message://%3C<Message-ID>%3E`, percent-encoded but for letters, digits and
     `-._~@`), which finds it when the account is set up there too; a push about several
-    opens the app. The mail apps open only where installed (Apple Mail on iPhone, iPad
-    and Mac); both were checked on an iPhone.
+    opens the app. A switch (`ntfy_clear`, on by default) removes a push once its mail is
+    read (see *Notifier*). The mail apps open only where installed (Apple Mail on iPhone,
+    iPad and Mac); both were checked on an iPhone.
 - **Attachments.** Clicking one (`POST /api/messages/{id}/attachments/{section}`) answers
   `{"ready": true}` when it is in the cache; otherwise it queues a `FetchParts` job
   (`202 Accepted`) and its paperclip turns into a spinner until `parts_ready` arrives.

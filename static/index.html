@@ -309,6 +309,11 @@
             </select>
             <small>The mail apps open where they are installed. Apple Mail finds the message when its account is set up there too, and a push about several messages opens the app.</small>
           </label>
+          <label>
+            <input type="checkbox" role="switch" name="ntfy_clear">
+            Remove a push once its mail is read
+          </label>
+          <small>Also once it is archived, moved or deleted. For ntfy on Android (app 1.22.2, server 2.16 or newer). The iPhone app cannot remove a push and shows a blank line instead: turn this off if you use it.</small>
         </fieldset>
         <p class="notify-status" id="notify-status" role="status"></p>
       </form>

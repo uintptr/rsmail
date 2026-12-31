@@ -58,8 +58,8 @@ choice! {
 }
 
 /// An account's notification settings as the browser sees them. The ntfy token itself is
-/// never sent back. The default is that of an account that never had any: no pushes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// never sent back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotificationsView {
     /// Whether new mail is pushed. The rest is kept while it is off.
     pub push: bool,
@@ -73,6 +73,24 @@ pub struct NotificationsView {
     pub ntfy_detail: Detail,
     /// What tapping a push opens.
     pub ntfy_open: TapOpens,
+    /// Whether a push is removed from the phone once its messages are read.
+    pub ntfy_clear: bool,
+}
+
+impl Default for NotificationsView {
+    /// Those of an account that never had any: no pushes. Not derived, since that would turn
+    /// `ntfy_clear` off.
+    fn default() -> Self {
+        Self {
+            push: false,
+            ntfy_url: String::new(),
+            ntfy_topic: String::new(),
+            ntfy_has_token: false,
+            ntfy_detail: Detail::default(),
+            ntfy_open: TapOpens::default(),
+            ntfy_clear: true,
+        }
+    }
 }
 
 /// The notifications form as submitted by the browser. A missing field takes its default.
@@ -91,6 +109,9 @@ pub struct NotificationsInput {
     ntfy_detail: Detail,
     #[serde(default)]
     ntfy_open: TapOpens,
+    /// Absent keeps what is stored.
+    #[serde(default)]
+    ntfy_clear: Option<bool>,
 }
 
 /// Where and how to push one account's new mail.
@@ -145,7 +166,7 @@ pub fn get(conn: &Connection, account: AccountId) -> rusqlite::Result<Notificati
     let stored = conn
         .prepare_cached(
             "SELECT push, ntfy_url, ntfy_topic, ntfy_token_enc IS NOT NULL, ntfy_detail, \
-             ntfy_open FROM notifications WHERE account_id = ?1",
+             ntfy_open, ntfy_clear FROM notifications WHERE account_id = ?1",
         )?
         .query_row([account], |row| {
             Ok(NotificationsView {
@@ -155,6 +176,7 @@ pub fn get(conn: &Connection, account: AccountId) -> rusqlite::Result<Notificati
                 ntfy_has_token: row.get(3)?,
                 ntfy_detail: Detail::parse(&row.get::<_, String>(4)?),
                 ntfy_open: TapOpens::parse(&row.get::<_, String>(5)?),
+                ntfy_clear: row.get(6)?,
             })
         })
         .optional()?;
@@ -226,10 +248,11 @@ pub fn save(
     }
     conn.prepare_cached(
         "INSERT INTO notifications (account_id, push, ntfy_url, ntfy_topic, ntfy_detail, \
-         ntfy_open) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ntfy_open, ntfy_clear) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT (account_id) DO UPDATE SET push = excluded.push, \
          ntfy_url = excluded.ntfy_url, ntfy_topic = excluded.ntfy_topic, \
-         ntfy_detail = excluded.ntfy_detail, ntfy_open = excluded.ntfy_open",
+         ntfy_detail = excluded.ntfy_detail, ntfy_open = excluded.ntfy_open, \
+         ntfy_clear = excluded.ntfy_clear",
     )?
     .execute(params![
         account,
@@ -238,6 +261,7 @@ pub fn save(
         topic,
         input.ntfy_detail.as_str(),
         input.ntfy_open.as_str(),
+        input.ntfy_clear.unwrap_or(stored.ntfy_clear),
     ])?;
     if let Some(token) = token {
         let sealed = if token.is_empty() {
@@ -261,9 +285,9 @@ pub fn save(
 pub fn inherit(conn: &Connection, user: UserId, account: AccountId) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO notifications (account_id, push, ntfy_url, ntfy_topic, ntfy_token_enc, \
-         ntfy_detail, ntfy_open) \
+         ntfy_detail, ntfy_open, ntfy_clear) \
          SELECT ?2, n.push, n.ntfy_url, n.ntfy_topic, n.ntfy_token_enc, n.ntfy_detail, \
-         n.ntfy_open FROM notifications n JOIN accounts a ON a.id = n.account_id \
+         n.ntfy_open, n.ntfy_clear FROM notifications n JOIN accounts a ON a.id = n.account_id \
          WHERE a.user_id = ?1 AND a.id != ?2 ORDER BY a.id DESC LIMIT 1",
     )?
     .execute(params![user, account])?;
@@ -426,6 +450,10 @@ mod tests {
 
         assert_eq!(before, NotificationsView::default());
         assert!(!before.push);
+        assert!(
+            before.ntfy_clear && saved.ntfy_clear,
+            "on unless turned off"
+        );
         assert_eq!(saved.ntfy_url, "https://ntfy.example.com");
         assert_eq!(saved.ntfy_open, TapOpens::Rsmail);
         assert!(saved.ntfy_has_token && kept.ntfy_has_token);
@@ -436,6 +464,29 @@ mod tests {
         );
         assert_eq!((found.detail, found.open), (Detail::Count, TapOpens::Mail));
         assert_eq!(token_of(&conn, joe, work).as_deref(), Some("tk_secret"));
+    }
+
+    #[test]
+    fn removing_read_pushes_stays_off_once_turned_off() {
+        let conn = test_connection();
+        let joe = user(&conn, "joe");
+        let work = account(&conn, joe, "work@example.com");
+        let mut form =
+            json!({"push": true, "ntfy_url": "https://ntfy.example.com", "ntfy_topic": "mail"});
+
+        form["ntfy_clear"] = json!(false);
+        let off = store(&conn, joe, work, form.clone()).expect("saved");
+        form.as_object_mut().expect("object").remove("ntfy_clear");
+        let kept = store(&conn, joe, work, form.clone()).expect("saved by an older page");
+        let home = account(&conn, joe, "home@example.com");
+        let copied = get(&conn, home).expect("read");
+        form["ntfy_clear"] = json!(true);
+        let on = store(&conn, joe, work, form).expect("saved");
+
+        assert_eq!(
+            [off, kept, copied, on].map(|view| view.ntfy_clear),
+            [false, false, false, true]
+        );
     }
 
     #[test]

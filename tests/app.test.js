@@ -70,7 +70,8 @@ function fakeDom() {
     'desktopAllow', 'desktopToggleLabel', 'desktopToggle',
   ];
   const fields = [
-    'push', 'ntfy_url', 'ntfy_topic', 'ntfy_token', 'ntfy_detail', 'ntfy_open', 'forget_token',
+    'push', 'ntfy_url', 'ntfy_topic', 'ntfy_token', 'ntfy_detail', 'ntfy_open', 'ntfy_clear',
+    'forget_token',
   ];
   const make = (list) => Object.fromEntries(list.map((name) => [name, new FakeElement()]));
   return {
@@ -142,6 +143,7 @@ function settings(topic, others = {}) {
     ntfy_has_token: false,
     ntfy_detail: 'full',
     ntfy_open: 'rsmail',
+    ntfy_clear: true,
     ...others,
   };
 }
@@ -185,6 +187,21 @@ test('a late answer to a test push leaves the dialog of another account alone', 
   assert.equal(lastCall(page), 'PUT /api/accounts/2/notifications');
   const { body } = page.calls.at(-1);
   assert.deepEqual([body.ntfy_topic, body.ntfy_detail], ['home', 'count']);
+});
+
+test('the switch that removes read pushes shows and saves what each account has', async () => {
+  const page = load();
+  const { ntfy_clear: clear } = page.dom.notifyForm.elements;
+  await openDialog(page, WORK, settings('work', { ntfy_clear: false }));
+  const work = clear.checked;
+  await openDialog(page, HOME, settings('home'));
+  const home = clear.checked;
+
+  clear.checked = false;
+  page.app.submitNotifications(submitted);
+
+  assert.deepEqual([work, home], [false, true]);
+  assert.equal(page.calls.at(-1).body.ntfy_clear, false);
 });
 
 test('a late answer to Save does not close the dialog of another account', async () => {

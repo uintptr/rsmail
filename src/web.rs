@@ -705,7 +705,7 @@ fn message_html(
         .with_unique_header("Cache-Control", "private, no-cache"))
 }
 
-/// Tells the user's tabs that `folders` of `account` changed.
+/// Tells the user's tabs, and the notifier, that `folders` of `account` changed.
 fn announce_changes(state: &AppState, user: UserId, account: AccountId, folders: &[FolderId]) {
     for folder in folders {
         state.services.events.publish(
@@ -716,6 +716,8 @@ fn announce_changes(state: &AppState, user: UserId, account: AccountId, folders:
             },
         );
     }
+    let notifier = &state.services.notifier;
+    notifier.send(Notice::MailChanged { user, account });
 }
 
 /// The flags to change; an absent one is left alone.
@@ -1741,7 +1743,7 @@ mod tests {
 
     use super::*;
     use crate::config::test_config;
-    use crate::jobs::tests::services;
+    use crate::jobs::tests::{services, test_services};
     use crate::remote::Role;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore};
     use crate::sync::{self, EarlyMail};
@@ -2146,6 +2148,46 @@ mod tests {
         assert_eq!(missing.status_code, 404);
         let event = tab.try_recv().expect("other tabs told");
         assert!(event.contains("mailbox_changed"), "{event}");
+    }
+
+    #[test]
+    fn reading_or_moving_mail_here_tells_the_notifier() {
+        let test = test_services();
+        let workers = Workers::idle(Arc::clone(&test.services));
+        let state = AppState::new(test_config(), Arc::clone(&test.services), workers);
+        let account = synced_account(&state);
+        let id = only_message(&state);
+        let inbox: i64 = state
+            .services
+            .pool
+            .get()
+            .expect("connection")
+            .query_row("SELECT id FROM folders WHERE role = 'inbox'", [], |row| {
+                row.get(0)
+            })
+            .expect("inbox");
+        let told = |method, url: &str, body| {
+            test.notices.try_iter().for_each(drop);
+            assert_eq!(send(&state, method, url, Some(body)).status_code, 204);
+            test.notices.try_iter().collect::<Vec<Notice>>()
+        };
+
+        let read = told(
+            "PUT",
+            &format!("/api/messages/{id}/flags"),
+            json!({"seen": true}),
+        );
+        let deleted = told(
+            "POST",
+            &format!("/api/messages/{id}/delete"),
+            json!({"from": inbox}),
+        );
+
+        let changed = Notice::MailChanged {
+            user: UserId::from(1),
+            account,
+        };
+        assert_eq!([read, deleted], [vec![changed.clone()], vec![changed]]);
     }
 
     #[test]

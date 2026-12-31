@@ -417,6 +417,35 @@ END;
 -- the server does not list, or the inbox. Filled in by the next sync.
 ALTER TABLE folders ADD COLUMN within TEXT;
 ",
+    r"
+-- Whether a push is removed from the phone once its messages are read.
+ALTER TABLE notifications ADD COLUMN ntfy_clear INTEGER NOT NULL DEFAULT 1;
+-- The pushes about new mail that may still show on a phone.
+CREATE TABLE pushes (
+    -- What ntfy calls it (its sequence ID): random, since others may use the topic too.
+    id         TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    -- Where it went.
+    ntfy_url   TEXT NOT NULL,
+    ntfy_topic TEXT NOT NULL,
+    -- Unix seconds.
+    made_at    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX pushes_by_account ON pushes (account_id);
+-- The messages each push is about.
+CREATE TABLE push_messages (
+    push_id    TEXT NOT NULL REFERENCES pushes (id) ON DELETE CASCADE,
+    -- NULL once that row is gone. `header`, its Message-ID, then finds the message again if
+    -- it was downloaded anew, after a move or because the server renumbered the folder.
+    message_id INTEGER REFERENCES messages (id) ON DELETE SET NULL,
+    header     TEXT,
+    -- Where it is news as long as it is unread: the inbox, or where a rule filed it. NULL
+    -- while it is on its way there.
+    folder_id  INTEGER REFERENCES folders (id) ON DELETE SET NULL,
+    UNIQUE (push_id, message_id)
+) STRICT;
+CREATE INDEX push_messages_by_message ON push_messages (message_id);
+",
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an
@@ -630,7 +659,7 @@ mod tests {
         let copied: Vec<String> = conn
             .prepare(
                 "SELECT concat_ws(' ', account_id, push, ntfy_url, ntfy_topic,
-                     hex(ntfy_token_enc), ntfy_detail, ntfy_open)
+                     hex(ntfy_token_enc), ntfy_detail, ntfy_open, ntfy_clear)
                  FROM notifications ORDER BY account_id",
             )
             .expect("query prepares")
@@ -648,9 +677,9 @@ mod tests {
         assert_eq!(
             copied,
             [
-                "10 1 https://ntfy.example.com joe 01 count mail",
-                "11 1 https://ntfy.example.com joe 01 count mail",
-                "12 0    count rsmail",
+                "10 1 https://ntfy.example.com joe 01 count mail 1",
+                "11 1 https://ntfy.example.com joe 01 count mail 1",
+                "12 0    count rsmail 1",
             ]
         );
         assert_eq!(layout, "below");

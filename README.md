@@ -27,7 +27,8 @@ a SQLite database, the attachment cache and an encryption key.
 - **Mail arrives on its own.** The server syncs all accounts all the time, with IMAP IDLE
   where the server supports it. New mail shows up in open tabs at once, and can raise a
   browser notification or a push through [ntfy](https://ntfy.sh) (tapping it opens
-  rsmail, Apple Mail or the Gmail app). Each account has its own notification settings.
+  rsmail, Apple Mail or the Gmail app). On Android, a push goes away once its mail is
+  read. Each account has its own notification settings.
 - **Several accounts per person**, stored on the server with their passwords encrypted,
   and a quick switcher between them. Each signed-in user sees only their own accounts.
 - **Writing in Markdown**, sent as plain text and HTML, with the browser's own spell

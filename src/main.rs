@@ -20,6 +20,7 @@ mod mailbox;
 mod mime;
 mod notifications;
 mod notify;
+mod pushes;
 mod remote;
 mod rules;
 mod search;

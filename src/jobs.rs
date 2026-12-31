@@ -30,6 +30,7 @@ use crate::mail::MailError;
 use crate::mailbox::{self, MessageFlag, Place, Subscription};
 use crate::mime;
 use crate::notify::Notice;
+use crate::pushes::{self, ReadBy};
 use crate::remote::{Change, Flags, MailStore, Section, Summary};
 use crate::rules;
 use crate::services::Services;
@@ -760,12 +761,34 @@ impl<'a> Worker<'a> {
         );
     }
 
+    /// Remembers the push about new messages of the inbox, to remove it once they are read.
+    ///
+    /// # Returns
+    ///
+    /// Its ID; `None` when it stays on the phone.
+    fn remember_push(
+        &self,
+        inbox: FolderId,
+        messages: &[MessageId],
+        read_by: ReadBy,
+    ) -> anyhow::Result<Option<String>> {
+        if read_by == ReadBy::Rule {
+            return Ok(None);
+        }
+        let mut conn = self.services.pool.get()?;
+        let tx = conn.transaction()?;
+        let push = pushes::remember(&tx, self.account, inbox, messages, sync::unix_now())?;
+        tx.commit()?;
+        Ok(push)
+    }
+
     /// Looks up new messages and tells the owner's tabs and phone about them.
     fn announce(
         &self,
         owner: UserId,
         folder: FolderId,
         messages: &[MessageId],
+        read_by: ReadBy,
     ) -> anyhow::Result<()> {
         let (arrivals, label) = {
             let conn = self.services.pool.get()?;
@@ -784,11 +807,20 @@ impl<'a> Worker<'a> {
                 messages: &arrivals,
             },
         );
+        // New mail is announced only once, so the push goes out even if it cannot be
+        // remembered (the database is busy or full): it just stays on the phone then.
+        let push = self
+            .remember_push(folder, messages, read_by)
+            .unwrap_or_else(|error| {
+                tracing::warn!(account = ?self.account, "cannot remember a push: {error:#}");
+                None
+            });
         self.services.notifier.send(Notice::NewMail {
             user: owner,
             account: self.account,
             label,
             arrivals,
+            push,
         });
         Ok(())
     }
@@ -804,14 +836,19 @@ impl<'a> Worker<'a> {
             &mut early,
             |event| match event {
                 SyncEvent::FolderChanged(folder) => self.publish_change(owner, folder),
-                SyncEvent::NewMail(folder, messages) => {
-                    if let Err(error) = self.announce(owner, folder, &messages) {
+                SyncEvent::NewMail(folder, messages, read_by) => {
+                    if let Err(error) = self.announce(owner, folder, &messages, read_by) {
                         tracing::warn!(account = ?self.account, "cannot announce new mail: {error:#}");
                     }
                 }
             },
         );
         self.early = early;
+        // Mail may have been read or moved elsewhere, even if the pass failed halfway.
+        self.services.notifier.send(Notice::MailChanged {
+            user: owner,
+            account: self.account,
+        });
         outcome
     }
 
@@ -1148,7 +1185,13 @@ impl<'a> Worker<'a> {
             let owner = accounts::owner(&*self.services.pool.get()?, self.account)?;
             if let Some(owner) = owner {
                 let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
-                self.announce(owner, folder, &ids)?;
+                // The server may have marked it read before it refused the move.
+                let read_by = if filing.mark_read {
+                    ReadBy::Rule
+                } else {
+                    ReadBy::User
+                };
+                self.announce(owner, folder, &ids, read_by)?;
             }
         }
         filed
@@ -2667,6 +2710,17 @@ pub(crate) mod tests {
         }
     }
 
+    impl TestServices {
+        /// The notices about new mail so far. Every sync also sends one that mail may have
+        /// changed.
+        fn new_mail(&self) -> Vec<Notice> {
+            self.notices
+                .try_iter()
+                .filter(|notice| matches!(notice, Notice::NewMail { .. }))
+                .collect()
+        }
+    }
+
     pub(crate) fn services() -> Arc<Services> {
         test_services().services
     }
@@ -3054,7 +3108,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(announced.len(), 1, "{events:?}");
         assert!(announced[0].contains("Lunch?") && !announced[0].contains("Already read"));
-        let notices: Vec<Notice> = test.notices.try_iter().collect();
+        let notices = test.new_mail();
         let [
             Notice::NewMail {
                 arrivals, label, ..
@@ -3066,6 +3120,145 @@ pub(crate) mod tests {
         assert_eq!(label, "joe@example.com");
         assert_eq!(arrivals.len(), 1);
         assert_eq!(arrivals[0].subject, "Lunch?");
+    }
+
+    fn turn_pushes_on(services: &Services, account: AccountId) {
+        let conn = services.pool.get().expect("connection");
+        conn.execute(
+            "INSERT INTO notifications (account_id, push, ntfy_url, ntfy_topic, ntfy_detail, \
+             ntfy_open) VALUES (?1, 1, 'https://ntfy.example.com', 'mail', 'full', 'rsmail')",
+            [account],
+        )
+        .expect("pushes on");
+    }
+
+    /// The IDs of the pushes about new mail so far.
+    fn push_ids(test: &TestServices) -> Vec<Option<String>> {
+        let id = |notice| match notice {
+            Notice::NewMail { push, .. } => push,
+            _ => None,
+        };
+        test.new_mail().into_iter().map(id).collect()
+    }
+
+    #[test]
+    fn a_push_about_mail_that_a_rule_marks_read_stays_on_the_phone() {
+        let run = |form: &Value, refuse: bool| {
+            let test = test_services();
+            let (_, account, _, _) = digests_arrive(&test, form);
+            turn_pushes_on(&test.services, account);
+            test.server.lock().expect("server lock").refuse_writes = refuse;
+            drain(&test.services, account).expect("drained");
+            push_ids(&test)
+        };
+
+        let unread = run(&json!({ "notify": true }), false);
+        let read = run(&json!({ "notify": true, "mark_read": true }), false);
+        // Announced since it stays in the inbox, where the server has it as read.
+        let refused = run(&json!({ "mark_read": true }), true);
+
+        assert!(matches!(unread.as_slice(), [Some(_)]), "{unread:?}");
+        assert_eq!([read, refused], [[None], [None]]);
+    }
+
+    #[test]
+    fn a_renumbered_inbox_ends_no_push() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = account_with_password(services, "right");
+        turn_pushes_on(services, account);
+        let sync = || {
+            queue(services, account, &[Job::Sync]);
+            drain(services, account).expect("synced");
+            let conn = services.pool.get().expect("connection");
+            pushes::over(&conn, account).expect("read")
+        };
+        sync();
+        let deliver = |uid, id| {
+            let mut server = test.server.lock().expect("server lock");
+            server.folders[0].deliver(FakeMessage::text(uid, id, "Lunch?", "Noon"));
+        };
+        deliver(2, "new@x");
+        sync();
+        let ids = push_ids(&test);
+
+        test.server.lock().expect("server lock").folders[0].uid_validity = 2;
+        let renumbered = sync();
+        test.server.lock().expect("server lock").folders[0].messages[1].flags = Flags::SEEN;
+
+        assert_eq!(renumbered.first(), None);
+        let [Some(id)] = ids.as_slice() else {
+            panic!("one push to remember expected: {ids:?}");
+        };
+        assert_eq!(sync(), [id.as_str()]);
+    }
+
+    #[test]
+    fn new_mail_is_announced_even_when_its_push_cannot_be_remembered() {
+        let test = test_services();
+        let services = &test.services;
+        let (user, account) = account_with_password(services, "right");
+        turn_pushes_on(services, account);
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("first sync");
+        {
+            let conn = services.pool.get().expect("connection");
+            conn.execute_batch("ALTER TABLE pushes RENAME TO elsewhere")
+                .expect("broken");
+        }
+        let tab = services.events.subscribe(user);
+        {
+            let mut server = test.server.lock().expect("server lock");
+            server.folders[0].deliver(FakeMessage::text(2, "new@x", "Lunch?", "Noon"));
+        }
+
+        queue(services, account, &[Job::Sync]);
+        drain(services, account).expect("second sync");
+
+        assert_eq!(push_ids(&test), [None]);
+        assert!(
+            received(&tab)
+                .iter()
+                .any(|event| event.contains("new_mail"))
+        );
+    }
+
+    #[test]
+    fn a_push_is_over_after_the_sync_that_finds_its_mail_read_elsewhere() {
+        let test = test_services();
+        let services = &test.services;
+        let (_, account) = account_with_password(services, "right");
+        turn_pushes_on(services, account);
+        let sync = || {
+            queue(services, account, &[Job::Sync]);
+            drain(services, account).expect("synced");
+        };
+        let over = || {
+            let conn = services.pool.get().expect("connection");
+            pushes::over(&conn, account).expect("read")
+        };
+        sync();
+        {
+            let mut server = test.server.lock().expect("server lock");
+            server.folders[0].deliver(FakeMessage::text(2, "new@x", "Lunch?", "Noon"));
+        }
+
+        sync();
+        let notices = test.new_mail();
+        let before = over();
+        {
+            let mut server = test.server.lock().expect("server lock");
+            server.folders[0].messages[1].flags = Flags::SEEN;
+        }
+        sync();
+
+        let [Notice::NewMail { push: Some(id), .. }] = notices.as_slice() else {
+            panic!("one push to remember expected: {notices:?}");
+        };
+        assert_eq!(before.first(), None);
+        assert_eq!(over(), [id.as_str()]);
+        let last = test.notices.try_iter().last();
+        assert!(matches!(last, Some(Notice::MailChanged { .. })), "{last:?}");
     }
 
     fn first_message(services: &Services) -> MessageId {
@@ -3495,7 +3688,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|event| event.contains("new_mail"))
         );
-        assert_eq!(test.notices.try_iter().count(), 0);
+        assert_eq!(test.new_mail().len(), 0);
         assert_eq!(pending(services).first(), None);
     }
 
@@ -3509,7 +3702,7 @@ pub(crate) mod tests {
         drain(services, account).expect("drained");
 
         assert_eq!(links(services, inbox), 3, "refused, so back in the inbox");
-        assert_eq!(test.notices.try_iter().count(), 1);
+        assert_eq!(test.new_mail().len(), 1);
     }
 
     #[test]
@@ -3528,7 +3721,7 @@ pub(crate) mod tests {
             .filter(|event| event.contains("new_mail"))
             .count();
         assert_eq!(announced, 1);
-        let notices: Vec<Notice> = test.notices.try_iter().collect();
+        let notices = test.new_mail();
         let [Notice::NewMail { arrivals, .. }] = notices.as_slice() else {
             panic!("one new-mail notice expected: {notices:?}");
         };

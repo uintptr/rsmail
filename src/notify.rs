@@ -1,7 +1,8 @@
-//! New-mail pushes through ntfy. One background thread sends them, so a slow or
-//! unreachable ntfy server never holds up a sync.
+//! New-mail pushes through ntfy, and their removal from the phone once the mail is read. One
+//! background thread does both, so a slow or unreachable ntfy server never holds up a sync.
 
 use std::fmt::Write;
+use std::slice;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -15,6 +16,7 @@ use crate::db::{AccountId, UserId};
 use crate::events::Event;
 use crate::mailbox::Arrival;
 use crate::notifications::{self, Detail, NotificationError, NtfyTarget, TapOpens};
+use crate::pushes;
 use crate::services::Services;
 
 /// Longest time one push may take, connection included.
@@ -32,6 +34,11 @@ const RETRY_DELAYS: [Duration; 4] = [
 /// Most pushes waiting for another try; a failure past this is dropped. Syncs send at most
 /// one push per account and pass, so only a long ntfy outage gets near it.
 const MAX_WAITING: usize = 100;
+/// Most pushes removed from the phone in a row, and the wait before the next few. Marking a
+/// full inbox read can end a hundred, and by default ntfy takes 60 requests at once from one
+/// address and then 12 a minute: new mail must still get through.
+const REMOVED_AT_ONCE: usize = 10;
+const REMOVAL_PAUSE: Duration = Duration::from_mins(1);
 /// Messages named one by one in a push about several; the rest are counted.
 const LISTED: usize = 5;
 /// Longest sender or subject in a push, in characters. ntfy caps a message at 4 KiB.
@@ -41,7 +48,7 @@ const APPLE_MAIL: &str = "message://";
 /// Opens the Gmail app.
 const GMAIL_APP: &str = "googlegmail://";
 
-/// Something to push to a user's phone.
+/// Something to tell a user's phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     /// Unread mail arrived in an inbox.
@@ -54,6 +61,16 @@ pub enum Notice {
         label: String,
         /// The new messages, newest first.
         arrivals: Vec<Arrival>,
+        /// The push's ID, from [`pushes::remember`]; `None` when it stays on the phone.
+        push: Option<String>,
+    },
+    /// Mail of an account was read, moved or deleted, or may have been: the pushes that are
+    /// over now are removed from the phone.
+    MailChanged {
+        /// The account's owner.
+        user: UserId,
+        /// The account.
+        account: AccountId,
     },
     /// The user asked for a test push from an account's notifications dialog.
     Test {
@@ -67,13 +84,17 @@ pub enum Notice {
 impl Notice {
     fn user(&self) -> UserId {
         match self {
-            Self::NewMail { user, .. } | Self::Test { user, .. } => *user,
+            Self::NewMail { user, .. }
+            | Self::MailChanged { user, .. }
+            | Self::Test { user, .. } => *user,
         }
     }
 
     fn account(&self) -> AccountId {
         match self {
-            Self::NewMail { account, .. } | Self::Test { account, .. } => *account,
+            Self::NewMail { account, .. }
+            | Self::MailChanged { account, .. }
+            | Self::Test { account, .. } => *account,
         }
     }
 }
@@ -136,6 +157,12 @@ impl PushError {
             Self::Http(_) | Self::Off | Self::Settings(_) | Self::Json(_) => false,
         }
     }
+
+    /// Whether the server does not know the request at all, as ntfy before 2.16 does not
+    /// know how to remove a push.
+    fn is_unknown_request(&self) -> bool {
+        matches!(self, Self::Http(ureq::Error::StatusCode(404 | 405)))
+    }
 }
 
 /// The JSON body ntfy accepts at its root URL.
@@ -147,6 +174,10 @@ struct Push<'a> {
     /// Opened when the notification is tapped.
     #[serde(skip_serializing_if = "String::is_empty")]
     click: String,
+    /// The push's ID: the same for each try, so that ntfy's apps show it once even when a
+    /// try that seemed to fail had arrived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence_id: Option<&'a str>,
 }
 
 /// The link a push opens when tapped. Apple Mail gets the message itself when the push is
@@ -163,7 +194,7 @@ fn click_link(notice: &Notice, open: TapOpens, public_origin: &str) -> String {
                 .map_or_else(|| APPLE_MAIL.to_owned(), message_link),
             _ => APPLE_MAIL.to_owned(),
         },
-        (TapOpens::Mail, Notice::Test { .. }) => APPLE_MAIL.to_owned(),
+        (TapOpens::Mail, _) => APPLE_MAIL.to_owned(),
     }
 }
 
@@ -208,16 +239,14 @@ fn messages_word(count: usize) -> &'static str {
 
 /// The title and text of a push.
 fn compose(notice: &Notice, detail: Detail) -> (String, String) {
-    let (label, arrivals) = match notice {
-        Notice::Test { .. } => {
-            return (
-                "rsmail".to_owned(),
-                "Test push: new-mail notifications will arrive here.".to_owned(),
-            );
-        }
-        Notice::NewMail {
-            label, arrivals, ..
-        } => (label, arrivals),
+    let Notice::NewMail {
+        label, arrivals, ..
+    } = notice
+    else {
+        return (
+            "rsmail".to_owned(),
+            "Test push: new-mail notifications will arrive here.".to_owned(),
+        );
     };
     let count = arrivals.len();
     match (detail, arrivals.as_slice()) {
@@ -250,16 +279,32 @@ fn compose(notice: &Notice, detail: Detail) -> (String, String) {
     }
 }
 
+/// The `Authorization` header for the account's token, if it has one.
+fn bearer(target: &NtfyTarget) -> Option<String> {
+    let token = target.token.as_ref()?;
+    Some(format!("Bearer {}", token.expose_secret()))
+}
+
 fn post(agent: &ureq::Agent, target: &NtfyTarget, push: &Push<'_>) -> Result<(), PushError> {
     let body = serde_json::to_string(push)?;
     let mut request = agent
         .post(format!("{}/", target.url))
         .header("Content-Type", "application/json");
-    if let Some(token) = &target.token {
-        request = request.header("Authorization", format!("Bearer {}", token.expose_secret()));
+    if let Some(token) = bearer(target) {
+        request = request.header("Authorization", token);
     }
     // An error status (401, 403, 429, ...) comes back as `Err`.
     request.send(body)?;
+    Ok(())
+}
+
+/// Has ntfy's apps remove a push, by its ID. ntfy takes that from version 2.16 on.
+fn remove(agent: &ureq::Agent, target: &NtfyTarget, id: &str) -> Result<(), PushError> {
+    let mut request = agent.delete(format!("{}/{}/{id}", target.url, target.topic));
+    if let Some(token) = bearer(target) {
+        request = request.header("Authorization", token);
+    }
+    request.call()?;
     Ok(())
 }
 
@@ -271,6 +316,8 @@ enum Delivered {
     Sent { server: String },
     /// Pushes are off for the account, so there was nothing to send.
     Off,
+    /// Its mail was read before the push could go out.
+    Late,
 }
 
 fn deliver(
@@ -279,16 +326,33 @@ fn deliver(
     public_origin: &str,
     notice: &Notice,
 ) -> Result<Delivered, PushError> {
-    let target = notifications::target(
-        &*services.pool.get()?,
-        &services.cipher,
-        notice.user(),
-        notice.account(),
-    )?;
+    let sequence_id = if let Notice::NewMail { push, .. } = notice {
+        push.as_deref()
+    } else {
+        None
+    };
+    let account = notice.account();
+    // A block, so the connection goes back to the pool before the request below.
+    let target = {
+        let conn = services.pool.get()?;
+        let target = notifications::target(&conn, &services.cipher, notice.user(), account)?;
+        if let (Some(target), Some(id)) = (&target, sequence_id) {
+            let news = pushes::is_news(&conn, account, id).and_then(|news| {
+                pushes::goes_to(&conn, id, &target.url, &target.topic).map(|()| news)
+            });
+            match news {
+                Ok(true) => {}
+                Ok(false) => return Ok(Delivered::Late),
+                // Only the removal depends on this, so the push goes out all the same.
+                Err(error) => tracing::warn!(?account, "cannot look up a push: {error}"),
+            }
+        }
+        target
+    };
     let Some(target) = target else {
         return match notice {
             Notice::Test { .. } => Err(PushError::Off),
-            Notice::NewMail { .. } => Ok(Delivered::Off),
+            _ => Ok(Delivered::Off),
         };
     };
     let (title, message) = compose(notice, target.detail);
@@ -297,12 +361,21 @@ fn deliver(
         title,
         message,
         click: click_link(notice, target.open, public_origin),
+        sequence_id,
     };
     post(agent, &target, &push)?;
     Ok(Delivered::Sent { server: target.url })
 }
 
-/// A push waiting for another try.
+/// Pushes that were removed from a phone.
+struct Removed {
+    /// The ntfy server that did it.
+    server: String,
+    /// Whether some are left for another turn.
+    more: bool,
+}
+
+/// A push, or the removal of some, waiting for another try, or for its turn.
 struct Retry {
     notice: Notice,
     /// How many tries failed so far.
@@ -351,46 +424,67 @@ impl Pusher<'_> {
         };
         let now = Instant::now();
         for retry in &mut self.waiting {
-            if retry.notice.user() == user && accounts.contains(&retry.notice.account()) {
+            // One that did not fail only waits for its turn, and still has to.
+            if retry.failures > 0
+                && retry.notice.user() == user
+                && accounts.contains(&retry.notice.account())
+            {
                 retry.due = now;
             }
         }
     }
 
-    /// Tries a push that failed `failures` times before. A test push reports to the
-    /// notifications dialog and is never tried again: the user is waiting for the answer. A
-    /// new-mail push that fails for a reason that may pass waits for its next try.
+    /// Handles a notice that failed `failures` times before. What fails for a reason that may
+    /// pass waits for its next try, except a test push: the user is waiting for the answer.
     fn attempt(&mut self, notice: Notice, failures: usize) {
-        let outcome = deliver(self.services, &self.agent, self.public_origin, &notice);
+        match notice {
+            Notice::Test { .. } => self.test(&notice),
+            Notice::MailChanged { user, account } => self.clean_up(user, account, failures),
+            Notice::NewMail { .. } => self.push(notice, failures),
+        }
+    }
+
+    /// Sends a test push, and reports to the notifications dialog.
+    fn test(&self, notice: &Notice) {
+        let account = notice.account();
+        let outcome = deliver(self.services, &self.agent, self.public_origin, notice);
+        match &outcome {
+            Ok(Delivered::Sent { server }) => {
+                tracing::info!(?account, %server, "test push sent");
+            }
+            Ok(Delivered::Off | Delivered::Late) => {}
+            Err(error) => tracing::warn!(?account, "test push failed: {error}"),
+        }
+        let error = outcome.as_ref().err().map(ToString::to_string);
+        self.services.events.publish(
+            notice.user(),
+            &Event::NtfyResult {
+                account_id: account,
+                error: error.as_deref(),
+            },
+        );
+    }
+
+    /// Pushes new mail.
+    fn push(&mut self, notice: Notice, failures: usize) {
         let (user, account) = (notice.user(), notice.account());
         let messages = match &notice {
             Notice::NewMail { arrivals, .. } => arrivals.len(),
-            Notice::Test { .. } => 0,
+            _ => 0,
         };
-        if let Notice::Test { .. } = notice {
-            match &outcome {
-                Ok(Delivered::Sent { server }) => {
-                    tracing::info!(?account, %server, "test push sent");
-                }
-                Ok(Delivered::Off) => {}
-                Err(error) => tracing::warn!(?account, "test push failed: {error}"),
-            }
-            let error = outcome.as_ref().err().map(ToString::to_string);
-            self.services.events.publish(
-                user,
-                &Event::NtfyResult {
-                    account_id: account,
-                    error: error.as_deref(),
-                },
-            );
-            return;
-        }
-        match outcome {
+        match deliver(self.services, &self.agent, self.public_origin, &notice) {
             Ok(Delivered::Off) => {
                 tracing::info!(
                     ?account,
                     messages,
                     "no push for new mail: pushes are off for this account"
+                );
+            }
+            Ok(Delivered::Late) => {
+                tracing::info!(
+                    ?account,
+                    messages,
+                    "no push for new mail: it was read meanwhile"
                 );
             }
             Ok(Delivered::Sent { server }) => {
@@ -400,28 +494,115 @@ impl Pusher<'_> {
             Err(error) if !error.may_pass() => {
                 tracing::warn!(?account, "push failed, not retried: {error}");
             }
-            Err(error) => match self.delays.get(failures) {
-                Some(delay) if self.waiting.len() < MAX_WAITING => {
-                    tracing::warn!(?account, "push failed, trying again in {delay:?}: {error}");
-                    let now = Instant::now();
-                    self.waiting.push(Retry {
-                        notice,
-                        failures: failures.saturating_add(1),
-                        due: now.checked_add(*delay).unwrap_or(now),
-                    });
-                }
-                Some(_) => {
-                    tracing::warn!(
-                        ?account,
-                        "push failed with too many waiting, dropped: {error}"
-                    );
-                }
-                None => {
-                    let tries = failures.saturating_add(1);
-                    tracing::warn!(?account, tries, "push failed every try, dropped: {error}");
-                }
-            },
+            Err(error) => self.try_later(notice, failures, &error),
         }
+    }
+
+    /// Removes the account's pushes that are over from the phone, a few at a time. Those it
+    /// does not get to, because ntfy cannot be reached or refuses the token, stay remembered:
+    /// when the tries run out, the next change to the account's mail starts again.
+    fn clean_up(&mut self, user: UserId, account: AccountId, failures: usize) {
+        let notice = Notice::MailChanged { user, account };
+        // The try that waits covers this change too. Asking an unreachable server on every
+        // change would hold up the pushes of other accounts.
+        if self.waiting.iter().any(|retry| retry.notice == notice) {
+            return;
+        }
+        match self.remove_over(user, account) {
+            Ok(None) => {}
+            Ok(Some(removed)) => {
+                self.bring_forward(user, &removed.server);
+                if removed.more {
+                    self.wait(notice, 0, REMOVAL_PAUSE);
+                }
+            }
+            Err(error) if error.is_unknown_request() => {
+                tracing::warn!(?account, "this ntfy server cannot remove pushes: {error}");
+            }
+            Err(error) => self.try_later(notice, failures, &error),
+        }
+    }
+
+    /// Removes the first few of the account's pushes that are over.
+    ///
+    /// # Returns
+    ///
+    /// `None` when there was nothing to remove.
+    fn remove_over(&self, user: UserId, account: AccountId) -> Result<Option<Removed>, PushError> {
+        let (over, target) = {
+            let conn = self.services.pool.get()?;
+            let over = pushes::over(&conn, account).map_err(NotificationError::from)?;
+            if over.is_empty() {
+                return Ok(None);
+            }
+            let target = notifications::target(&conn, &self.services.cipher, user, account)?;
+            (over, target)
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let turn = over.len().min(REMOVED_AT_ONCE);
+        for id in over.iter().take(turn) {
+            if let Err(error) = remove(&self.agent, &target, id) {
+                if error.is_unknown_request() {
+                    // It would answer the same for each of them, every time.
+                    self.forget(&over)?;
+                }
+                return Err(error);
+            }
+            self.forget(slice::from_ref(id))?;
+        }
+        tracing::info!(?account, pushes = turn, server = %target.url, "pushes removed");
+        Ok(Some(Removed {
+            server: target.url,
+            more: over.len() > turn,
+        }))
+    }
+
+    fn forget(&self, ids: &[String]) -> Result<(), PushError> {
+        let conn = self.services.pool.get()?;
+        for id in ids {
+            pushes::forget(&conn, id).map_err(NotificationError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Has a notice wait for its next try, if it has one left. `failures` is how often it had
+    /// failed before.
+    fn try_later(&mut self, notice: Notice, failures: usize, error: &PushError) {
+        let account = notice.account();
+        let what = match notice {
+            Notice::MailChanged { .. } => "removing a push",
+            _ => "push",
+        };
+        let tries = failures.saturating_add(1);
+        match self.delays.get(failures) {
+            Some(delay) if self.waiting.len() < MAX_WAITING => {
+                tracing::warn!(
+                    ?account,
+                    "{what} failed, trying again in {delay:?}: {error}"
+                );
+                self.wait(notice, tries, *delay);
+            }
+            Some(_) => {
+                tracing::warn!(
+                    ?account,
+                    "{what} failed with too many waiting, dropped: {error}"
+                );
+            }
+            None => {
+                tracing::warn!(?account, tries, "{what} failed every try, dropped: {error}");
+            }
+        }
+    }
+
+    fn wait(&mut self, notice: Notice, failures: usize, delay: Duration) {
+        let now = Instant::now();
+        self.waiting.push(Retry {
+            notice,
+            failures,
+            due: now.checked_add(delay).unwrap_or(now),
+        });
     }
 
     /// Tries again every waiting push that is due.
@@ -498,8 +679,11 @@ mod tests {
 
     use super::*;
     use crate::accounts::{self, AccountInput};
-    use crate::db::MessageId;
+    use crate::db::{FolderId, MessageId};
     use crate::jobs::tests::{account_with_password, services};
+    use crate::mailbox::{self, MessageFlag};
+    use crate::remote::Flags;
+    use crate::sync;
 
     fn arrival(id: i64, from: &str, subject: &str) -> Arrival {
         Arrival {
@@ -516,6 +700,7 @@ mod tests {
             account: AccountId::from(1),
             label: "Work".to_owned(),
             arrivals,
+            push: None,
         }
     }
 
@@ -628,7 +813,8 @@ mod tests {
     ///
     /// # Returns
     ///
-    /// The server's URL, and each push's JSON as it is answered.
+    /// The server's URL, and each push's JSON as it is answered: a string with the request
+    /// line for a request without a body, which is the removal of a push.
     fn scripted_server(statuses: Vec<u16>) -> (String, Receiver<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
         let url = format!("http://{}", listener.local_addr().expect("bound address"));
@@ -637,7 +823,7 @@ mod tests {
             for status in statuses {
                 let (stream, _) = listener.accept().expect("request arrives");
                 let mut reader = BufReader::new(stream);
-                let (_, body) = read_request(&mut reader);
+                let (head, body) = read_request(&mut reader);
                 // `close`, so that the client opens a new connection for its next request.
                 let answer = format!(
                     "HTTP/1.1 {status} Scripted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -646,7 +832,11 @@ mod tests {
                     .get_mut()
                     .write_all(answer.as_bytes())
                     .expect("response sent");
-                let push: Value = serde_json::from_str(&body).expect("JSON body");
+                let push = if body.is_empty() {
+                    json!(head.lines().next().expect("request line"))
+                } else {
+                    serde_json::from_str(&body).expect("JSON body")
+                };
                 // The test may be done listening; that is fine.
                 pushes.send(push).ok();
             }
@@ -691,6 +881,7 @@ mod tests {
             account,
             label: "Mail".to_owned(),
             arrivals: vec![arrival(1, from, "Lunch?")],
+            push: None,
         }
     }
 
@@ -909,6 +1100,7 @@ mod tests {
             title: "Ann".to_owned(),
             message: "Lunch?".to_owned(),
             click: "https://mail.example.com".to_owned(),
+            sequence_id: Some("1f"),
         };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(PUSH_TIMEOUT))
@@ -927,8 +1119,258 @@ mod tests {
             json,
             serde_json::json!({
                 "topic": "mail", "title": "Ann", "message": "Lunch?",
-                "click": "https://mail.example.com"
+                "click": "https://mail.example.com", "sequence_id": "1f"
             })
         );
+    }
+
+    #[test]
+    fn a_push_is_removed_by_its_id_with_the_token() {
+        let (url, server) = one_shot_server();
+        let target = NtfyTarget {
+            url,
+            topic: "mail".to_owned(),
+            token: Some(SecretString::from("tk_abc")),
+            detail: Detail::Full,
+            open: TapOpens::Rsmail,
+        };
+
+        remove(&ureq::Agent::new_with_defaults(), &target, "1f").expect("removed");
+
+        let (head, body) = server.join().expect("server thread finishes");
+        assert!(head.starts_with("DELETE /mail/1f HTTP/1.1"), "{head}");
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer tk_abc"), "{head}");
+        assert_eq!(body, "");
+    }
+
+    /// An account that pushes to a scripted server, and what a notifier needs for it.
+    struct Phone {
+        services: Arc<Services>,
+        user: UserId,
+        account: AccountId,
+        inbox: FolderId,
+        requests: Receiver<Value>,
+    }
+
+    impl Phone {
+        fn new(statuses: Vec<u16>) -> Self {
+            let (url, requests) = scripted_server(statuses);
+            let services = services();
+            let (user, account) = account_with_password(&services, "right");
+            push_to(&services, user, account, &url);
+            let conn = services.pool.get().expect("connection");
+            let [inbox, _, _] = pushes::tests::folders(&conn, account);
+            drop(conn);
+            Self {
+                services,
+                user,
+                account,
+                inbox,
+                requests,
+            }
+        }
+
+        fn pusher<'a>(&'a self, delays: &'a [Duration]) -> Pusher<'a> {
+            Pusher {
+                services: &self.services,
+                agent: ureq::Agent::new_with_defaults(),
+                public_origin: "",
+                delays,
+                waiting: Vec::new(),
+            }
+        }
+
+        /// An unread message in the inbox, with its push's ID and the notice to send it.
+        fn news(&self) -> (MessageId, String, Notice) {
+            let conn = self.services.pool.get().expect("connection");
+            let message = pushes::tests::message(&conn, self.account, None);
+            pushes::tests::put(&conn, message, self.inbox, Flags::default());
+            let now = sync::unix_now();
+            let id = pushes::remember(&conn, self.account, self.inbox, &[message], now)
+                .expect("remembered")
+                .expect("pushes are on");
+            let mut notice = mail_in(self.user, self.account, "Ann");
+            if let Notice::NewMail { push, .. } = &mut notice {
+                *push = Some(id.clone());
+            }
+            (message, id, notice)
+        }
+
+        /// Marks a message read, and returns the notice of that.
+        fn read(&self, message: MessageId) -> Notice {
+            let conn = self.services.pool.get().expect("connection");
+            mailbox::set_flag(&conn, self.user, message, MessageFlag::Seen, true).expect("read");
+            Notice::MailChanged {
+                user: self.user,
+                account: self.account,
+            }
+        }
+
+        /// The pushes still to be removed.
+        fn over(&self) -> Vec<String> {
+            let conn = self.services.pool.get().expect("connection");
+            pushes::over(&conn, self.account).expect("read")
+        }
+    }
+
+    #[test]
+    fn a_push_goes_from_the_phone_once_its_mail_is_read() {
+        let phone = Phone::new(vec![200, 200, 200]);
+        let mut pusher = phone.pusher(&[]);
+        let (_, other, unread) = phone.news();
+        let (message, id, notice) = phone.news();
+
+        pusher.attempt(unread, 0);
+        pusher.attempt(notice, 0);
+        let sent = [next(&phone.requests), next(&phone.requests)];
+        let changed = phone.read(message);
+        pusher.attempt(changed.clone(), 0);
+        let removed = next(&phone.requests);
+        pusher.attempt(changed, 0);
+        let again = phone.requests.recv_timeout(ms(100));
+
+        assert_eq!(
+            sent.map(|push| push["sequence_id"].clone()),
+            [json!(other), json!(id)]
+        );
+        assert_eq!(removed, json!(format!("DELETE /mail/{id} HTTP/1.1")));
+        assert!(again.is_err(), "removed once: {again:?}");
+        assert_eq!(phone.over().first(), None);
+    }
+
+    #[test]
+    fn a_removal_that_failed_is_tried_again_and_a_refused_one_is_not() {
+        let phone = Phone::new(vec![503, 200, 404]);
+        let mut pusher = phone.pusher(&[Duration::ZERO]);
+        let (first, id, _) = phone.news();
+        let changed = phone.read(first);
+
+        pusher.attempt(changed.clone(), 0);
+        next(&phone.requests);
+        pusher.attempt(changed, 0);
+        let hurried = phone.requests.recv_timeout(ms(100));
+        let waiting = pusher.waiting.len();
+        pusher.retry_due();
+        let retried = next(&phone.requests);
+        let left = (pusher.waiting.len(), phone.over());
+        let (second, _, _) = phone.news();
+        pusher.attempt(phone.read(second), 0);
+        next(&phone.requests);
+
+        assert!(hurried.is_err(), "the waiting try covers it: {hurried:?}");
+        assert_eq!(waiting, 1);
+        assert_eq!(retried, json!(format!("DELETE /mail/{id} HTTP/1.1")));
+        assert_eq!(left, (0, vec![]));
+        assert_eq!(pusher.waiting.len(), 0, "refused, as an old ntfy does");
+        assert_eq!(phone.over().first(), None, "and not asked again");
+    }
+
+    #[test]
+    fn a_removal_waits_for_a_token_that_ntfy_takes() {
+        let phone = Phone::new(vec![401, 200]);
+        let mut pusher = phone.pusher(&[]);
+        let (message, id, _) = phone.news();
+        let changed = phone.read(message);
+
+        pusher.attempt(changed.clone(), 0);
+        next(&phone.requests);
+        let refused = (pusher.waiting.len(), phone.over());
+        // The user saves a new token; the next change to the mail tries again.
+        pusher.attempt(changed, 0);
+        let removed = next(&phone.requests);
+
+        assert_eq!(refused, (0, vec![id.clone()]), "out of tries, still known");
+        assert_eq!(removed, json!(format!("DELETE /mail/{id} HTTP/1.1")));
+        assert_eq!(phone.over().first(), None);
+    }
+
+    #[test]
+    fn a_push_is_removed_from_the_server_it_went_to_in_the_end() {
+        let phone = Phone::new(vec![503]);
+        let (right_url, received) = scripted_server(vec![200, 200]);
+        let mut pusher = phone.pusher(&[Duration::ZERO]);
+        let (message, id, notice) = phone.news();
+
+        pusher.attempt(notice, 0);
+        next(&phone.requests);
+        push_to(&phone.services, phone.user, phone.account, &right_url);
+        pusher.retry_due();
+        let sent = next(&received);
+        pusher.attempt(phone.read(message), 0);
+        let removed = next(&received);
+
+        assert_eq!(sent["sequence_id"], json!(id));
+        assert_eq!(removed, json!(format!("DELETE /mail/{id} HTTP/1.1")));
+    }
+
+    #[test]
+    fn many_removals_go_in_turns_and_new_mail_goes_between() {
+        let count = REMOVED_AT_ONCE + 2;
+        let phone = Phone::new(vec![200; count + 1]);
+        let mut pusher = phone.pusher(&[]);
+        let messages: Vec<MessageId> = (0..count).map(|_| phone.news().0).collect();
+        for message in &messages {
+            phone.read(*message);
+        }
+        let changed = phone.read(messages[0]);
+        let (_, _, notice) = phone.news();
+        let answered = |count: usize| {
+            (0..count)
+                .map(|_| next(&phone.requests))
+                .collect::<Vec<_>>()
+        };
+
+        pusher.attempt(changed, 0);
+        let first_turn = answered(REMOVED_AT_ONCE);
+        let left = phone.over().len();
+        // The success brings failed pushes forward, but not what only waits for its turn.
+        pusher.attempt(notice, 0);
+        let new_mail = next(&phone.requests);
+        pusher.retry_due();
+        let early = phone.requests.recv_timeout(ms(100));
+        let paused = pusher.waiting.len();
+        pusher.waiting[0].due = Instant::now();
+        pusher.retry_due();
+        answered(2);
+
+        assert!(first_turn.iter().all(Value::is_string), "{first_turn:?}");
+        assert_eq!(left, 2);
+        assert_eq!(new_mail["title"], "Ann");
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!((paused, pusher.waiting.len()), (1, 0));
+        assert_eq!(phone.over().first(), None);
+    }
+
+    #[test]
+    fn a_push_goes_out_even_when_it_cannot_be_looked_up() {
+        let phone = Phone::new(vec![200]);
+        let (_, id, notice) = phone.news();
+        {
+            let conn = phone.services.pool.get().expect("connection");
+            conn.execute_batch("ALTER TABLE push_messages RENAME TO elsewhere")
+                .expect("broken");
+        }
+
+        phone.pusher(&[]).attempt(notice, 0);
+
+        assert_eq!(next(&phone.requests)["sequence_id"], json!(id));
+    }
+
+    #[test]
+    fn a_waiting_push_does_not_go_out_once_its_mail_is_read() {
+        let phone = Phone::new(vec![503, 200]);
+        let mut pusher = phone.pusher(&[Duration::ZERO]);
+        let (message, id, notice) = phone.news();
+
+        pusher.attempt(notice, 0);
+        let failed = next(&phone.requests);
+        phone.read(message);
+        pusher.retry_due();
+        let retried = phone.requests.recv_timeout(ms(100));
+
+        assert_eq!(failed["sequence_id"], json!(id));
+        assert!(retried.is_err(), "{retried:?}");
+        assert!(pusher.waiting.is_empty());
     }
 }

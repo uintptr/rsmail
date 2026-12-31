@@ -591,6 +591,8 @@ pub struct Filed {
     pub count: usize,
     /// The messages the user should not be notified about.
     pub quiet: HashSet<MessageId>,
+    /// The messages the rules mark read.
+    pub read: HashSet<MessageId>,
 }
 
 /// Runs the account's rules on mail that just arrived in its inbox. A message the first
@@ -642,6 +644,9 @@ pub fn file_arrivals(
         };
         if filing.quiet {
             filed.quiet.insert(arrival.message);
+        }
+        if filing.mark_read {
+            filed.read.insert(arrival.message);
         }
         filed.count = filed.count.saturating_add(1);
         let moved = (arrival.message, arrival.uid);

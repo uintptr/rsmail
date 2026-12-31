@@ -3637,6 +3637,7 @@ function fillNotifications(settings) {
   fields.ntfy_topic.value = settings.ntfy_topic;
   fields.ntfy_detail.value = settings.ntfy_detail;
   fields.ntfy_open.value = settings.ntfy_open;
+  fields.ntfy_clear.checked = settings.ntfy_clear;
   fields.ntfy_token.value = '';
   fields.forget_token.checked = false;
   fields.forget_token.disabled = !settings.ntfy_has_token;
@@ -3673,6 +3674,7 @@ function notificationsPayload() {
     ntfy_topic: fields.ntfy_topic.value,
     ntfy_detail: fields.ntfy_detail.value,
     ntfy_open: fields.ntfy_open.value,
+    ntfy_clear: fields.ntfy_clear.checked,
   };
   // Absent keeps the saved token; empty removes it.
   if (fields.ntfy_token.value) payload.ntfy_token = fields.ntfy_token.value;
