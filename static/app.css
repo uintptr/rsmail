@@ -1286,7 +1286,21 @@ body[data-resizing] iframe {
 }
 
 .folders-pane .folder-list {
-  flex: 1 0 auto;
+  flex: none;
+}
+
+/* Under the last folder, in line with the folders' icons and names. The room left in the
+   pane goes below it. The pane is named to win over the touch screens' centered buttons. */
+.folders-pane .new-folder {
+  flex: none;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.6rem;
+  width: auto;
+  margin: -0.5rem 0.5rem auto;
+  padding: 0.38rem 0.6rem;
+  border-radius: 0.5rem;
+  font-size: 0.93rem;
 }
 
 /* How full the mailbox is (app.js renderQuota). Pinned to the bottom of the pane, so the

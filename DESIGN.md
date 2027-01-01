@@ -624,8 +624,8 @@ Fonts and are chosen in the UI milestone.
   those only, as *Delete* does, never `1:*`, so mail that reaches the folder meanwhile
   stays. The message rows go once the server has deleted them; a refusal puts the
   messages back and checks the folder again.
-- **Folders.** A *+* in the folder pane's header opens the form for a new one: its name,
-  and the folder it goes in (the top level, an ordinary folder or Archive). An ordinary
+- **Folders.** *New folder*, a line under the last folder, opens the form for a new one: its
+  name, and the folder it goes in (the top level, an ordinary folder or Archive). An ordinary
   folder's menu offers *New subfolder*, *Rename or move* and *Delete folder*. Its button,
   three dots, takes the unread count's place while the pointer is over the row; on a touch
   screen it always shows, and the menu is a sheet from the bottom. *Delete folder* is

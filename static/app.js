@@ -358,14 +358,15 @@ function buildMailView(account) {
     type: 'button', class: 'icon-button', 'data-action': 'refresh',
     title: 'Check for new mail', 'aria-label': 'Check for new mail',
   }, icon('refresh'));
-  const newFolder = element('button', {
-    type: 'button', class: 'icon-button', 'data-action': 'new-folder',
-    title: 'New folder', 'aria-label': 'New folder',
-  }, icon('plus'));
   // Sync state lives on the refresh button, so nothing on screen moves when it changes. This
   // hidden live region only lets screen readers hear about problems.
   const status = element('p', { class: 'visually-hidden', role: 'status' });
   const folderList = element('ul', { class: 'folder-list' });
+  // Below the list rather than its last line, as the list is drawn again with each change:
+  // the button keeps the focus. renderFolders shows it once there are folders above it.
+  const newFolder = element('button', {
+    type: 'button', class: 'icon-button new-folder', 'data-action': 'new-folder', hidden: '',
+  }, icon('plus'), element('span', {}, 'New folder'));
   // How full the mailbox is; filled by renderQuota, hidden until the server reports a quota.
   const quotaWords = element('span', {});
   const quotaShare = element('span', { class: 'quota-share' });
@@ -377,7 +378,7 @@ function buildMailView(account) {
   const quota = element('div', { class: 'quota', hidden: '' },
     element('div', { class: 'quota-words' }, quotaWords, quotaShare), quotaBar);
   const foldersPane = element('div', { class: 'pane folders-pane', role: 'navigation', 'aria-label': 'Folders' },
-    element('div', { class: 'pane-head' }, title, newFolder, refresh), status, folderList, quota);
+    element('div', { class: 'pane-head' }, title, refresh), status, folderList, newFolder, quota);
 
   const listTitle = element('h2', {});
   // Only in Trash and Junk, disabled while empty. Right after the title, so the buttons
@@ -460,7 +461,7 @@ function buildMailView(account) {
   for (const pane of [root, foldersPane, listPane]) resizeObserver.observe(pane);
 
   return {
-    accountId: account.id, root, title, refresh, status, folderList, foldersPane,
+    accountId: account.id, root, title, refresh, status, folderList, newFolder, foldersPane,
     quota, quotaWords, quotaShare, quotaBar, quotaFill,
     listPane, listTitle, emptyFolder, newMail, markRead, previews, list, sentinel, reader, observer, splitters,
     resizeObserver, searchInput, searchScope,
@@ -991,6 +992,7 @@ function renderFolders() {
     items.push(element('li', { class: 'muted folder-placeholder' }, 'Loading folders...'));
   }
   view.folderList.replaceChildren(...items);
+  view.newFolder.hidden = state.folders.length === 0;
   renderFolderTags();
   keepFolderMenu();
   renderFolderChoices();
