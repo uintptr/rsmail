@@ -378,7 +378,8 @@ push_messages   (push_id, message_id, header, folder_id)
 folders         (id, account_id, name, display_name, depth, position, role,
                  uid_validity, synced_uid, total, unread, highest_modseq,
                  server_status, flags_checked_at,
-                 within)           -- the folder it is in, if not shown there
+                 within,           -- the folder it is in, if not shown there
+                 color)            -- 'none', 'red', ...: known only here
 folder_ids      (last)             -- the highest folder id ever given
 messages        (id, account_id, message_id, date, subject, from_name, from_addr,
                  to_addrs, cc_addrs, reply_to, refs, snippet, text_body,
@@ -635,6 +636,14 @@ Fonts and are chosen in the UI milestone.
   shows next to the name that caused it. If the live connection drops first, the form says
   so instead of waiting for an answer that may be lost. The open message's *Move to...* and the
   rule form's list follow the folders as they change.
+- **Folder colors.** An ordinary folder's menu has a row of dots, seven colors and none, and
+  a pick applies at once (`PUT /api/folders/{id}/color`). The color tints the folder's icon,
+  also while the folder is open, and its name on a search result. The server stores the
+  color's name; app.css has a shade of it for each theme. It is kept in rsmail only, as IMAP
+  has no colors, and stays with a folder renamed here. One renamed in another app is a new
+  folder to rsmail, so it starts without a color. A folder that becomes a special one, by its
+  new name say, shows none, as it has no menu to change it with. Picks made before the server
+  has answered are sent one after the other, so the last one stays.
 - **List density.** The list is compact by default: the sender and date on one line, the
   subject and the row's icons on the next, with little padding, so nearly twice as many
   rows fit as with previews. *Show previews*, a toggle in the list's header between the

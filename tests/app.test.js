@@ -415,7 +415,7 @@ test('a choice follows its account to a new address', () => {
 const FOLDERS = [
   ['Inbox', 0, 'inbox'], ['Archive', 0, 'archive'], ['2025', 1, null],
   ['Homelab', 0, null], ['Alerts', 1, null], ['Disks', 2, null], ['Travel', 0, null],
-].map(([name, depth, role], index) => ({ id: index + 1, name, depth, role, total: 0, unread: 0 }));
+].map(([name, depth, role], index) => ({ id: index + 1, name, depth, role, total: 0, unread: 0, color: 'none' }));
 
 const named = (page, name) => page.state.folders.find((folder) => folder.name === name);
 // The server's answer to what a call of the page asked for.
@@ -442,6 +442,52 @@ test('a folder knows the one it is in, and those inside it', () => {
   assert.equal(inside('Homelab').join(), 'Alerts,Disks');
   assert.equal(inside('Archive').join(), '2025');
   assert.equal(inside('Travel').length, 0);
+});
+
+// A page with the folders, and the menu of Travel used.
+function loadWithTravelMenu() {
+  const page = load();
+  const reload = () => { page.state.folders = FOLDERS.map((folder) => ({ ...folder })); };
+  reload();
+  vm.runInContext(`menuFolder = ${named(page, 'Travel').id}`, page.app);
+  return { page, reload, color: () => named(page, 'Travel').color };
+}
+
+test('the last of several colors picked for a folder stays', async () => {
+  const { page, color } = loadWithTravelMenu();
+
+  const coloring = page.app.colorFolder('blue');
+  const atOnce = color();
+  // Back to none, before the server has answered.
+  await page.app.colorFolder('none');
+  const sentTogether = page.calls.length;
+  page.calls[0].answer(null);
+  await new Promise(setImmediate);
+  page.calls[1].answer(null);
+  await coloring;
+  await page.app.colorFolder('none');
+
+  assert.equal(atOnce, 'blue');
+  assert.equal(sentTogether, 1);
+  assert.equal(page.calls.map(({ method, url, body }) => `${method} ${url} ${body.color}`).join(),
+    'PUT /api/folders/7/color blue,PUT /api/folders/7/color none');
+  assert.equal(color(), 'none');
+});
+
+test('a color the server did not take is undone', async () => {
+  const { page, reload, color } = loadWithTravelMenu();
+
+  const coloring = page.app.colorFolder('blue');
+  page.calls[0].answer(null);
+  await coloring;
+  const refused = page.app.colorFolder('red');
+  // The folders are loaded again meanwhile.
+  reload();
+  page.calls[1].fail('Cannot reach rsmail.');
+  await refused;
+
+  assert.equal(color(), 'blue');
+  assert.equal(page.toasts.join(), 'Could not change the color of Travel: Cannot reach rsmail.');
 });
 
 test('a new folder can be there before the request for it is answered', async () => {

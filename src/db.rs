@@ -446,6 +446,10 @@ CREATE TABLE push_messages (
 ) STRICT;
 CREATE INDEX push_messages_by_message ON push_messages (message_id);
 ",
+    r"
+-- The color the user gave the folder (mailbox::FolderColor). The mail server does not know it.
+ALTER TABLE folders ADD COLUMN color TEXT NOT NULL DEFAULT 'none';
+",
 ];
 
 /// Defines an `i64` row-id newtype. Separate types stop a `UserId` from being passed where an

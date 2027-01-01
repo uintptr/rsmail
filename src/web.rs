@@ -29,7 +29,9 @@ use crate::events::{self, Event};
 use crate::extract;
 use crate::folders::{self, Refusal, Spot};
 use crate::jobs::{self, Deletion, Job, Rename, Workers};
-use crate::mailbox::{self, FolderInfo, Found, MessageFlag, MessageRow, MessageView, PageCursor};
+use crate::mailbox::{
+    self, FolderColor, FolderInfo, Found, MessageFlag, MessageRow, MessageView, PageCursor,
+};
 use crate::notifications::{self, NotificationsInput};
 use crate::notify::Notice;
 use crate::rules::{self, Condition, Direction, RuleError, RuleInput, RuleView};
@@ -926,8 +928,8 @@ fn create_folder(
     queue_folder_job(state, conn, account, &job)
 }
 
-/// Looks up a folder of the user's that can be renamed or deleted: not one with a special
-/// purpose.
+/// Looks up a folder of the user's that can be renamed, deleted or given a color: not one with
+/// a special purpose.
 fn ordinary_folder(conn: &Connection, user: UserId, id: FolderId) -> Result<FolderInfo, AppError> {
     let folder = mailbox::folder_info(conn, user, id)?.ok_or(AppError::NotFound)?;
     if folder.special {
@@ -976,6 +978,34 @@ fn delete_folder(
         emptying: None,
     });
     queue_folder_job(state, conn, account, &job)
+}
+
+/// The color to give a folder.
+#[derive(Deserialize)]
+struct ColorInput {
+    color: FolderColor,
+}
+
+/// Gives one of the user's folders a color, here only: IMAP has no colors. The user's tabs
+/// show it at once.
+fn color_folder(
+    state: &AppState,
+    conn: &Connection,
+    user: UserId,
+    id: FolderId,
+    request: &Request,
+) -> Result<Response, AppError> {
+    let input: ColorInput = json_input(request)?;
+    let account = ordinary_folder(conn, user, id)?.account;
+    mailbox::set_folder_color(conn, id, input.color)?;
+    state.services.events.publish(
+        user,
+        &Event::MailboxChanged {
+            account_id: account,
+            folder_id: id,
+        },
+    );
+    Ok(Response::empty_204())
 }
 
 /// A move of a message out of `from` into `to`.
@@ -1672,6 +1702,9 @@ fn api(state: &AppState, request: &Request) -> Result<Response, AppError> {
         },
         (DELETE) (/api/folders/{id: FolderId}) => {
             delete_folder(state, &conn, user, id, request)
+        },
+        (PUT) (/api/folders/{id: FolderId}/color) => {
+            color_folder(state, &conn, user, id, request)
         },
         (GET) (/api/folders/{id: FolderId}/messages) => {
             list_messages(&conn, user, id, request)
@@ -2412,6 +2445,53 @@ mod tests {
         assert_eq!(accepted.map(|response| response.status_code), [202; 3]);
         assert_eq!(refused.map(|response| response.status_code), [400; 3]);
         assert_eq!(missing.map(|response| response.status_code), [404; 3]);
+    }
+
+    #[test]
+    fn a_folder_can_be_given_a_color_over_the_api() {
+        let state = idle_state();
+        let account = synced_account(&state);
+        // Given back after each use: the requests need it too.
+        let conn = || state.services.pool.get().expect("connection");
+        let folder: i64 = conn()
+            .query_row(
+                "INSERT INTO folders (account_id, name, display_name, depth, position) \
+                 VALUES (?1, 'Bills', 'Bills', 0, 9) RETURNING id",
+                [account],
+                |row| row.get(0),
+            )
+            .expect("folder");
+        let folders_url = format!("/api/accounts/{}/folders", i64::from(account));
+        let folders = || json_body(send(&state, "GET", &folders_url, None));
+        let url = format!("/api/folders/{folder}/color");
+        let inbox_url = format!("/api/folders/{}/color", folders()[0]["id"]);
+        let tab = state.services.events.subscribe(UserId::from(1));
+        let red = || Some(json!({"color": "red"}));
+
+        let before = folders()[1]["color"].clone();
+        let colored = send(&state, "PUT", &url, Some(json!({"color": "blue"})));
+        let told: Value =
+            serde_json::from_str(&tab.try_recv().expect("the tabs are told")).expect("JSON");
+        let unknown = send(&state, "PUT", &url, Some(json!({"color": "#123456"})));
+        let special = send(&state, "PUT", &inbox_url, red());
+        let stranger = send_as(&state, "eve", "PUT", &url, red());
+        let after = folders()[1]["color"].clone();
+        conn()
+            .execute(
+                "UPDATE folders SET role = 'archive' WHERE id = ?1",
+                [folder],
+            )
+            .expect("now a special folder");
+
+        assert_eq!([before, after], ["none", "blue"]);
+        assert_eq!(colored.status_code, 204);
+        assert_eq!(
+            told,
+            json!({"type": "mailbox_changed", "account_id": account, "folder_id": folder})
+        );
+        assert_eq!([unknown.status_code, special.status_code], [400, 400]);
+        assert_eq!(stranger.status_code, 404);
+        assert_eq!(folders()[1]["color"], "none", "it has no menu to change it");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AccountId, FolderId, MessageId, UserId};
 use crate::remote::{Flags, Role};
+use crate::settings::choice;
 use crate::unsubscribe::{self, ListHeader};
 
 /// Messages per page of the message list.
@@ -695,6 +696,28 @@ pub fn recount(conn: &Connection, folder: FolderId) -> rusqlite::Result<()> {
     Ok(())
 }
 
+choice! {
+    /// The color of a folder's icon. The page has a shade of each for either theme.
+    FolderColor {
+        /// The icon is gray, as the others.
+        None = "none",
+        /// Red.
+        Red = "red",
+        /// Orange.
+        Orange = "orange",
+        /// Yellow.
+        Yellow = "yellow",
+        /// Green.
+        Green = "green",
+        /// Blue.
+        Blue = "blue",
+        /// Purple.
+        Purple = "purple",
+        /// Pink.
+        Pink = "pink",
+    }
+}
+
 /// A folder as listed in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolderView {
@@ -705,6 +728,7 @@ pub struct FolderView {
     total: u32,
     unread: u32,
     within: Option<String>,
+    color: FolderColor,
 }
 
 /// Lists an account's folders in display order.
@@ -725,8 +749,9 @@ pub fn list_folders(
         return Ok(None);
     }
     conn.prepare_cached(
-        "SELECT id, display_name, depth, role, total, unread, within FROM folders \
-         WHERE account_id = ?1 ORDER BY position",
+        // A folder that became a special one has no menu to take its color away with.
+        "SELECT id, display_name, depth, role, total, unread, within, \
+         iif(role IS NULL, color, 'none') FROM folders WHERE account_id = ?1 ORDER BY position",
     )?
     .query_map([account], |row| {
         Ok(FolderView {
@@ -737,10 +762,26 @@ pub fn list_folders(
             total: row.get(4)?,
             unread: row.get(5)?,
             within: row.get(6)?,
+            color: FolderColor::parse(&row.get::<_, String>(7)?),
         })
     })?
     .collect::<Result<_, _>>()
     .map(Some)
+}
+
+/// Gives a folder a color.
+///
+/// # Errors
+///
+/// Returns the database error.
+pub fn set_folder_color(
+    conn: &Connection,
+    folder: FolderId,
+    color: FolderColor,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE folders SET color = ?2 WHERE id = ?1")?
+        .execute(params![folder, color.as_str()])?;
+    Ok(())
 }
 
 /// A position in a folder's message list: messages before it are older, or as old with a

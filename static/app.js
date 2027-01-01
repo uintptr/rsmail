@@ -967,7 +967,7 @@ function renderQuota() {
 function folderItem(folder) {
   const ordinary = folder.role === null;
   const link = element('a', {
-    href: '#', class: 'folder-link', 'data-folder-id': String(folder.id),
+    href: '#', class: 'folder-link', 'data-folder-id': String(folder.id), 'data-color': folder.color,
     'aria-current': String(folder.id === state.folderId),
   },
   folder.role === 'trash' ? trashIcon() : icon(ROLE_ICONS[folder.role] ?? 'folder'),
@@ -991,12 +991,21 @@ function renderFolders() {
     items.push(element('li', { class: 'muted folder-placeholder' }, 'Loading folders...'));
   }
   view.folderList.replaceChildren(...items);
+  renderFolderTags();
   keepFolderMenu();
   renderFolderChoices();
   resumeLanding();
   renderListTitle();
   const inbox = state.folders.find((folder) => folder.role === 'inbox');
   document.title = inbox?.unread ? `(${inbox.unread}) rsmail` : 'rsmail';
+}
+
+// The colors of the folders named on search results, which are not drawn again with the pane.
+function renderFolderTags() {
+  for (const tag of view.list.querySelectorAll('.row-folder')) {
+    const folder = state.folders.find((candidate) => candidate.id === Number(tag.dataset.inFolder));
+    if (folder) tag.dataset.color = folder.color;
+  }
 }
 
 // Gives `select` other options, and keeps its choice if that is still there. The same ones
@@ -1081,7 +1090,9 @@ function messageRow(message) {
     element('span', { class: 'row-top' },
       element('span', { class: 'row-sender' },
         ...(marks && (message.from_name || message.from_addr) ? marked(marks.sender) : [senderName(message)])),
-      folder ? element('span', { class: 'row-folder' }, folder.name) : null,
+      folder ? element('span', {
+        class: 'row-folder', 'data-in-folder': String(folder.id), 'data-color': folder.color,
+      }, folder.name) : null,
       message.has_attachments ? icon('paperclip') : null,
       message.flagged ? element('span', { class: 'row-flag', title: 'Flagged' }, icon('star')) : null,
       element('time', { class: 'row-date', datetime: new Date(message.date * 1000).toISOString() },
@@ -1795,6 +1806,7 @@ async function loadFolders() {
   }
   // The user may have switched accounts while this was loading.
   if (view?.accountId !== accountId) return;
+  for (const folder of folders) folder.color = pickedColors.get(folder.id) ?? folder.color;
   state.folders = folders;
   if (!folders.some((folder) => folder.id === state.folderId)) {
     const inbox = folders.find((folder) => folder.role === 'inbox') ?? folders[0];
@@ -2818,6 +2830,53 @@ function foldersInside(folder) {
   return end === -1 ? below : below.slice(0, end);
 }
 
+// As in mailbox.rs; app.css has their shades.
+const FOLDER_COLORS = {
+  none: 'No color', red: 'Red', orange: 'Orange', yellow: 'Yellow', green: 'Green', blue: 'Blue',
+  purple: 'Purple', pink: 'Pink',
+};
+
+// The colors picked that the server may not have yet, by the folder's id.
+const pickedColors = new Map();
+
+// The colors a folder can have, as a row of its menu. A fieldset is a group to a screen
+// reader; `role="group"` would bring Pico's look for joined buttons.
+function colorChoices(folder) {
+  return element('fieldset', { class: 'menu-colors', 'aria-label': 'Color' },
+    ...Object.entries(FOLDER_COLORS).map(([color, label]) => element('button', {
+      type: 'button', role: 'menuitemradio', class: 'menu-color', 'data-action': 'color-folder',
+      'data-color': color, 'aria-checked': String(color === folder.color), 'aria-label': label, title: label,
+    })));
+}
+
+// Gives the folder whose menu was used a color, or takes it away: at once here, then on the
+// server. Picks made meanwhile are sent one after the other, so the last one stays.
+async function colorFolder(color) {
+  const folder = state.folders.find((candidate) => candidate.id === menuFolder);
+  if (!folder || folder.color === color) return;
+  const { id, name } = folder;
+  let saved = folder.color;
+  const sending = pickedColors.has(id);
+  pickedColors.set(id, color);
+  folder.color = color;
+  renderFolders();
+  if (sending) return;
+  try {
+    while (pickedColors.get(id) !== saved) {
+      const next = pickedColors.get(id);
+      await api('PUT', `/api/folders/${id}/color`, { color: next });
+      saved = next;
+    }
+  } catch (error) {
+    showToast(`Could not change the color of ${name}: ${error.message}`, { failed: true });
+  }
+  pickedColors.delete(id);
+  // Undoes a pick that failed. The folders may have been loaded again meanwhile.
+  const current = state.folders.find((candidate) => candidate.id === id);
+  if (current) current.color = saved;
+  renderFolders();
+}
+
 function openFolderMenu(anchor) {
   const folder = state.folders.find((candidate) => candidate.id === Number(anchor.dataset.menuFolder));
   if (!folder) return;
@@ -2826,6 +2885,7 @@ function openFolderMenu(anchor) {
   const items = [
     { action: 'new-subfolder', icon: 'plus', label: 'New subfolder' },
     { action: 'rename-folder', icon: 'pen', label: 'Rename or move' },
+    colorChoices(folder),
     '-',
     {
       action: 'delete-folder', icon: 'trash', label: 'Delete folder', danger: true,
@@ -4842,6 +4902,7 @@ function runAction(name, target = null) {
     case 'new-subfolder':
     case 'rename-folder':
     case 'delete-folder': runFolderAction(name); break;
+    case 'color-folder': colorFolder(target.dataset.color); break;
     case 'show-headers': showHeaders(); break;
     case 'unsubscribe': openUnsubscribeDialog(); break;
     case 'image-menu': {

@@ -42,7 +42,7 @@ pub enum Event<'a> {
         /// Why the pass failed, if it did.
         error: Option<&'a str>,
     },
-    /// Stored messages or counts of a folder changed.
+    /// Stored messages, counts or the color of a folder changed.
     MailboxChanged {
         /// The folder's account.
         account_id: AccountId,

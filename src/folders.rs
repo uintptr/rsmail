@@ -56,7 +56,7 @@ pub enum Refusal {
     #[error("A folder cannot go inside itself.")]
     InsideItself,
     /// The folder has a special purpose (the inbox, Sent, Trash, ...).
-    #[error("Special folders cannot be renamed or deleted.")]
+    #[error("Special folders cannot be changed.")]
     Special,
     /// A folder inside it has a special purpose, which it may lose with its name.
     #[error("It cannot be renamed or moved, because the special folder {0} is inside it.")]

@@ -2587,6 +2587,7 @@ pub(crate) mod tests {
     use crate::events::EventBus;
     use crate::extract::{Readable, TextKind};
     use crate::mail::MailConnector;
+    use crate::mailbox::FolderColor;
     use crate::notify::Notifier;
     use crate::remote::fake::{FakeFolder, FakeMessage, FakeStore, SharedStore};
     use crate::remote::{Flags, FolderKind, Quota, Role};
@@ -4800,6 +4801,17 @@ pub(crate) mod tests {
                 [account],
             )
             .expect("stale folder");
+        let color = |folder: FolderId| -> String {
+            let conn = services.pool.get().expect("connection");
+            conn.query_row("SELECT color FROM folders WHERE id = ?1", [folder], |row| {
+                row.get(0)
+            })
+            .expect("folder")
+        };
+        {
+            let conn = services.pool.get().expect("connection");
+            mailbox::set_folder_color(&conn, bills, FolderColor::Green).expect("colored");
+        }
 
         // The connection drops right after, though it was a new one: the next look finds it.
         test.server.lock().expect("server lock").lost_answers = 1;
@@ -4811,6 +4823,10 @@ pub(crate) mod tests {
         assert_eq!(folder_named(services, "Paid"), Some(bills));
         assert_eq!(folder_named(services, "Paid/2025"), Some(inner));
         assert_eq!((links(services, bills), links(services, inner)), (2, 1));
+        assert_eq!(
+            (color(bills), color(inner)),
+            ("green".into(), "none".into())
+        );
         assert_eq!(
             test.server.lock().expect("server lock").section_fetches,
             fetches_before,
